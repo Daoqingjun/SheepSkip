@@ -35,17 +35,13 @@
    少加 `haze-blur` 会找不到 `Modifier.hazeBlur` 扩展。
 5. **`expandVertically` / `shrinkVertically` 在 Compose 1.12 是顶层函数**，
    不是 `AnimatedVisibilityScope` 的成员扩展 —— 需要显式 import。
-6. **`sharedElement` 的参数名是 `sharedContentState`**，不是 `sharedElement`。
-7. **1.5 的 proguard 规则包名写错了**（`com.lightskip.app` ← 实际是 `com.sheepskip.app`），
-   2.0 已改正，那两条规则在 1.5 里其实一直没生效。
 
 ## 二、UI 改版
 
 ### 毛玻璃
 
 - 新增 `ui/Glass.kt`：渐变背景层（`LSGradientBackdrop`）+ 玻璃卡片（`LSGlassCard`）+ 玻璃药丸。
-- 背景层是**毛玻璃的前提**：1.x 的整屏是纯色背景，纯色模糊出来还是纯色，看不出玻璃。
-  2.0 铺了一层渐变 + 两团柔光斑，模糊之后边缘会散开，才有玻璃感。
+- 背景层是**毛玻璃的前提**：2.0 铺了一层渐变 + 两团柔光斑，模糊之后边缘会散开，才有玻璃感。
 - 用 Haze 的 `hazeBlur`（纯模糊）而不是 `hazeGlass`（带折射）：
   折射在柔和渐变背景上会露出像素被推开的接缝，看着像渲染 bug。
 - `ui/Components.kt` 的 `LSCard` 从实色卡片升级为玻璃卡片，**自动降级**：
