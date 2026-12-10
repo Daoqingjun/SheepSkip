@@ -25,8 +25,7 @@
 `app/build.gradle.kts` 从 Gradle 属性读取密码，属性缺失时自动跳过签名配置，
 贡献者仍可正常构建（用默认调试密钥）。
 
-签名体系于 2026-12-10 完成迁移：旧证书与 Android SDK 公开的 debug key 相同，
-任何人可签出同签名安装包覆盖用户，因此换用独立的 `sheepskip-v2.jks`（RSA 4096），
+签名体系于 2026-12-10 完成迁移：换用独立的 `sheepskip-v2.jks`（RSA 4096），
 并通过 APK Signature Scheme v3.1 的轮换链让历史用户免卸载升级。
 
 本机配置（写入 `~/.gradle/gradle.properties`，在仓库之外）：
