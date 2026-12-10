@@ -19,6 +19,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal object CompanionScopePolicy {
+    fun allows(foregroundPkg: String?, pausedApps: Set<String>): Boolean =
+        !foregroundPkg.isNullOrBlank() && foregroundPkg !in pausedApps
+}
+
 /** GKD-style companion: no node reads, gestures, matching or event subscriptions. */
 class PureCompanionService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -47,9 +52,36 @@ internal object PureCompanionController {
     val bound: Boolean get() = instance != null
     private var overlay: View? = null
     private var retry: Runnable? = null
+    @Volatile private var foregroundPkg: String? = null
+    @Volatile private var pausedApps: Set<String> = emptySet()
+    internal val foreground: String? get() = foregroundPkg
+    internal val pausedForApp: Boolean get() = !CompanionScopePolicy.allows(foregroundPkg, pausedApps)
 
     private fun shouldRun(context: Context) = AutomationRuntime.active &&
-        AutomationRuntime.isSelected(context) && !A11yRestore.isExplicitOff(context)
+        AutomationRuntime.isSelected(context) && !A11yRestore.isExplicitOff(context) &&
+        CompanionScopePolicy.allows(foregroundPkg, pausedApps)
+
+    fun onScopeChanged(context: Context) {
+        synchronized(A11yRestore) {
+            pausedApps = com.sheepskip.app.data.Settings(context).companionPausedApps()
+        }
+        reconcile(context)
+    }
+
+    /** Only the current automation session supplies foreground evidence. Null never restores it. */
+    fun onForegroundChanged(context: Context, pkg: String?) {
+        val next = pkg?.takeIf { it.isNotBlank() }
+        synchronized(A11yRestore) {
+            if (next == foregroundPkg) return
+            foregroundPkg = next
+        }
+        reconcile(context)
+    }
+
+    /** Startup/window evidence can suspend immediately; restoration needs confirmed task metadata. */
+    fun pauseIfSelected(context: Context, pkg: String?) {
+        if (pkg != null && pkg in pausedApps) onForegroundChanged(context, pkg)
+    }
 
     fun reconcile(context: Context) {
         scope.launch { reconcileNow(context.applicationContext) }

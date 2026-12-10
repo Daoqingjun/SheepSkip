@@ -115,7 +115,7 @@ class ActionFeedbackPolicyTest {
         assertTrue(source.contains("settings.appsShowSystem = it"))
         assertTrue(source.contains("settings.appsShowUser = it"))
         assertTrue(source.contains("it.firstInstallTime"))
-        assertEquals(1, Regex("AppsFilterMenu\\(").findAll(source.substringBefore("private fun AppsFilterMenu")).count())
+        assertEquals(1, Regex("AppsFilterMenu\\(").findAll(source.substringAfter("fun AppsPage(").substringBefore("private fun AppRow(")).count())
         assertFalse(source.substringAfter("private fun AppSearchArea").contains("FilterList"))
     }
 

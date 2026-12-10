@@ -94,7 +94,8 @@ fun AboutPage(
     settings: Settings,
     onForegroundServiceChange: (Boolean) -> Unit,
     onOpenReleaseNotes: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onOpenCompanionScope: () -> Unit = {}
 ) {
     val c = ls
     val context = LocalContext.current
@@ -549,7 +550,7 @@ fun AboutPage(
         }
 
         Spacer(Modifier.height(LsSpace.groupBefore))
-        KeepAliveSettings(settings, onForegroundServiceChange) { showPrivilegeIntro = true }
+        KeepAliveSettings(settings, onForegroundServiceChange, onOpenCompanionScope) { showPrivilegeIntro = true }
 
         Spacer(Modifier.height(LsSpace.groupBefore))
         // ---- 跳过记录（2026-11-20 自记录页迁入，对应设计文档「我的 → 跳过记录」）----
@@ -1176,6 +1177,7 @@ private enum class KeepAlivePrompt { AUTOMATION, SHORTCUT, HIDE_RECENTS }
 private fun KeepAliveSettings(
     settings: Settings,
     onForegroundServiceChange: (Boolean) -> Unit,
+    onCompanionScope: () -> Unit,
     onPrivilege: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1274,8 +1276,8 @@ private fun KeepAliveSettings(
                         Text(if (modeBusy || automation.busy) "正在切换" else if (automationMode) "自动化" else "无障碍服务", fontSize = 13.sp, color = c.accentText)
                         Icon(Icons.Filled.ExpandMore, "选择工作模式", Modifier.size(18.dp), tint = c.accentText)
                     }
-                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                        DropdownMenuItem(text = { Text(if (!automationMode) "无障碍服务（当前）" else "无障碍服务") },
+                    com.sheepskip.app.ui.LsDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                        com.sheepskip.app.ui.LsMenuChoice(text = "无障碍服务", selected = !automationMode,
                             enabled = !modeBusy && !automation.busy, onClick = {
                                 expanded = false
                                 if (automationMode) {
@@ -1286,7 +1288,7 @@ private fun KeepAliveSettings(
                                     }
                                 }
                             })
-                        DropdownMenuItem(text = { Text(if (automationMode) "自动化（当前）" else "自动化") },
+                        com.sheepskip.app.ui.LsMenuChoice(text = "自动化", selected = automationMode,
                             enabled = !modeBusy && !automation.busy, onClick = {
                                 expanded = false
                                 prompt = KeepAlivePrompt.AUTOMATION
@@ -1296,6 +1298,10 @@ private fun KeepAliveSettings(
             },
             onClick = { expanded = true }
         )
+        LSHorizontalDivider()
+        SettingRow(title = "暂停伴生", subtitle = "已选择 ${settings.companionPausedApps().size} 个应用 · 仅自动化模式生效",
+            trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary) },
+            onClick = onCompanionScope)
         LSHorizontalDivider()
         val authorized = status?.authorized
         SettingRow(
@@ -1441,7 +1447,7 @@ private fun KeepAliveSettings(
 
     when (prompt) {
         KeepAlivePrompt.AUTOMATION -> KeepAliveDialog("启用自动化",
-            "通过特权服务接收界面事件并执行同一套规则，不依赖普通无障碍服务。需要 Android 8 以上，并先在特权服务连接 ADB、Shizuku 或已授权的 Root。\n\n启动成功后停用羊跳跳的普通规则无障碍，自动管理「羊跳跳纯伴生服务（请勿手工开启）」以辅助后台运行；纯伴生不读取界面、不执行手势，不影响其他辅助工具。特权失效时停止动作，不暗中切回无障碍。自动化运行期间保留一条静默通知，不修改你的前台服务开关。",
+            "通过特权服务接收界面事件并执行同一套规则，不依赖普通无障碍服务。需要 Android 8 以上。可连接 ADB、Shizuku，或在此次启用时确认 Root 授权。\n\n启动成功后停用羊跳跳的普通规则无障碍，自动管理「羊跳跳纯伴生服务（请勿手工开启）」以辅助后台运行；纯伴生不读取界面、不执行手势，不影响其他辅助工具。特权失效时停止动作，不暗中切回无障碍。自动化运行期间保留一条静默通知，不修改你的前台服务开关。",
             "启用", { prompt = null }, {
                 modeBusy = true
                 com.sheepskip.app.priv.AutomationRuntime.start(app) { ok ->

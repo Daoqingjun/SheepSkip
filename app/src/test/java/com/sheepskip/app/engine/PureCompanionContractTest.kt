@@ -8,6 +8,28 @@ import org.junit.Test
 class PureCompanionContractTest {
     private val source get() = File("src/main/java/com/sheepskip/app/PureCompanionService.kt").readText()
 
+    @Test fun selectedAppsSuspendCompanionAndUnknownForegroundCannotRestoreIt() {
+        val paused = setOf("com.example.bank")
+        assertFalse(com.sheepskip.app.CompanionScopePolicy.allows("com.example.bank", paused))
+        assertTrue(com.sheepskip.app.CompanionScopePolicy.allows("com.example.other", paused))
+        assertFalse(com.sheepskip.app.CompanionScopePolicy.allows(null, paused))
+        assertFalse(com.sheepskip.app.CompanionScopePolicy.allows("", paused))
+        assertTrue(com.sheepskip.app.CompanionScopePolicy.allows("com.example.bank", emptySet()))
+    }
+
+    @Test fun foregroundIsTaskConfirmedAndScopeSettingsDoNotTouchRuleConfiguration() {
+        val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        assertTrue(runtime.contains("handler.removeCallbacks(companionForegroundCheck)"))
+        assertTrue(runtime.contains("revision == companionRevision.get()"))
+        assertTrue(runtime.contains("PureCompanionController.pauseIfSelected"))
+        assertTrue(source.contains("CompanionScopePolicy.allows(foregroundPkg, pausedApps)"))
+        assertFalse(source.contains("setAppEnabled("))
+        assertFalse(source.contains("setWhitelisted("))
+        val activity = File("src/main/java/com/sheepskip/app/MainActivity.kt").readText()
+        assertTrue(activity.contains("!showCompanionScope"))
+        assertTrue(activity.contains("extraPage == 3"))
+    }
+
     @Test fun companionHasNoReadGestureScreenshotOrEventCapabilities() {
         val root = DocumentBuilderFactory.newInstance().newDocumentBuilder()
             .parse(File("src/main/res/xml/pure_companion_config.xml")).documentElement

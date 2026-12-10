@@ -7,6 +7,34 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AutomationTransportTest {
+    @Test fun explicitAutomationStartChecksActualRootWithoutRequiringAnInternalMarker() {
+        val source = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        val select = source.substringAfter("private fun selectAutomationChannel(").substringBefore("fun start(")
+        assertTrue(select.contains("if (!explicit) return"))
+        assertTrue(select.contains("Privilege.exec(context, Privilege.Channel.ROOT, \"id\", 8_000L)"))
+        assertTrue(select.indexOf("if (!explicit) return") < select.indexOf("Privilege.exec("))
+        assertTrue(select.contains("putBoolean(\"root_authorized\", true).commit()"))
+        assertTrue(source.contains("KeepAliveDiagnostics.record(context, \"automation_start_failed\""))
+    }
+
+    @Test fun modeAndFilterMenusShareTranslucentContainerAndChoices() {
+        val components = File("src/main/java/com/sheepskip/app/ui/Components.kt").readText()
+        assertTrue(components.contains("internal fun LsDropdownMenu("))
+        assertTrue(components.contains("containerColor = c.card.copy(alpha = 0.80f)"))
+        val menu = components.substringAfter("internal fun LsDropdownMenu(").substringBefore("internal fun LsMenuChoice(")
+        assertFalse(menu.contains("Modifier.background"))
+        assertTrue(menu.contains("shadowElevation = 0.dp"))
+        assertTrue(menu.contains("border = BorderStroke(1.dp"))
+        assertTrue(components.contains("Brush.linearGradient(listOf(c.edgeTop, c.edgeBottom, c.edgeTop))"))
+        val apps = File("src/main/java/com/sheepskip/app/ui/pages/AppsPage.kt").readText()
+        val settings = File("src/main/java/com/sheepskip/app/ui/pages/AboutPage.kt").readText()
+        assertTrue(apps.contains("LsDropdownMenu(expanded = expanded"))
+        assertTrue(settings.contains("LsDropdownMenu(expanded = expanded"))
+        assertTrue(apps.contains("LsMenuChoice(text = order.label"))
+        assertTrue(settings.contains("LsMenuChoice(text = \"自动化\""))
+        assertTrue(apps.contains("LSSwitch(checked = checked, onCheckedChange = onCheckedChange)"))
+    }
+
     @Test fun capturesOwnerAndDoesNotReplayFailedPhysicalInput() = runBlocking {
         var calls = 0
         val selected = AutomationActions({ _, _, _ -> calls++; false }, { _, _, _, _, _ -> calls++; false }, { calls++; false })

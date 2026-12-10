@@ -827,6 +827,7 @@ fun AppsPage(
                         hint = row.hint,
                         sharedScope = sharedScope,
                         animScope = animScope,
+                        onCheckedChange = { settings.setAppEnabled(app.pkg, it) },
                         onClick = { onOpenDetail(app) }
                     )
                 }
@@ -918,6 +919,8 @@ private fun AppRow(
      */
     sharedScope: androidx.compose.animation.SharedTransitionScope? = null,
     animScope: androidx.compose.animation.AnimatedVisibilityScope? = null,
+    companionSelection: Boolean = false,
+    onCheckedChange: ((Boolean) -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val c = ls
@@ -949,26 +952,16 @@ private fun AppRow(
      * 现在改成：有类型标记就显示类型标记（信息量最大），没有就显示提示语，
      * 再没有才显示包名。一行一段，长度稳定。
      */
-    val summaryText = remember(app.pkg, app.typeIcons, hint, whitelisted) {
+    val summaryText = remember(app.pkg, app.typeIcons, hint, whitelisted, companionSelection) {
         when {
+            companionSelection -> app.pkg
             whitelisted -> "引擎不介入这个应用"
             app.typeIcons.isNotEmpty() -> app.typeIcons.joinToString("   ") { it.first }
             hint != null -> hint
             else -> app.pkg
         }
     }
-    /*
-     * 右侧只放状态文字，不放开关。
-     *
-     * 用户 2026-11-10 明确取舍：列表要顺，行内开关可以让步。
-     * 每行一个可交互控件（Material3 Switch 或自绘 Canvas 都一样）都要走
-     * pointerInput、无障碍语义和重绘；KernelSU 的超级用户列表也只显示
-     * 「ROOT / UMOUNT」这样的状态标签，改开关进详情页。
-     * 现在整行只有 Row + Image + 两个 Text，是列表里最轻的一档。
-     *
-     * 白名单 / 未参与的应用原本就只显示文字标记（开关拨了也没效果，
-     * 摆个假开关会误导），现在三种状态统一成同一种呈现。
-     */
+    // 2026-12-10: show the shared switch for editable rows; whitelist/non-participating stay labels.
     val statusText = when {
         whitelisted -> "已白名单"
         !interactive -> "未参与"
@@ -1001,7 +994,7 @@ private fun AppRow(
                     checked -> "已开启"
                     else -> "未开启"
                 }
-                onClick(label = "打开详情", action = null)
+                onClick(label = if (companionSelection) "切换暂停伴生" else "打开详情", action = { onClick(); true })
             }
             .clickable { onClick() }
             .padding(horizontal = 14.dp),
@@ -1047,12 +1040,75 @@ private fun AppRow(
             Text(summaryText, fontSize = 11.sp, color = tertiaryColor, maxLines = 1)
         }
         Spacer(Modifier.width(8.dp))
-        Text(
-            statusText,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-            color = statusColor
-        )
+        if (onCheckedChange != null && interactive && !whitelisted) {
+            LSSwitch(checked = checked, onCheckedChange = onCheckedChange)
+        } else {
+            Text(statusText, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = statusColor)
+        }
+    }
+}
+
+@Composable
+internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: () -> Unit) {
+    val c = ls
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var query by rememberSaveable { mutableStateOf("") }
+    var sortName by rememberSaveable { mutableStateOf(AppSortOrder.NAME.name) }
+    var showSystem by rememberSaveable { mutableStateOf(true) }
+    var showUser by rememberSaveable { mutableStateOf(true) }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val paused = remember(settings, settings.revision.intValue) { settings.companionPausedApps() }
+    val bases = AppsListHolder.base
+    LaunchedEffect(Unit) {
+        if (AppsListHolder.base.isEmpty()) AppsListHolder.base = scanAppBases(context)
+    }
+    val entries = remember(bases) { bases.map { AppEntry(it.pkg, it.name, it.systemApp, it.firstInstallTime) } }
+    val order = AppSortOrder.valueOf(sortName)
+    val rows = remember(entries, paused, query, order, showSystem, showUser) {
+        val comparator = appEntryComparator(order)
+        entries.filter { (if (it.systemApp) showSystem else showUser) &&
+            (query.isBlank() || it.name.contains(query, true) || it.pkg.contains(query, true)) }
+            .sortedWith(if (order == AppSortOrder.ENABLED_FIRST)
+                compareBy<AppEntry> { it.pkg !in paused }.then(comparator) else comparator)
+    }
+    fun toggle(pkg: String) {
+        if (saving) return
+        saving = true
+        val next = pkg !in paused
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { settings.setCompanionPaused(pkg, next) }
+            error = if (ok) null else "未能保存，请重试。"
+            saving = false
+        }
+    }
+    androidx.activity.compose.BackHandler(enabled = isCurrent) { if (!saving) onBack() }
+    Column(Modifier.fillMaxSize().background(c.background)) {
+        SubpageHeader("暂停伴生", onBack, backEnabled = !saving)
+        LazyColumn(modifier = Modifier.weight(1f).navigationBarsPadding().imePadding(),
+            contentPadding = PaddingValues(start = LsSpace.page, end = LsSpace.page, bottom = LsSpace.card),
+            verticalArrangement = Arrangement.spacedBy(LsSpace.groupAfter)) {
+            item {
+                SubpageIntro("仅在自动化模式生效。开启某个应用后，进入时暂停纯伴生，离开后恢复；不改变该应用的规则开关。可减少伴生引起的无障碍检测提示，但不保证所有应用都不提示。")
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    SectionHeader("应用范围", modifier = Modifier.weight(1f))
+                    AppsFilterMenu(order, { sortName = it.name }, showSystem, { showSystem = it }, showUser, { showUser = it })
+                }
+                Spacer(Modifier.height(LsSpace.groupAfter))
+                AppSearchArea(query, { query = it }, rows.size, rows.count { it.pkg in paused }, 0, {}, {},
+                    countText = "${rows.size} 个应用 · 已开启暂停 ${paused.size} 个 · 点击切换")
+                if (error != null) Text(error!!, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+            }
+            if (bases.isEmpty()) item { Box(Modifier.fillMaxWidth().padding(LsSpace.groupBefore), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = c.accent)
+            } } else if (rows.isEmpty()) item { LSCard { Text("没有符合条件的应用", color = c.textSecondary, fontSize = 13.sp) } }
+            items(rows, key = { it.pkg }, contentType = { "companion-app" }) { app ->
+                AppRow(app, app.pkg in paused, interactive = true, whitelisted = false, hint = null,
+                    companionSelection = true, onCheckedChange = { toggle(app.pkg) },
+                    onClick = { toggle(app.pkg) })
+            }
+        }
     }
 }
 
@@ -1112,15 +1168,11 @@ private fun AppsFilterMenu(
             Icon(Icons.Filled.FilterList, contentDescription = "筛选与排序", tint = c.textPrimary,
                 modifier = Modifier.size(22.dp))
         }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false },
-            shape = RoundedCornerShape(24.dp), containerColor = c.card,
-            tonalElevation = 0.dp, shadowElevation = 8.dp) {
+        LsDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             Text("排序", fontSize = 12.sp, color = c.textSecondary,
                 modifier = Modifier.padding(horizontal = LsSpace.page, vertical = LsSpace.groupAfter))
             AppSortOrder.entries.forEach { order ->
-                DropdownMenuItem(text = { Text(order.label, color = c.textPrimary) },
-                    trailingIcon = { RadioButton(selected = sortOrder == order, onClick = null,
-                        colors = RadioButtonDefaults.colors(selectedColor = c.accentText, unselectedColor = c.textSecondary)) },
+                LsMenuChoice(text = order.label, selected = sortOrder == order,
                     onClick = { onSortChange(order); expanded = false })
             }
             LSHorizontalDivider()
@@ -1146,7 +1198,8 @@ private fun AppSearchArea(
     enabledCount: Int,
     whitelistCount: Int,
     onAllOn: () -> Unit,
-    onAllOff: () -> Unit
+    onAllOff: () -> Unit,
+    countText: String? = null
 ) {
     val c = com.sheepskip.app.ui.theme.ls
     /*
@@ -1240,7 +1293,7 @@ private fun AppSearchArea(
          * 这个数字对用户没有决策价值，反而每次改动都像 bug。总数是确定的。
          */
         Text(
-            "$rowsCount 个应用 · 已开启 $enabledCount 个",
+            countText ?: "$rowsCount 个应用 · 已开启 $enabledCount 个",
             fontSize = 12.sp,
             color = c.textSecondary,
             modifier = Modifier.padding(start = 4.dp, bottom = 2.dp)

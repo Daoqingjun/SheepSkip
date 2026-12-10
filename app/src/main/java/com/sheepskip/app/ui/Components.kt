@@ -483,6 +483,45 @@ fun GreenGradientCard(
     }
 }
 
+/** Shared translucent menu; four-sided highlights without per-popup real-time blur. */
+@Composable
+internal fun LsDropdownMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val c = ls
+    val shape = RoundedCornerShape(24.dp)
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        shape = shape,
+        containerColor = c.card.copy(alpha = 0.80f),
+        tonalElevation = 0.dp,
+        // A translucent surface must not expose its own platform shadow through the menu interior.
+        shadowElevation = 0.dp,
+        border = BorderStroke(1.dp, Brush.linearGradient(listOf(c.edgeTop, c.edgeBottom, c.edgeTop))),
+        content = content
+    )
+}
+
+@Composable
+internal fun LsMenuChoice(
+    text: String,
+    selected: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    val c = ls
+    DropdownMenuItem(
+        text = { Text(text, color = if (enabled) c.textPrimary else c.textTertiary) },
+        enabled = enabled,
+        trailingIcon = { RadioButton(selected = selected, onClick = null, enabled = enabled,
+            colors = RadioButtonDefaults.colors(selectedColor = c.accentText, unselectedColor = c.textSecondary)) },
+        onClick = onClick
+    )
+}
+
 /** 顶部页面标题 */
 @Composable
 fun PageHeader(

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/home.png" width="280" alt="羊跳跳首页">
+  <img src="docs/images/home.jpg" width="260" alt="羊跳跳首页">
 </p>
 
 <h1 align="center">羊跳跳 · SheepSkip</h1>
@@ -51,6 +51,14 @@
 | 低功耗 | 事件驱动，静止不扫描，息屏时关闭无障碍事件订阅，无常驻轮询 |
 | 可观测 | 每次跳过记录命中规则、匹配耗时与实际动作，便于排查 |
 | 规则可扩展 | 支持导入订阅、本地自定义文案与单条规则编辑 |
+
+<p align="center">
+  <img src="docs/images/list.jpg" width="152" alt="应用列表">
+  <img src="docs/images/rules.jpg" width="152" alt="规则">
+  <img src="docs/images/history.jpg" width="152" alt="跳过记录">
+  <img src="docs/images/setting.jpg" width="152" alt="设置">
+</p>
+<p align="center"><sub>应用 · 规则 · 记录 · 设置</sub></p>
 
 ## 使用
 

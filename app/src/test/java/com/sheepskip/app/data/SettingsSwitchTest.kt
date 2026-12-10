@@ -6,6 +6,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SettingsSwitchTest {
+    @Test fun companionPausePersistsIndependentlyOfRulesAndWhitelist() {
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF)
+        settings.setAppEnabled(APP, true)
+        settings.setGroupEnabled(APP, GROUP, false)
+        val before = prefs.all
+        assertTrue(settings.companionPausedApps().isEmpty())
+        assertTrue(settings.setCompanionPaused(APP, true))
+        assertTrue(APP in Settings(prefs, SELF).companionPausedApps())
+        assertEquals(before, prefs.all.filterKeys { it != "companion_paused_apps" })
+        assertTrue(settings.setCompanionPaused(APP, true))
+        assertTrue(settings.setCompanionPaused(APP, false))
+        assertTrue(Settings(prefs, SELF).companionPausedApps().isEmpty())
+        assertFalse(settings.setCompanionPaused(" ", true))
+        assertEquals(before, prefs.all.filterKeys { it != "companion_paused_apps" })
+    }
+
     @Test fun newlyAvailableOrdinaryAppDefaultsToGlobalWithoutWritingAWhitelistOrEnableOverride() {
         val pkg = "com.tencent.djcity"
         var installed = false

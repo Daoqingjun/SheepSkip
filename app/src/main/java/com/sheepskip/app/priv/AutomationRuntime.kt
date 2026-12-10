@@ -70,6 +70,21 @@ object AutomationRuntime {
         selected = mode
     }
 
+    private fun selectAutomationChannel(context: Context, explicit: Boolean): Privilege.Channel {
+        if (AdbConnectionClient.isConnected()) return Privilege.Channel.ADB
+        if (Privilege.shizukuReady()) return Privilege.Channel.SHIZUKU
+        val prefs = context.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE)
+        if (!explicit) return if (prefs.getBoolean("root_authorized", false)) Privilege.Channel.ROOT else Privilege.Channel.NONE
+        // Only an explicit start may request root. An external grant need not have a local marker.
+        val result = Privilege.exec(context, Privilege.Channel.ROOT, "id", 8_000L)
+        val granted = result.ok && Regex("(?:^|\\s)uid=0(?:\\D|$)").containsMatchIn(result.output)
+        KeepAliveDiagnostics.record(context, "automation_root_probe", "explicit_start",
+            "granted=$granted,exit=${result.exitCode}")
+        if (!granted) return Privilege.Channel.NONE
+        check(prefs.edit().putBoolean("root_authorized", true).commit()) { "Root 已可用，但授权状态保存失败" }
+        return Privilege.Channel.ROOT
+    }
+
     fun start(contextArg: Context, explicit: Boolean = true, done: (Boolean) -> Unit = {}) {
         val context = contextArg.applicationContext
         initialize(context)
@@ -79,6 +94,7 @@ object AutomationRuntime {
             val ok = lock.withLock {
                 if (ticket != generation.get()) return@withLock false
                 if (active) return@withLock true
+                PureCompanionController.onForegroundChanged(context, null)
                 if (!explicit && (!selected || !desired(context))) return@withLock false
                 status.value = Status(busy = true, message = "正在连接特权自动化")
                 var candidate: Session? = null
@@ -86,14 +102,9 @@ object AutomationRuntime {
                     AutomationConnection.enableHiddenApiAccess()
                     runCatching { BinderPrivilege.connectReadyServer() }
                     val server = runCatching { BinderPrivilege.getServerInfo() }.getOrNull() ?: run {
-                        val channel = when {
-                            AdbConnectionClient.isConnected() -> Privilege.Channel.ADB
-                            Privilege.shizukuReady() -> Privilege.Channel.SHIZUKU
-                            context.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE)
-                                .getBoolean("root_authorized", false) -> Privilege.Channel.ROOT
-                            else -> Privilege.Channel.NONE
-                        }
-                        check(channel != Privilege.Channel.NONE) { "请先到特权服务启动 ADB、Shizuku 或已授权的 Root 通道" }
+                        val channel = selectAutomationChannel(context, explicit)
+                        check(channel != Privilege.Channel.NONE) { "没有可用特权通道；请连接 ADB、Shizuku，或允许 Root 授权" }
+                        KeepAliveDiagnostics.record(context, "automation_start", "channel_${channel.name.lowercase()}", "starting")
                         val result = Privilege.exec(context, channel, BinderPrivilege.nativeStarterCommand, 15_000L)
                         check(result.ok) { result.error ?: result.output.ifBlank { "特权 Binder 服务启动失败" } }
                         withTimeout(8_000L) {
@@ -151,6 +162,8 @@ object AutomationRuntime {
                     withContext(NonCancellable) { PureCompanionController.reconcileNow(context) }
                     status.value = Status(message = error.message ?: error.javaClass.simpleName)
                     RunLog.w("AUTOMATION start: ${error.javaClass.simpleName}: ${error.message}")
+                    KeepAliveDiagnostics.record(context, "automation_start_failed", error.javaClass.simpleName,
+                        (error.message ?: "unknown").take(240))
                     if (ticket == generation.get() && selected) {
                         writeIntent(context, true, false)
                         runtimeStopAfterFailure(context)
@@ -181,6 +194,7 @@ object AutomationRuntime {
                 if (generation.get() != ticket) return@withLock
                 val current = session
                 session = null
+                PureCompanionController.onForegroundChanged(context, null)
                 PureCompanionController.reconcileNow(context)
                 current?.close()
                 current?.host?.awaitClosed()
@@ -246,6 +260,17 @@ object AutomationRuntime {
         private var receiverRegistered = false
         private val events = HandlerThread("sheep-automation-ingress").apply { start() }
         private val handler = Handler(events.looper)
+        private val companionRevision = AtomicLong()
+        private val companionForegroundCheck = Runnable {
+            val revision = companionRevision.get()
+            if (effective && session === this && interactive) {
+                val top = runCatching { connection.topComponent() }.getOrNull()
+                synchronized(companionRevision) {
+                    if (revision == companionRevision.get() && effective && session === this && interactive)
+                        PureCompanionController.onForegroundChanged(context, top?.packageName)
+                }
+            }
+        }
         private val recorder = RuleActionRecorder(context, settings, store) { text, _ -> main.post {
             if (effective) android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
         } }
@@ -348,11 +373,23 @@ object AutomationRuntime {
                 !context.getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
             val wasInteractive = interactive
             interactive = on
-            if (!on) { launch = null; quiet = true; host.pause(); queue.invalidate() }
+            if (!on) {
+                synchronized(companionRevision) {
+                    companionRevision.incrementAndGet()
+                    PureCompanionController.onForegroundChanged(context, null)
+                }
+                handler.removeCallbacks(companionForegroundCheck)
+                launch = null; quiet = true; host.pause(); queue.invalidate()
+            }
             handler.post {
                 if (!effective) return@post
                 if (on && !wasInteractive) {
+                    val revision = companionRevision.get()
                     val top = runCatching { connection.topComponent() }.getOrNull()
+                    synchronized(companionRevision) {
+                        if (revision == companionRevision.get() && effective && session === this && interactive)
+                            PureCompanionController.onForegroundChanged(context, top?.packageName)
+                    }
                     // Unknown/task-mismatched content remains blocked; the native host still confirms the real root/window.
                     if (top != null && SkipService.paymentPage(top.packageName, top.className, context.packageName) == SkipService.PaymentPage.ORDINARY)
                         quiet = false
@@ -380,6 +417,16 @@ object AutomationRuntime {
         }
         @Suppress("DEPRECATION") fun event(event: AccessibilityEvent) {
             if (!effective || !interactive || settings.silentMode) return
+            if ((event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                    event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) &&
+                event.packageName?.toString() != selectedIme) {
+                synchronized(companionRevision) {
+                    companionRevision.incrementAndGet()
+                    PureCompanionController.pauseIfSelected(context, event.packageName?.toString())
+                }
+                handler.removeCallbacks(companionForegroundCheck)
+                handler.post(companionForegroundCheck)
+            }
             // Close the physical-action gate on reception, before a queued query can dispatch.
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && event.packageName?.toString() != selectedIme) {
                 val page = SkipService.paymentPage(event.packageName?.toString(), event.className?.toString(), context.packageName)

@@ -123,6 +123,23 @@ class Settings private constructor(
      * 又看到旧状态。这类设置都是几十字节的小数据, 同步写一次的代价远小于状态对不上。
      */
 
+    /** Independent from rule switches and the rule whitelist. Empty means no app is selected. */
+    fun companionPausedApps(): Set<String> = sp.getStringSet("companion_paused_apps", emptySet()).orEmpty().toSet()
+
+    fun setCompanionPaused(pkg: String, paused: Boolean): Boolean {
+        if (pkg.isBlank()) return false
+        val saved = synchronized(sp) {
+            val previous = companionPausedApps()
+            val next = if (paused) previous + pkg else previous - pkg
+            next == previous || sp.edit().putStringSet("companion_paused_apps", next).commit()
+        }
+        if (saved) {
+            bump()
+            context?.let { com.sheepskip.app.PureCompanionController.onScopeChanged(it) }
+        }
+        return saved
+    }
+
     // 未设置时由已开启的类别决定；手动暂停优先于开屏、青少年专属规则的默认。
     fun appEnabledOverride(pkg: String): Boolean? =
         if (sp.contains("app_$pkg")) sp.getBoolean("app_$pkg", false) else null

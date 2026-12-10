@@ -23,7 +23,7 @@ class SkipApp : Application() {
         A11yRestore.registerSettingsObserver(this)
         A11yRestore.recordAppStart(this)
         com.sheepskip.app.priv.AutomationRuntime.initialize(this)
-        PureCompanionController.reconcile(this)
+        PureCompanionController.onScopeChanged(this)
         com.sheepskip.app.priv.PrivilegedTouch.initialize()
         /*
          * 调试总闸的运行时开关在这里就刷新一次。
