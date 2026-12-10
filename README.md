@@ -42,8 +42,8 @@ echo "sdk.dir=/path/to/Android/Sdk" > local.properties
 
 产物位于 `app/build/outputs/apk/debug/app-debug.apk`。首次构建需要联网下载依赖。
 
-`assembleDebug` 用调试密钥签名，可直接安装到自己的设备。发布版需要自备签名密钥，
-见 [发布流程](docs/RELEASE.md)。
+没有配置发布证书时，构建使用本机默认调试密钥，可直接安装到自己的设备。
+维护者发布正式版还需补签签名轮换链，见 [发布流程](docs/RELEASE.md)。
 
 ## 使用
 

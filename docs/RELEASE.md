@@ -21,9 +21,13 @@
 
 ## 三、签名
 
-发布密钥 `keystore/sheepskip-release.jks` **不随仓库分发**，只保存在维护者本地。
-`app/build.gradle.kts` 从 Gradle 属性读取密码，属性缺失时自动跳过 release 签名配置，
-贡献者仍可正常构建 debug 包。
+签名材料**不随仓库分发**，只保存在维护者本地。
+`app/build.gradle.kts` 从 Gradle 属性读取密码，属性缺失时自动跳过签名配置，
+贡献者仍可正常构建（用默认调试密钥）。
+
+签名体系于 2026-12-10 完成迁移：旧证书与 Android SDK 公开的 debug key 相同，
+任何人可签出同签名安装包覆盖用户，因此换用独立的 `sheepskip-v2.jks`（RSA 4096），
+并通过 APK Signature Scheme v3.1 的轮换链让历史用户免卸载升级。
 
 本机配置（写入 `~/.gradle/gradle.properties`，在仓库之外）：
 
@@ -32,15 +36,51 @@ SHEEPSKIP_STORE_PASSWORD=***
 SHEEPSKIP_KEY_PASSWORD=***
 ```
 
-首次在新机器上发布时，把 jks 从备份介质拷回 `keystore/` 目录。
-**更换密钥会导致所有用户覆盖安装失败、必须卸载重装、本地开关与记录全部丢失**，
-因此密钥必须离线备份，且永远不进仓库。
+首次在新机器上发布时，把签名材料从备份介质拷回 `keystore/` 目录。三件套缺一不可：
+
+| 文件 | 作用 | 丢失后果 |
+|---|---|---|
+| `sheepskip-v2.jks` | 当前发布证书（RSA 4096，SHA-256 `b051516a…8f2a`） | 无法签出新版 |
+| `sheepskip-release-legacy-debug.jks` | 旧证书，仅用于生成 v3.1 轮换链 | 13+ 设备无法覆盖安装 |
+| `lineage.bin` | 旧→新的签名轮换证明 | 同上，且**不可重建** |
+
+**lineage.bin 一经发布不可替换。** 它记录了旧证书到新证书的信任链，丢失或更换意味着
+所有历史用户必须卸载重装、本地开关与记录全部丢失。必须离线多份备份。
+
+签名材料永不进仓库（`.gitignore` 已排除 `*.jks`、`*.keystore`、`keystore/lineage.bin`）。
+
+## 三之二、签名轮换（每次发布必做）
+
+Gradle 只签 v2/v3，**不含 lineage**。直接发布 `assembleRelease` 的产物，Android 13+
+会报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。发布前必须补签：
+
+```bash
+update/sign-lineage.sh \
+  app/build/outputs/apk/release/app-release.apk \
+  dist/SheepSkip-2.3.261210.92.apk
+```
+
+脚本用新证书签 v2/v3，再用 `--next-signer` 加旧证书与 `--lineage` 写入轮换链。
+补签后按系统版本分级验证：
+
+- Android 7.0–12：验证块仍是旧证书，可直接覆盖
+- Android 13+：新证书 + lineage 证明，同样可直接覆盖
 
 校验签名：
 
 ```bash
-keytool -list -v -keystore keystore/sheepskip-release.jks -alias sheepskip | grep SHA256
+$ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs -v dist/SheepSkip-*.apk \
+  | grep -E "Verified using|SHA-256"
 ```
+
+预期看到 `Verified using v2 scheme: true`、`v3 scheme: true`、`v3.1` 轮换信息。
+
+> **调试包与发布包同证书。** `debug` 构建也指向 `sheepskip-v2.jks`（不带 lineage），
+> 因为设备上的包已记录新证书，v3.1 轮换是单向的，回退到旧 debug key 会装不上。
+
+> **换证书必须同步应用内的自校验常量。** `app/src/main/java/com/sheepskip/app/data/SignatureCheck.kt`
+> 的 `OFFICIAL_CERT_SHA256` 必须与发布证书一致，否则正式包会把自己的服务拦掉。
+
 
 ## 四、构建发布包
 
@@ -50,11 +90,12 @@ keytool -list -v -keystore keystore/sheepskip-release.jks -alias sheepskip | gre
 
 产物：`app/build/outputs/apk/release/app-release.apk`（arm64-v8a）。
 
-记录体积与哈希，便于发布后核对：
+**这个产物还不能直接发布**——Gradle 没有写入 lineage，必须先跑「三之二」的补签脚本。
+补签后再记录体积与哈希：
 
 ```bash
-ls -l app/build/outputs/apk/release/app-release.apk
-sha256sum app/build/outputs/apk/release/app-release.apk
+ls -l dist/SheepSkip-*.apk
+sha256sum dist/SheepSkip-*.apk
 ```
 
 ## 五、提交与打 tag
