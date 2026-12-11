@@ -250,6 +250,18 @@ class RuleRepository(private val context: Context) {
         }.getOrDefault(emptySet())
     }
 
+    /** 桌面应用入口不是 HOME；只缓存系统包，不在事件热路径枚举应用。 */
+    internal val launchableSystemApps: Set<String> by lazy {
+        runCatching<Set<String>> {
+            context.packageManager.queryIntentActivities(
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
+            ).filter { resolved ->
+                resolved.activityInfo.applicationInfo.flags and
+                    (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+            }.mapTo(HashSet()) { it.activityInfo.packageName } - launcherPackages - context.packageName
+        }.getOrDefault(emptySet())
+    }
+
     /** 应用类型只在首次查询时走 PackageManager；规则重载后重新判定。 */
     fun hasGlobalSplashRule(pkg: String): Boolean = hasGlobalSplashRule(pkg) { true }
 
@@ -262,18 +274,24 @@ class RuleRepository(private val context: Context) {
     internal fun hasGlobalSplashRule(pkg: String, enabled: (Rule) -> Boolean): Boolean {
         if (pkg.isEmpty() || pkg == context.packageName || globalSplashRules.isEmpty()) return false
         val kinds = globalAppKind(pkg) ?: return false
-        return globalSplashRules.any { it.matchesGlobalApp(pkg, kinds.first, kinds.second) && enabled(it) }
+        return globalSplashRules.any { matchesGlobalSplashDefault(pkg, it, kinds) && enabled(it) }
     }
+
+    private fun matchesGlobalSplashDefault(pkg: String, rule: Rule, kinds: Pair<Boolean, Boolean>): Boolean =
+        rule.matchesGlobalApp(pkg, kinds.first, kinds.second) ||
+            (pkg !in rule.disabledApps && pkg !in rule.nativeGlobalExcludedApps &&
+                pkg in defaultSystemSplashApps[rule.nativeSubscriptionId to rule.groupKey].orEmpty())
+
+    @Volatile private var defaultSystemSplashApps: Map<Pair<Long?, Int?>, Set<String>> = emptyMap()
 
     private fun globalAppKind(pkg: String): Pair<Boolean, Boolean>? = globalAppKinds.get(pkg)
 
-    /** 系统组件默认免扫描；全局开屏的原生逐包例外不加入默认白名单。 */
+    /** 有任意专属规则就不派生整包白名单；规则和类别开关仍独立生效。 */
     fun isDefaultWhitelistedSystemApp(pkg: String): Boolean {
         if (pkg.isEmpty()) return false
         val kinds = globalAppKind(pkg) ?: return false
-        return kinds.first && globalSplashRules.none {
-            it.matchesGlobalApp(pkg, kinds.first, kinds.second)
-        }
+        return kinds.first && !hasAnyRule(pkg, emptyList(), emptyList()) &&
+            globalSplashRules.none { matchesGlobalSplashDefault(pkg, it, kinds) }
     }
 
     @Volatile
@@ -290,6 +308,17 @@ class RuleRepository(private val context: Context) {
         applyDisabledRuleIds()
         globalSplashRules = gkdGlobal.filter {
             it.isUnifiedGlobalSplash && it.actionKind != ActionKind.NONE
+        }
+        defaultSystemSplashApps = buildMap {
+            val subscriptions = nativeSubscriptions.associateBy { it.id }
+            for (rule in globalSplashRules.distinctBy { it.nativeSubscriptionId to it.groupKey }) {
+                val subscription = subscriptions[rule.nativeSubscriptionId] ?: continue
+                val group = subscription.globalGroups.firstOrNull { it.key == rule.groupKey } ?: continue
+                val disabledForGroup = subscription.globalGroupAppGroupNameDisableMap[group.key].orEmpty()
+                put(rule.nativeSubscriptionId to rule.groupKey, launchableSystemApps.filterTo(HashSet()) { pkg ->
+                    GlobalSplashPolicy.defaultSystemAppAllowed(group, pkg, true, disabledForGroup)
+                })
+            }
         }
         globalAppKinds.clear()
         dedicatedSplashApps = buildSet {
@@ -701,7 +730,8 @@ class RuleRepository(private val context: Context) {
 
     /** 这个应用在规则库里到底有没有任何规则 (不看分类开关, 也不看类型开关) */
     fun hasAnyRule(pkg: String, extraLearned: List<Rule>, extraUser: List<Rule>): Boolean {
-        if (!gkdByApp[pkg].isNullOrEmpty() || !lttByApp[pkg].isNullOrEmpty()) return true
+        if (!gkdByApp[pkg].isNullOrEmpty() || !lttByApp[pkg].isNullOrEmpty() ||
+            !localByApp[pkg].isNullOrEmpty()) return true
         for (r in extraLearned) if (r.pkg == pkg) return true
         for (r in extraUser) if (r.pkg == pkg) return true
         return false

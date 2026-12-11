@@ -20,6 +20,7 @@ class SkipApp : Application() {
         if (KeepAliveDiagnostics.processName(this).endsWith(":guard")) return
         KeepAliveDiagnostics.record(this, "process_created")
         KeepAliveRuntime.initialize(this)
+        com.sheepskip.app.priv.ScopedServiceController.initialize(this)
         A11yRestore.registerSettingsObserver(this)
         A11yRestore.recordAppStart(this)
         com.sheepskip.app.priv.AutomationRuntime.initialize(this)

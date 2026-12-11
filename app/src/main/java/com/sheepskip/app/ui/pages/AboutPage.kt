@@ -95,7 +95,8 @@ fun AboutPage(
     onForegroundServiceChange: (Boolean) -> Unit,
     onOpenReleaseNotes: () -> Unit,
     modifier: Modifier = Modifier,
-    onOpenCompanionScope: () -> Unit = {}
+    onOpenCompanionScope: () -> Unit = {},
+    onOpenScopedService: () -> Unit = {}
 ) {
     val c = ls
     val context = LocalContext.current
@@ -550,7 +551,7 @@ fun AboutPage(
         }
 
         Spacer(Modifier.height(LsSpace.groupBefore))
-        KeepAliveSettings(settings, onForegroundServiceChange, onOpenCompanionScope) { showPrivilegeIntro = true }
+        KeepAliveSettings(settings, onForegroundServiceChange, onOpenCompanionScope, onOpenScopedService) { showPrivilegeIntro = true }
 
         Spacer(Modifier.height(LsSpace.groupBefore))
         // ---- 跳过记录（2026-11-20 自记录页迁入，对应设计文档「我的 → 跳过记录」）----
@@ -1178,6 +1179,7 @@ private fun KeepAliveSettings(
     settings: Settings,
     onForegroundServiceChange: (Boolean) -> Unit,
     onCompanionScope: () -> Unit,
+    onScopedService: () -> Unit,
     onPrivilege: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1298,6 +1300,10 @@ private fun KeepAliveSettings(
             },
             onClick = { expanded = true }
         )
+        LSHorizontalDivider()
+        SettingRow(title = "局部关闭", subtitle = "${if (settings.scopedServiceEnabled) "已启用" else "未启用"} · 已选择 ${settings.scopedServiceApps().size} 个应用",
+            trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary) },
+            onClick = onScopedService)
         LSHorizontalDivider()
         SettingRow(title = "暂停伴生", subtitle = "已选择 ${settings.companionPausedApps().size} 个应用 · 仅自动化模式生效",
             trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary) },

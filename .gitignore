@@ -51,9 +51,11 @@ app/src/main/assets/gkd_v*_backup.json5
 
 # ── 自有更新通道的本地工作目录 ──────────────────────────────
 # 内含 NAS 地址、内网 IP 与发布产物，属个人部署细节，不随开源仓库分发。
-# 签名轮换脚本是发布必需工具，单独放行。
+# 签名轮换脚本及公开发布元数据是构建/测试输入，单独放行。
 update/*
 !update/sign-lineage.sh
+!update/sheepskip_update.json
+!update/sheepskip-changelog.txt
 
 # ── 工具与编辑器 ────────────────────────────────────────────
 .workbuddy/

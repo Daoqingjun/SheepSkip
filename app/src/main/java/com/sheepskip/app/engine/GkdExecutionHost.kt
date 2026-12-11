@@ -186,7 +186,8 @@ internal class GkdExecutionHost(
         val next = GkdExecutionCatalog(source.subscriptions, source.models, runtime, ::info, ::enabled,
             nativeDocuments = listOfNotNull(source.local, source.brand),
             globalSplashEnabledApps = settings.explicitGlobalSplashApps(),
-            customSplashLabels = settings.customSplashLabels())
+            customSplashLabels = settings.customSplashLabels(),
+            launchableSystemApps = repo.launchableSystemApps)
         val definitions = next.definitions
         synchronized(lock) {
             if (closed || definitionGeneration !== expectedGeneration || nextRevision != settings.revision.intValue) return

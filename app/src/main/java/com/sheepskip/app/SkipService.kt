@@ -399,7 +399,7 @@ open class SkipService : AccessibilityService() {
          */
         if (!SignatureCheck.isOfficial(this)) {
             signatureRejected = true
-            RunLog.e("SIGNATURE 安装包签名与官方不一致，已停止跳过功能")
+            RunLog.e("SIGNATURE 安装包签名与官方不一致（SDK=${Build.VERSION.SDK_INT}），已停止跳过功能")
             Toast.makeText(this, "此安装包不是官方发布，跳过功能已停用", Toast.LENGTH_LONG).show()
             return
         }
@@ -1597,6 +1597,15 @@ open class SkipService : AccessibilityService() {
         engine = null
         RunLog.i("A11Y main destroyed; no settings writes")
         super.onDestroy()
+    }
+
+    /** Actual temporary shutdown; it must not change user enable/silent intent. */
+    internal fun suspendForScopedClose() {
+        screenWorkAllowed = false
+        engine?.setScreenOn(false)
+        engine?.dispose()
+        engine = null
+        disableSelf()
     }
 
     /** Retire before handing matching ownership to UiAutomation; keep the legacy implementation. */

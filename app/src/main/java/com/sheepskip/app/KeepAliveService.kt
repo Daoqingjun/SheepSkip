@@ -37,7 +37,8 @@ class KeepAliveService : Service() {
         // A privileged recovery entry must still reconcile when persistent notification is off.
         A11yRestore.checkEvent(this, "foreground_service")
         if (!getSharedPreferences("sheepskip_settings", MODE_PRIVATE)
-                .getBoolean("foreground_service", false) && !com.sheepskip.app.priv.AutomationRuntime.isSelected(this)) {
+                .getBoolean("foreground_service", false) && !com.sheepskip.app.priv.AutomationRuntime.isSelected(this) &&
+                !com.sheepskip.app.priv.ScopedServiceController.needsForeground(this)) {
             stopSelf(); return START_NOT_STICKY
         }
         running = true
@@ -102,7 +103,8 @@ class KeepAliveService : Service() {
         fun restoreConfigured(context: Context) {
             val configured = context.getSharedPreferences("sheepskip_settings", Context.MODE_PRIVATE)
                 .getBoolean("foreground_service", false)
-            sync(context, (configured || com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) &&
+            sync(context, (configured || com.sheepskip.app.priv.AutomationRuntime.isSelected(context) ||
+                com.sheepskip.app.priv.ScopedServiceController.needsForeground(context)) &&
                 !A11yRestore.isExplicitOff(context))
         }
         private const val CHANNEL_ID = "sheepskip_keepalive"
@@ -114,7 +116,8 @@ class KeepAliveService : Service() {
             try {
                 val automation = com.sheepskip.app.priv.AutomationRuntime.isSelected(context) &&
                     (com.sheepskip.app.priv.AutomationRuntime.active || com.sheepskip.app.priv.AutomationRuntime.status.value.busy)
-                if ((enabled || automation) && !A11yRestore.isExplicitOff(context)) {
+                if ((enabled || automation || com.sheepskip.app.priv.ScopedServiceController.needsForeground(context)) &&
+                    !A11yRestore.isExplicitOff(context)) {
                     if (running && !KeepAliveDiagnostics.processName(context).endsWith(":guard")) return
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         context.startForegroundService(i)

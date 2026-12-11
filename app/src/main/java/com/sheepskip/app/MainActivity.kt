@@ -397,12 +397,13 @@ private fun MainScreenContent(
     var tab by rememberSaveable { mutableStateOf(0) }
     var showSplashLabels by rememberSaveable { mutableStateOf(false) }
     var showCompanionScope by rememberSaveable { mutableStateOf(false) }
+    var showScopedService by rememberSaveable { mutableStateOf(false) }
     var showAiAssistant by rememberSaveable { mutableStateOf(false) }
     val directMarkDestination by com.sheepskip.app.ai.DirectMarkNavigation.destination.collectAsState()
     LaunchedEffect(directMarkDestination) { if (directMarkDestination != null) showAiAssistant = true }
     var showReleaseNotes by rememberSaveable { mutableStateOf(false) }
     // 页面切换时重置顶部玻璃进度，避免把旧页面的滚动状态带到新页面。
-    LaunchedEffect(tab, showSplashLabels, showReleaseNotes, showAiAssistant, showCompanionScope) { glassProgress = 0f }
+    LaunchedEffect(tab, showSplashLabels, showReleaseNotes, showAiAssistant, showCompanionScope, showScopedService) { glassProgress = 0f }
     var detailApp by remember { mutableStateOf<AppEntry?>(null) }
     var addRulePkg by remember { mutableStateOf<String?>(null) }
     /*
@@ -442,11 +443,12 @@ private fun MainScreenContent(
      * 这里按层补上返回栈：对话框 → 二级页 → 首页 tab → 交给系统退出。
      */
     androidx.activity.compose.BackHandler(
-        enabled = addRulePkg != null || detailApp != null || showSplashLabels || showReleaseNotes || showAiAssistant || showCompanionScope || tab != 0
+        enabled = addRulePkg != null || detailApp != null || showSplashLabels || showReleaseNotes || showAiAssistant || showCompanionScope || showScopedService || tab != 0
     ) {
         when {
             addRulePkg != null -> addRulePkg = null
             detailApp != null -> detailApp = null
+            showScopedService -> showScopedService = false
             showCompanionScope -> showCompanionScope = false
             showAiAssistant -> showAiAssistant = false
             showSplashLabels -> showSplashLabels = false
@@ -600,7 +602,7 @@ private fun MainScreenContent(
             // 与设置 → 常见问题一致：子页从右侧进出，母页向左退 1/10；不单独移动图标。
             val tabStateHolder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
             AnimatedContent(
-                targetState = Triple(detailApp, showSplashLabels, if (showCompanionScope) 3 else if (showAiAssistant) 2 else if (showReleaseNotes) 1 else 0),
+                targetState = Triple(detailApp, showSplashLabels, if (showScopedService) 4 else if (showCompanionScope) 3 else if (showAiAssistant) 2 else if (showReleaseNotes) 1 else 0),
                 transitionSpec = {
                     if (targetState.first != null || targetState.second || targetState.third != 0) {
                         ((slideInHorizontally { it } + fadeIn()) togetherWith
@@ -629,6 +631,9 @@ private fun MainScreenContent(
                         isCurrent = showSplashLabels,
                         onBack = { showSplashLabels = false }
                     )
+                } else if (extraPage == 4) {
+                    com.sheepskip.app.ui.pages.CompanionScopePage(settings, showScopedService,
+                        onBack = { showScopedService = false }, scopedService = true)
                 } else if (extraPage == 3) {
                     com.sheepskip.app.ui.pages.CompanionScopePage(settings, showCompanionScope,
                         onBack = { showCompanionScope = false })
@@ -666,14 +671,15 @@ private fun MainScreenContent(
                             3 -> RecordsPage(settings, store)
                             else -> AboutPage(settings, onForegroundServiceChange = onForegroundServiceChange,
                                 onOpenReleaseNotes = { showReleaseNotes = true },
-                                onOpenCompanionScope = { showCompanionScope = true })
+                                onOpenCompanionScope = { showCompanionScope = true },
+                                onOpenScopedService = { showScopedService = true })
                         }
                     }
                 }
             }
         }
 
-        if (detailApp == null && !showSplashLabels && !showReleaseNotes && !showAiAssistant && !showCompanionScope) {
+        if (detailApp == null && !showSplashLabels && !showReleaseNotes && !showAiAssistant && !showCompanionScope && !showScopedService) {
             FloatingNavBar(
                 tabs = tabs,
                 current = tab,

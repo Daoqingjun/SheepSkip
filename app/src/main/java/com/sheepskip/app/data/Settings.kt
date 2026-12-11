@@ -123,6 +123,29 @@ class Settings private constructor(
      * 又看到旧状态。这类设置都是几十字节的小数据, 同步写一次的代价远小于状态对不上。
      */
 
+    val scopedServiceEnabled: Boolean
+        get() = sp.getBoolean("scoped_service_enabled", false)
+
+    fun setScopedServiceEnabled(enabled: Boolean): Boolean {
+        if (enabled && context?.let { !com.sheepskip.app.SkipService.canWriteSecure(it) ||
+                !com.sheepskip.app.priv.ScopedServiceController.status.value.available } == true) return false
+        val ok = sp.edit().putBoolean("scoped_service_enabled", enabled).commit()
+        if (ok) { bump(); context?.let { com.sheepskip.app.priv.ScopedServiceController.refresh() } }
+        return ok
+    }
+
+    fun scopedServiceApps(): Set<String> = sp.getStringSet("scoped_service_apps", emptySet()).orEmpty().toSet()
+    fun setScopedServiceApp(pkg: String, enabled: Boolean): Boolean {
+        if (pkg.isBlank() || pkg == packageName) return false
+        val ok = synchronized(sp) {
+            val previous = scopedServiceApps()
+            val next = if (enabled) previous + pkg else previous - pkg
+            next == previous || sp.edit().putStringSet("scoped_service_apps", next).commit()
+        }
+        if (ok) { bump(); context?.let { com.sheepskip.app.priv.ScopedServiceController.changed() } }
+        return ok
+    }
+
     /** Independent from rule switches and the rule whitelist. Empty means no app is selected. */
     fun companionPausedApps(): Set<String> = sp.getStringSet("companion_paused_apps", emptySet()).orEmpty().toSet()
 
@@ -245,8 +268,8 @@ class Settings private constructor(
     // ---- 应用白名单 (整包不碰) ----
     /*
      * 白名单整包免扫描；应用总闸暂停时保留类别选择。
-     * 普通系统应用按已缓存身份派生默认白名单，明确的全局开屏例外除外。
-     * 用户手动加入优先；移出默认白名单只解除免扫描，不扩大规则的原生范围。
+     * 无专属规则且无适用全局开屏的系统组件派生默认白名单；桌面应用按默认策略准入。
+     * 用户手动加入优先；订阅逐包排除与原有分组/类别关闭不因退出白名单而开启。
      */
 
     /** 用户正向白名单；系统默认白名单由回调派生，不批量写入偏好。 */
@@ -1684,6 +1707,16 @@ class Settings private constructor(
             "com.nearme.gamecenter|global_splash",
             "com.oneplus.bbs|global_splash",
             "com.oneplus.brickmode|global_splash",
+            // 2026-12-11 用户点名：系统内置工具默认不跑全局开屏，避免在相册/文件/通讯录类页面误点。
+            "com.coloros.gallery3d|global_splash",       // 相册
+            "com.android.documentsui|global_splash",     // 文件
+            "com.coloros.digitalwellbeing|global_splash",// 数字健康与家人守护
+            "com.android.contacts|global_splash",        // 电话本
+            "com.oplus.aimemory|global_splash",          // 小布记忆
+            "com.heytap.speechassist|global_splash",     // 小布助手
+            "com.heytap.cloud|global_splash",            // 云服务
+            "com.android.stk|global_splash",             // SIM 卡工具包
+            "com.oplus.camera|global_splash",            // 相机
             "com.oplus.aipaper|global_splash",
             "com.oplus.consumerIRApp|global_splash",
             "com.oplus.melody|global_splash",

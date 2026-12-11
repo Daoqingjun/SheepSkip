@@ -14,10 +14,16 @@
 
 ## 二、版本号
 
-| 字段 | 规则 | 示例 |
+| 字段 | 规则 | 读取来源 |
 |---|---|---|
-| `versionName` | `2.3.YYMMDD.月内流水`，流水号同月递增、换月重置 | `2.3.261210.92` |
-| `versionCode` | `yyyymmddNN`，独立日序，必须大于已交付版本 | `2026121003` |
+| `versionName` | `2.3.YYMMDD.月内流水`，流水号同月递增、换月重置 | `app/build.gradle.kts` |
+| `versionCode` | `yyyymmddNN`，独立日序，必须大于已交付版本 | `app/build.gradle.kts` |
+
+文档和测试不维护“当前版本号”副本。构建版本从 Gradle 配置读取；更新通道的版本与简版说明从
+`update/sheepskip_update.json` 读取，并在构建时生成应用内发布信息。开发候选版允许领先更新通道，
+正式发布时再让清单与最终 APK 的元数据一致。详细日志保留 `update/sheepskip-changelog.txt` 原文，
+最新标题须与清单版本一致；简版与详版不要求逐字相同，历史正文不随开发构建改写。
+这两个公开发布信息文件须随源码保留；`update/` 中其余个人部署文件继续忽略。
 
 ## 三、签名
 
@@ -56,7 +62,7 @@ Gradle 只签 v2/v3，**不含 lineage**。直接发布 `assembleRelease` 的产
 ```bash
 update/sign-lineage.sh \
   app/build/outputs/apk/release/app-release.apk \
-  dist/SheepSkip-2.3.261210.92.apk
+  dist/sheepskip-signed.apk
 ```
 
 脚本用新证书签 v2/v3，再用 `--next-signer` 加旧证书与 `--lineage` 写入轮换链。
@@ -68,7 +74,7 @@ update/sign-lineage.sh \
 校验签名：
 
 ```bash
-$ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs -v dist/SheepSkip-*.apk \
+$ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs -v dist/sheepskip-signed.apk \
   | grep -E "Verified using|SHA-256"
 ```
 
@@ -93,8 +99,8 @@ $ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs -v dist/SheepSki
 补签后再记录体积与哈希：
 
 ```bash
-ls -l dist/SheepSkip-*.apk
-sha256sum dist/SheepSkip-*.apk
+ls -l dist/sheepskip-signed.apk
+sha256sum dist/sheepskip-signed.apk
 ```
 
 ## 五、提交与打 tag
@@ -102,21 +108,22 @@ sha256sum dist/SheepSkip-*.apk
 tag 必须指向**构建该 APK 时所用的那个提交**，否则 GPL 要求的「对应源码」与实际二进制不符。
 
 ```bash
+VERSION_NAME="$(python -c 'import json; print(json.load(open("app/build/outputs/apk/release/output-metadata.json", encoding="utf-8"))["elements"][0]["versionName"])')"
 git add -A
-git commit -m "release: 2.3.261210.92"
-git tag -a v2.3.261210.92 -m "羊跳跳 2.3.261210.92"
+git commit -m "release: $VERSION_NAME"
+git tag -a "v$VERSION_NAME" -m "羊跳跳 $VERSION_NAME"
 git push origin main
-git push origin v2.3.261210.92
+git push origin "v$VERSION_NAME"
 ```
 
 ## 六、创建 GitHub Release
 
 在仓库 Releases 页面新建，或在命令行用 API：
 
-- **Tag**：`v2.3.261210.92`（与 `versionName` 一致）
-- **标题**：`羊跳跳 2.3.261210.92`
+- **Tag**：`v${VERSION_NAME}`（从最终 APK 的 `output-metadata.json` 读取）
+- **标题**：`羊跳跳 ${VERSION_NAME}`
 - **正文**：用户可见的更新说明，只写实际改动，不写开发过程
-- **附件**：`app-release.apk` 重命名为 `SheepSkip-2.3.261210.92.apk` 后上传
+- **附件**：补签后的 APK 重命名为 `SheepSkip-${VERSION_NAME}.apk` 后上传
 - **源码**：GitHub 会为 tag 自动生成 `Source code (zip/tar.gz)`，保留即可
 
 ## 七、GPL-3.0 合规检查

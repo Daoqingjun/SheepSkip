@@ -59,6 +59,7 @@ internal object PureCompanionController {
 
     private fun shouldRun(context: Context) = AutomationRuntime.active &&
         AutomationRuntime.isSelected(context) && !A11yRestore.isExplicitOff(context) &&
+        !com.sheepskip.app.priv.ScopedServiceController.blocks(context) &&
         CompanionScopePolicy.allows(foregroundPkg, pausedApps)
 
     fun onScopeChanged(context: Context) {

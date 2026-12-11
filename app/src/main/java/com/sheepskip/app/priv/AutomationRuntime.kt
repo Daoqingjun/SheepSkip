@@ -96,6 +96,7 @@ object AutomationRuntime {
                 if (active) return@withLock true
                 PureCompanionController.onForegroundChanged(context, null)
                 if (!explicit && (!selected || !desired(context))) return@withLock false
+                if (ScopedServiceController.blocks(context)) return@withLock false
                 status.value = Status(busy = true, message = "正在连接特权自动化")
                 var candidate: Session? = null
                 try {
@@ -189,15 +190,21 @@ object AutomationRuntime {
         // Invalidate action guards synchronously, before waiting for the serialized close.
         val old = session
         old?.effective = false
+        status.value = status.value.copy(connected = false, matching = false, busy = true, message = "正在关闭自动化")
+        KeepAliveDiagnostics.record(context, "automation_stop_phase", message, "requested:$ticket")
         scope.launch {
             lock.withLock {
                 if (generation.get() != ticket) return@withLock
+                KeepAliveDiagnostics.record(context, "automation_stop_phase", message, "lock_acquired")
                 val current = session
                 session = null
                 PureCompanionController.onForegroundChanged(context, null)
                 PureCompanionController.reconcileNow(context)
+                KeepAliveDiagnostics.record(context, "automation_stop_phase", message, "companion_closed")
                 current?.close()
+                KeepAliveDiagnostics.record(context, "automation_stop_phase", message, "connection_closed")
                 current?.host?.awaitClosed()
+                KeepAliveDiagnostics.record(context, "automation_stop_phase", message, "host_drained")
                 if (!keepSelected) writeIntent(context, false, false)
                 status.value = Status(message = message)
                 AppState.serviceRunning.value = !selected && SkipService.instance != null
@@ -222,7 +229,7 @@ object AutomationRuntime {
     }
 
     fun checkEvent(context: Context, reason: String) {
-        if (!isSelected(context)) return
+        if (!isSelected(context) || ScopedServiceController.blocks(context)) return
         initialize(context)
         if (!desired(context) || A11yRestore.isExplicitOff(context)) return
         if (reason == "screen_on" || reason == "user_present") session?.screenChanged(reason == "screen_on")
@@ -333,7 +340,8 @@ object AutomationRuntime {
             }
         }, onFailure = { RunLog.w("AUTOMATION ingress: ${it.message}") })
 
-        fun canMatch() = effective && session === this && interactive && maskReady && !quiet && !settings.silentMode
+        fun canMatch() = effective && session === this && interactive && maskReady && !quiet && !settings.silentMode &&
+            !ScopedServiceController.blocks(context)
         private suspend fun input(block: suspend () -> Unit): Boolean {
             checkGkdActionGuard()
             if (!canMatch()) return false

@@ -16,33 +16,44 @@ class ReleaseNotesTest {
             "2.1.261130.250" to "d813849eef74634e3ed81903de31a4e1b04362ae85f221113f6a11c96f94bc12",
             "2.0.261122.178" to "45f5d96ea88e65a54d02c94c044e036b782be79ddc9ff157b4719fec430b3b26"
         )
-        assertEquals(publishedBodyDigests.keys.toList(), ReleaseNotes.history.map { it.version })
-        for (note in ReleaseNotes.history) {
+        assertEquals(publishedBodyDigests.keys.toList(),
+            ReleaseNotes.history.map { it.version }.filter { it in publishedBodyDigests })
+        for (note in ReleaseNotes.history.filter { it.version in publishedBodyDigests }) {
             val actual = MessageDigest.getInstance("SHA-256").digest(note.body.toByteArray(Charsets.UTF_8))
                 .joinToString("") { "%02x".format(it.toInt() and 0xff) }
             assertEquals(note.version, publishedBodyDigests.getValue(note.version), actual)
         }
     }
 
-    @Test fun updateDialogManifestAndHistoryUseTheSameUserApprovedText() {
+    @Test fun publishedVersionAndCurrentCopyAreReadFromTheUpdateManifest() {
         val manifest = kotlinx.serialization.json.Json.parseToJsonElement(
             java.io.File("../update/sheepskip_update.json").readText()) as kotlinx.serialization.json.JsonObject
-        assertEquals("\"2.3.261210.92\"", manifest.getValue("versionName").toString())
-        assertEquals("2026121003", manifest.getValue("versionCode").toString())
+        assertEquals(kotlinx.serialization.json.JsonPrimitive(com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_NAME),
+            manifest.getValue("versionName"))
+        assertEquals(kotlinx.serialization.json.JsonPrimitive(com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_CODE),
+            manifest.getValue("versionCode"))
         assertEquals(kotlinx.serialization.json.JsonPrimitive(ReleaseNotes.currentBody), manifest.getValue("notes"))
+        // 构建版本可以领先更新通道，但不能把旧候选误当成新发布版本。
+        assertTrue(com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_CODE > 0)
+        assertTrue(com.sheepskip.app.BuildConfig.VERSION_CODE.toLong() >= com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_CODE)
         val changelog = java.io.File("../update/sheepskip-changelog.txt").readText()
-        val newest = changelog.substringBefore("羊跳跳 2.3.261210.90")
-        assertEquals(ReleaseNotes.currentBody.lines(), newest.lines().filter { it.matches(Regex("[1-3]、.*")) })
-        assertTrue(changelog.contains("羊跳跳 2.3.261210.90 更新说明"))
-        assertTrue(changelog.contains("羊跳跳 2.2.261205.73 更新说明"))
+        val headers = Regex("(?m)^羊跳跳 (\\S+) 更新说明\\r?$").findAll(changelog).toList()
+        assertTrue("详细日志必须包含发布版本", headers.isNotEmpty())
+        assertEquals(com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_NAME, headers.first().groupValues[1])
+        val latestBody = changelog.substring(headers.first().range.last + 1,
+            headers.getOrNull(1)?.range?.first ?: changelog.length)
+        // 清单为简版、日志为详版，比较条目编号，不改写用户原文来凑逐字相同。
+        fun itemNumbers(text: String) = Regex("(?m)^(\\d+)、").findAll(text).map { it.groupValues[1] }.toList()
+        assertTrue(ReleaseNotes.currentBody.isNotBlank())
+        assertEquals(itemNumbers(ReleaseNotes.currentBody), itemNumbers(latestBody))
+        for (header in headers.drop(1))
+            assertTrue("详细日志历史不能丢失：${header.groupValues[1]}",
+                ReleaseNotes.history.any { it.version == header.groupValues[1] })
+        assertEquals(ReleaseNotes.history.size, ReleaseNotes.history.map { it.version }.distinct().size)
     }
 
-    @Test fun currentCopyIsVerbatimAndNotASeparatePublishedVersion() {
-        assertEquals(listOf(
-            "1、修复新装应用误进白名单。",
-            "2、应用的筛选、排序选择后实时记忆状态，退出进程后保持不变。",
-            "3、撤销天猫精灵、迅雷、彩云的额外动作限制，恢复原生规则动作。"
-        ), ReleaseNotes.currentBody.lines())
+    @Test fun currentPublishedCopyIsNotDuplicatedInArchivedHistory() {
+        assertFalse(ReleaseNotes.history.any { it.version == com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_NAME })
         assertFalse(ReleaseNotes.history.any { it.body == ReleaseNotes.currentBody })
     }
 }

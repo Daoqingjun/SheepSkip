@@ -107,6 +107,7 @@ object A11yRestore {
         (prefs(context).getBoolean(KEY_ON, false) || isMainAuthorized(context))
 
     fun checkEvent(context: Context, reason: String) {
+        if (com.sheepskip.app.priv.ScopedServiceController.blocks(context)) return
         if (com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) {
             com.sheepskip.app.priv.AutomationRuntime.checkEvent(context, reason)
             return
@@ -150,6 +151,7 @@ object A11yRestore {
     @Synchronized
     fun recordExplicitDisable(context: Context, result: Boolean) {
         prefs(context).edit().putBoolean(KEY_OFF, true).putBoolean(KEY_OFF_CONFIRMED, result).remove(KEY_PENDING).commit()
+        com.sheepskip.app.priv.ScopedServiceController.onUserStopped(context)
         append(context, "explicit_user_disable", "user_action", if (result) "success" else "failed")
     }
 
@@ -255,6 +257,7 @@ object A11yRestore {
 
     fun onSettingsChanged(context: Context) {
         PureCompanionController.reconcile(context)
+        if (com.sheepskip.app.priv.ScopedServiceController.blocks(context)) return
         if (com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) return
         if (repairing || stopping) return
         val on = isMainAuthorized(context)
@@ -329,6 +332,7 @@ object A11yRestore {
 
     @Synchronized
     private fun recover(context: Context, reason: String, forceRebind: Boolean): Boolean {
+        if (com.sheepskip.app.priv.ScopedServiceController.blocks(context)) return false
         if (com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) {
             com.sheepskip.app.priv.AutomationRuntime.checkEvent(context, reason)
             return false

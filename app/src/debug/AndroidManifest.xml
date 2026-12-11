@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <instrumentation android:name="com.sheepskip.app.ScopedCloseInstrumentation"
+        android:targetPackage="com.sheepskip.app" android:functionalTest="true" />
+    <instrumentation android:name="com.sheepskip.app.SystemAppScopeInstrumentation"
+        android:targetPackage="com.sheepskip.app" android:functionalTest="true" />
+</manifest>

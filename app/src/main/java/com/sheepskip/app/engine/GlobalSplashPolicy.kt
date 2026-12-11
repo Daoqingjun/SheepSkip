@@ -117,6 +117,12 @@ internal object GlobalSplashPolicy {
         return result.toList()
     }
 
+    /** 仅补订阅未声明的系统应用默认范围，不覆盖逐包排除或同名专属组让位。 */
+    fun defaultSystemAppAllowed(group: li.gkd.app.subscription.RawSubscription.RawGlobalGroup,
+        pkg: String, hasLauncherEntry: Boolean, excludedByAppGroup: Set<String>): Boolean =
+        hasLauncherEntry && group.matchSystemApp != false && group.matchAnyApp != false &&
+            group.apps.orEmpty().none { it.id == pkg } && pkg !in excludedByAppGroup
+
     /** 用户关键词按字面包含匹配，原生选择器转义；不把它当正则或 GKD 表达式执行。 */
     fun customLabelSelector(labels: Set<String>): String? {
         val normalized = labels.mapNotNull(::normalizeCustomLabel).distinct().sorted()

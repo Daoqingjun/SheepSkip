@@ -6,6 +6,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SettingsSwitchTest {
+    @Test fun scopedClosePreferencesAreIndependentAndPersisted() {
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF)
+        settings.setCompanionPaused(OTHER, true)
+        settings.setGroupEnabled(APP, GROUP, false)
+        val before = prefs.all
+        assertFalse(settings.scopedServiceEnabled)
+        assertTrue(settings.scopedServiceApps().isEmpty())
+        assertTrue(settings.setScopedServiceApp(APP, true))
+        assertTrue(settings.setScopedServiceEnabled(true))
+        val restored = Settings(prefs, SELF)
+        assertTrue(restored.scopedServiceEnabled)
+        assertEquals(setOf(APP), restored.scopedServiceApps())
+        assertEquals(before, prefs.all.filterKeys { it !in setOf("scoped_service_enabled", "scoped_service_apps") })
+        assertFalse(settings.setScopedServiceApp(SELF, true))
+        assertFalse(settings.setScopedServiceApp(" ", true))
+        assertTrue(settings.setScopedServiceEnabled(false))
+        assertEquals(setOf(APP), Settings(prefs, SELF).scopedServiceApps())
+        assertTrue(settings.setScopedServiceApp(APP, false))
+        assertTrue(Settings(prefs, SELF).scopedServiceApps().isEmpty())
+    }
+
     @Test fun companionPausePersistsIndependentlyOfRulesAndWhitelist() {
         val prefs = preferences()
         val settings = Settings(prefs, SELF)
@@ -38,6 +60,69 @@ class SettingsSwitchTest {
         assertTrue(settings.isGlobalSplashEnabled(pkg))
         assertNull(settings.appEnabledOverride(pkg))
         assertEquals(before, prefs.all)
+    }
+
+    @Test fun launchableSystemDefaultsDoNotRewriteManualWhitelistOrDisabledSwitches() {
+        val prefs = preferences()
+        val pkg = "system.browser"
+        val settings = Settings(prefs, SELF, hasDedicatedSplash = { false },
+            hasGlobalSplash = { it == pkg }, defaultSystemWhitelisted = { it == "hidden.system" },
+            hasGlobalSplashCandidate = { true })
+        val before = prefs.all
+        assertFalse(settings.isWhitelisted(pkg))
+        assertTrue(settings.isWhitelisted("hidden.system"))
+        assertTrue(settings.isAppEnabled(pkg))
+        assertTrue(settings.isGlobalSplashEnabled(pkg))
+        assertTrue(settings.explicitGlobalSplashApps().isEmpty())
+        assertEquals(before, prefs.all)
+        settings.setGlobalSplashEnabledFromAppDetail(pkg, false)
+        assertFalse(settings.isGlobalSplashEnabled(pkg))
+        assertFalse(settings.isAppEnabled(pkg))
+        settings.setGlobalSplashEnabledFromAppDetail(pkg, true)
+        settings.setAppEnabled(pkg, false)
+        assertFalse(settings.isGlobalSplashEnabled(pkg))
+        settings.setAppEnabled(pkg, true)
+        settings.setWhitelisted(pkg, true)
+        assertFalse(settings.isGlobalSplashEnabled(pkg))
+        assertFalse(settings.isAppEnabled(pkg))
+        assertTrue(Settings(prefs, SELF, hasGlobalSplash = { true }).isWhitelisted(pkg))
+    }
+
+    @Test fun systemDedicatedPopupCanBeSelectedWithoutTurningOnExcludedGlobalSplash() {
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF, hasDedicatedSplash = { false }, hasGlobalSplash = { false },
+            defaultSystemWhitelisted = { false }, hasGlobalSplashCandidate = { true })
+        assertFalse(settings.isWhitelisted(APP))
+        assertFalse(settings.isAppEnabled(APP))
+        assertFalse(settings.isGlobalSplashEnabled(APP))
+        settings.setTypeEnabledFromAppDetail(APP, "popup", true)
+        assertTrue(settings.isAppEnabled(APP))
+        assertFalse(settings.isGlobalSplashEnabled(APP))
+        assertNull(settings.typeEnabledOverride(APP, Settings.GLOBAL_SPLASH_TYPE))
+        settings.setWhitelisted(APP, true)
+        assertFalse(settings.isAppEnabled(APP))
+    }
+
+    @Test fun builtInSystemToolsKeepGlobalSplashOffByDefaultUntilUserTurnsThemOn() {
+        // 2026-12-11 用户点名：这些系统内置工具默认不参与全局开屏。
+        val pkgs = listOf("com.coloros.gallery3d", "com.android.documentsui",
+            "com.coloros.digitalwellbeing", "com.android.contacts", "com.oplus.aimemory",
+            "com.heytap.speechassist", "com.heytap.cloud", "com.android.stk", "com.oplus.camera")
+        val settings = Settings(preferences(), SELF, hasDedicatedSplash = { false },
+            hasGlobalSplash = { true }, hasGlobalSplashCandidate = { true })
+        for (pkg in pkgs) {
+            assertTrue(pkg, "$pkg|${Settings.GLOBAL_SPLASH_TYPE}" in Settings.DEFAULT_DISABLED_TYPES)
+            assertFalse(pkg, settings.isGlobalSplashEnabled(pkg))
+            assertFalse(pkg, settings.isAppEnabled(pkg))
+            // 未手选时按内置默认关闭；存储里没有人为开关记录。
+            assertFalse(pkg, settings.typeEnabledOverride(pkg, Settings.GLOBAL_SPLASH_TYPE) != false)
+            assertTrue(pkg, settings.isTypeDefaultDisabled(pkg, Settings.GLOBAL_SPLASH_TYPE))
+        }
+        // 默认关闭不等于锁定：用户仍可在详情页单独开启。
+        val pkg = pkgs.first()
+        settings.setGlobalSplashEnabledFromAppDetail(pkg, true)
+        assertTrue(settings.isGlobalSplashEnabled(pkg))
+        assertTrue(settings.isAppEnabled(pkg))
     }
 
     @Test fun listFilterAndSortChoicesCommitImmediatelyAndRestoreWithNoRuleChanges() {

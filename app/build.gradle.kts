@@ -10,6 +10,11 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+// 更新通道是已准备发布的信息，允许落后于当前开发候选版；界面与测试均从文件读取。
+val publishedUpdate = groovy.json.JsonSlurper().parse(rootProject.file("update/sheepskip_update.json")) as Map<*, *>
+fun publishedString(key: String): String = groovy.json.JsonOutput.toJson(
+    requireNotNull(publishedUpdate[key] as? String) { "更新清单缺少 $key" })
+
 android {
     namespace = "com.sheepskip.app"
     /*
@@ -45,8 +50,13 @@ android {
          * 「装的是 1.x 还是 2.0」—— 2026-11-06 那次两台机器都显示 v1.0 的排查
          * 就是版本号分不清导致的。
          */
-        versionCode = 2026121009
-        versionName = "2.3.261210.98"
+        versionCode = 2026121102
+        versionName = "2.4.261211.101"
+        buildConfigField("String", "PUBLISHED_VERSION_NAME", publishedString("versionName"))
+        buildConfigField("long", "PUBLISHED_VERSION_CODE", "${requireNotNull(publishedUpdate["versionCode"] as? Number).toLong()}L")
+        buildConfigField("String", "PUBLISHED_RELEASE_NOTES", publishedString("notes"))
+        buildConfigField("String", "PUBLISHED_CHANGELOG", groovy.json.JsonOutput.toJson(
+            rootProject.file("update/sheepskip-changelog.txt").readText()))
     }
 
     /*
@@ -347,3 +357,9 @@ val builtinRuleVersionCheck by tasks.registering {
     }
 }
 tasks.named("preBuild").configure { dependsOn(builtinRuleVersionCheck) }
+
+// 日志只在测试中读取；内容变化也必须使一致性测试失效重跑。
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    inputs.files(rootProject.file("update/sheepskip_update.json"),
+        rootProject.file("update/sheepskip-changelog.txt"))
+}

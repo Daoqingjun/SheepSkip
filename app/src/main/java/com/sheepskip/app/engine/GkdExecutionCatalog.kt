@@ -21,6 +21,7 @@ internal class GkdExecutionCatalog(
     private val nativeDocuments: List<GkdRuleDocument.Loaded> = emptyList(),
     private val globalSplashEnabledApps: Set<String> = emptySet(),
     private val customSplashLabels: Set<String> = emptySet(),
+    private val launchableSystemApps: Set<String> = emptySet(),
 ) {
     private val supplementRules = java.util.Collections.newSetFromMap(
         java.util.IdentityHashMap<ResolvedRule, Boolean>())
@@ -75,7 +76,7 @@ internal class GkdExecutionCatalog(
         val globalGroups = arrayListOf<ResolvedGlobalGroup>()
         val installed = (apps.keys.map { it.first } + globals.values.flatMap { entry ->
             entry.group.apps.orEmpty().map { it.id } + entry.group.rules.flatMap { raw -> raw.apps.orEmpty().map { it.id } }
-        }).distinct().mapNotNull { pkg -> appInfo(pkg)?.let { pkg to it } }.toMap()
+        } + launchableSystemApps).distinct().mapNotNull { pkg -> appInfo(pkg)?.let { pkg to it } }.toMap()
         // Scope keys are local to an app AND subscription. Global rules have a separate domain.
         val domains = linkedMapOf<Pair<RawSubscription, String?>,
             MutableMap<RawSubscription.RawGroupProps, List<ResolvedRule>>>()
@@ -111,15 +112,24 @@ internal class GkdExecutionCatalog(
                         raw.copy(anyMatches = raw.anyMatches.orEmpty() + labelSelector)
                     else raw.copy(matches = raw.matches.dropLast(1) + "(${raw.matches.last()}) || ($labelSelector)")
                 })
-            val group = ResolvedGlobalGroup(effectiveGroup, entry.subscription, SubsItem(entry.subscription.id), config)
-            val rules = effectiveGroup.rules.mapIndexed { index, raw ->
+            val defaultApps = if (GkdJson5Converter.ruleType(entry.group.name, "") == SkipType.SPLASH.key)
+                launchableSystemApps.filter { pkg ->
+                    GlobalSplashPolicy.defaultSystemAppAllowed(entry.group, pkg, true,
+                        entry.subscription.globalGroupAppGroupNameDisableMap[entry.group.key].orEmpty())
+                } else emptyList()
+            // 仅派生运行时逐包范围；不改源文档，也不用 !app 覆盖订阅的页面/版本限制。
+            val scopedGroup = if (defaultApps.isEmpty()) effectiveGroup else effectiveGroup.copy(
+                apps = effectiveGroup.apps.orEmpty() + defaultApps.map {
+                    RawSubscription.RawGlobalApp(it, null, null, null, null, null) })
+            val group = ResolvedGlobalGroup(scopedGroup, entry.subscription, SubsItem(entry.subscription.id), config)
+            val rules = scopedGroup.rules.mapIndexed { index, raw ->
                 GlobalRule(raw, group, installed, runtime).also { rule ->
                     identify(rule, entry.subscription, "", entry.group, index)
                 }
             }
             globalGroups.add(group)
             globalRules.addAll(rules.filter { identities.containsKey(it) })
-            domains.getOrPut(entry.subscription to null) { linkedMapOf() }[effectiveGroup] = rules
+            domains.getOrPut(entry.subscription to null) { linkedMapOf() }[scopedGroup] = rules
         }
         for (domain in domains.values) domain.values.flatten().forEach { it.bindGroupRules(domain) }
         RuleSummary(globalRules = globalRules, globalGroups = globalGroups,

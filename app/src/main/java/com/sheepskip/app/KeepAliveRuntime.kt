@@ -104,6 +104,8 @@ object KeepAliveRuntime {
         }
         if ((reason == "screen_on" || reason == "user_present") && now - lastWake < 1_000L) return
         if (reason == "screen_on" || reason == "user_present") lastWake = now
+        if (reason == "screen_on" || reason == "user_present")
+            com.sheepskip.app.priv.ScopedServiceController.refresh()
         A11yRestore.checkEvent(app, reason)
     }
 

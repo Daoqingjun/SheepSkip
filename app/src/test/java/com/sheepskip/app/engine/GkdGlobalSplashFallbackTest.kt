@@ -223,6 +223,63 @@ class GkdGlobalSplashFallbackTest {
         assertTrue(original.rules.first().anyMatches.orEmpty().none { it.contains("No thanks", true) })
     }
 
+    @Test fun launchableSystemDefaultsOnlyExpandSplashAndPreserveNativeRestrictions() {
+        val pkg = "system.browser"
+        fun load(props: String = "", ruleProps: String = "", dedicated: String = "") =
+            GkdNativeLoader.load("""{id:667,name:'test',version:1,globalGroups:[
+                {key:0,name:'开屏广告-全局',$props rules:[{matches:'[text="跳过"]',$ruleProps}]},
+                {key:1,name:'更新提示-全局',rules:[{matches:'[text="更新"]'}]}
+            ],apps:[$dedicated]}""")
+        fun graph(loaded: GkdNativeLoader.Loaded, icons: Set<String> = setOf(pkg)) =
+            GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten() + loaded.global,
+                RuleRuntime(environment = { RuleMatchEnvironment("home.app", setOf(pkg, "hidden.system", "home.app")) }),
+                { id -> li.gkd.app.model.AppInfo(id, id, 5, "5", true, 0, false, 0) },
+                { _, _ -> true }, launchableSystemApps = icons)
+        fun splashAt(loaded: GkdNativeLoader.Loaded, activity: String? = null,
+            icons: Set<String> = setOf(pkg)) = graph(loaded, icons).let { g ->
+            ForegroundRuleSnapshot(TopActivity(pkg, activity), false, g.summary(pkg)).globalRules
+                .filter { g.identities[it]?.isUnifiedGlobalSplash == true }
+        }
+        val ordinary = load()
+        assertTrue(splashAt(ordinary).isNotEmpty())
+        assertTrue(splashAt(ordinary, icons = emptySet()).isEmpty())
+        val base = graph(ordinary)
+        assertTrue(ForegroundRuleSnapshot(TopActivity(pkg), false, base.summary(pkg)).globalRules
+            .all { base.identities[it]?.isUnifiedGlobalSplash == true })
+        assertTrue(ForegroundRuleSnapshot(TopActivity("hidden.system"), false,
+            base.summary("hidden.system")).globalRules.isEmpty())
+        assertTrue(ForegroundRuleSnapshot(TopActivity("home.app"), false,
+            base.summary("home.app")).globalRules.isEmpty())
+        assertTrue(splashAt(load("apps:[{id:'$pkg',enable:false}],")).isEmpty())
+        assertTrue(splashAt(load("matchSystemApp:false,")).isEmpty())
+        assertTrue(splashAt(load("matchAnyApp:false,")).isEmpty())
+        assertTrue(splashAt(load("apps:[{id:'$pkg',enable:true}],"), icons = emptySet()).isNotEmpty())
+        val scoped = load(ruleProps = "apps:[{id:'$pkg',activityIds:['.Splash'],excludeActivityIds:['.SplashPay'],versionCode:{include:[5]}}]")
+        assertTrue(splashAt(scoped, "$pkg.Splash").isNotEmpty())
+        assertTrue(splashAt(scoped, "$pkg.Home").isEmpty())
+        assertTrue(splashAt(scoped, "$pkg.SplashPay").isEmpty())
+        assertTrue(splashAt(load(ruleProps = "apps:[{id:'$pkg',versionCode:{include:[99]}}]")).isEmpty())
+        val dedicated = "{id:'$pkg',groups:[{key:2,name:'开屏广告',rules:[{matches:'[text=\"专属\"]'}]}]}"
+        assertTrue(splashAt(load("disableIfAppGroupMatch:'开屏广告',", dedicated = dedicated)).isEmpty())
+        assertNull("源订阅不得被默认策略改写", ordinary.subscription.globalGroups.first().matchSystemApp)
+    }
+
+    @Test fun bundledSystemBrowserGlobalScopeAndPopupOnlyAppsKeepNativeChoices() {
+        val loaded = GkdNativeLoader.load(File("src/main/assets/gkd.json5").readText())
+        val pkgs = setOf("com.heytap.browser", "com.android.thememanager", "com.xiaomi.market", "com.bbk.theme")
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten() + loaded.global,
+            RuleRuntime(environment = { RuleMatchEnvironment(systemAppIds = pkgs) }),
+            { id -> li.gkd.app.model.AppInfo(id, id, 1, "1", true, 0, false, 0) },
+            { _, _ -> true }, launchableSystemApps = pkgs)
+        fun hasGlobal(pkg: String) = ForegroundRuleSnapshot(TopActivity(pkg), false, graph.summary(pkg))
+            .globalRules.any { graph.identities[it]?.isUnifiedGlobalSplash == true }
+        assertTrue(hasGlobal("com.heytap.browser"))
+        assertTrue(hasGlobal("com.android.thememanager"))
+        assertTrue(hasGlobal("com.xiaomi.market"))
+        assertFalse("同名专属开屏让位不能被桌面入口覆盖", hasGlobal("com.bbk.theme"))
+        assertTrue(graph.definitions.appIdToRules.getValue("com.android.thememanager").isNotEmpty())
+    }
+
     @Test fun actualBundledDoubanRequiresManualEnableForGlobalSplash() {
         val loaded = GkdNativeLoader.load(File("src/main/assets/gkd.json5").readText())
         val global = loaded.global.filter { it.isUnifiedGlobalSplash }

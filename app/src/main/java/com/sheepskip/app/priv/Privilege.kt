@@ -127,6 +127,8 @@ object Privilege {
                 lastAutoGrantAt = now
                 lastGrantChannel = channel
                 if (com.sheepskip.app.A11yRestore.shouldRun(app)) PrivilegedTouch.prepare(app, channel)
+                ScopedServiceController.reconnect(app)
+                if (ScopedServiceController.blocks(app)) return@Thread
                 if (!SkipService.canWriteSecure(app) && channel != Channel.NONE) {
                     val r = exec(app, channel,
                         "pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS", 5_000L)

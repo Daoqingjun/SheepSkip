@@ -3,15 +3,11 @@ package com.sheepskip.app.ui.pages
 internal data class ReleaseNote(val version: String, val body: String)
 
 internal object ReleaseNotes {
-    // 正文保留定稿原文；测试包和开发记录不进入已发布历史。
-    val currentBody = """
-        1、修复新装应用误进白名单。
-        2、应用的筛选、排序选择后实时记忆状态，退出进程后保持不变。
-        3、撤销天猫精灵、迅雷、彩云的额外动作限制，恢复原生规则动作。
-    """.trimIndent()
+    // 当前发布信息由构建读取更新清单，不在源码里维护第二份版本号或正文。
+    val currentBody: String = com.sheepskip.app.BuildConfig.PUBLISHED_RELEASE_NOTES
 
     // 已发布版本按从新到旧维护。这里只收录有正式正文原件的版本。
-    val history = listOf(
+    private val archivedHistory = listOf(
         ReleaseNote("2.3.261210.90", """
             1、优化朋友圈、信息流广告、查看原图等规则，触发更加稳定。
             2、应用列表新增筛选，可显示系统应用，多种排序方式。
@@ -113,4 +109,17 @@ internal object ReleaseNotes {
                记录每一次跳过，按日 / 周 / 月 / 年查看趋势与应用排行。
         """.trimIndent())
     )
+
+    // 新归档直接取已维护的详细日志；更早的完整原件继续保持上面的正文不变。
+    val history: List<ReleaseNote> = run {
+        val text = com.sheepskip.app.BuildConfig.PUBLISHED_CHANGELOG
+        val headers = Regex("(?m)^羊跳跳 (\\S+) 更新说明\\r?$").findAll(text).toList()
+        val fromFile = headers.mapIndexed { index, header ->
+            ReleaseNote(header.groupValues[1], text.substring(header.range.last + 1,
+                headers.getOrNull(index + 1)?.range?.first ?: text.length).trim()
+                .removePrefix("================================").trim())
+        }.filter { it.version != com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_NAME &&
+            archivedHistory.none { old -> old.version == it.version } }
+        fromFile + archivedHistory
+    }
 }

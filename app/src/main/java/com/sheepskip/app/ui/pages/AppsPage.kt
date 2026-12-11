@@ -29,6 +29,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Color
@@ -994,7 +995,7 @@ private fun AppRow(
                     checked -> "已开启"
                     else -> "未开启"
                 }
-                onClick(label = if (companionSelection) "切换暂停伴生" else "打开详情", action = { onClick(); true })
+                onClick(label = if (companionSelection) "切换应用选择" else "打开详情", action = { onClick(); true })
             }
             .clickable { onClick() }
             .padding(horizontal = 14.dp),
@@ -1049,7 +1050,8 @@ private fun AppRow(
 }
 
 @Composable
-internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: () -> Unit) {
+internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: () -> Unit,
+    scopedService: Boolean = false) {
     val c = ls
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1059,16 +1061,31 @@ internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: 
     var showUser by rememberSaveable { mutableStateOf(true) }
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val paused = remember(settings, settings.revision.intValue) { settings.companionPausedApps() }
+    val runtime by com.sheepskip.app.priv.ScopedServiceController.status.collectAsState()
+    val title = if (scopedService) "局部关闭" else "暂停伴生"
+    val paused = remember(settings, scopedService, settings.revision.intValue) {
+        if (scopedService) settings.scopedServiceApps() else settings.companionPausedApps()
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, scopedService) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (scopedService && event == Lifecycle.Event.ON_RESUME)
+                com.sheepskip.app.priv.ScopedServiceController.reconnect(context)
+        }
+        lifecycle.addObserver(observer)
+        if (scopedService) com.sheepskip.app.priv.ScopedServiceController.reconnect(context)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     val bases = AppsListHolder.base
     LaunchedEffect(Unit) {
         if (AppsListHolder.base.isEmpty()) AppsListHolder.base = scanAppBases(context)
     }
     val entries = remember(bases) { bases.map { AppEntry(it.pkg, it.name, it.systemApp, it.firstInstallTime) } }
     val order = AppSortOrder.valueOf(sortName)
-    val rows = remember(entries, paused, query, order, showSystem, showUser) {
+    val rows = remember(entries, paused, query, order, showSystem, showUser, scopedService) {
         val comparator = appEntryComparator(order)
-        entries.filter { (if (it.systemApp) showSystem else showUser) &&
+        entries.filter { (!scopedService || it.pkg != context.packageName) &&
+            (if (it.systemApp) showSystem else showUser) &&
             (query.isBlank() || it.name.contains(query, true) || it.pkg.contains(query, true)) }
             .sortedWith(if (order == AppSortOrder.ENABLED_FIRST)
                 compareBy<AppEntry> { it.pkg !in paused }.then(comparator) else comparator)
@@ -1078,26 +1095,53 @@ internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: 
         saving = true
         val next = pkg !in paused
         scope.launch {
-            val ok = withContext(Dispatchers.IO) { settings.setCompanionPaused(pkg, next) }
+            val ok = withContext(Dispatchers.IO) {
+                if (scopedService) settings.setScopedServiceApp(pkg, next) else settings.setCompanionPaused(pkg, next)
+            }
             error = if (ok) null else "未能保存，请重试。"
             saving = false
         }
     }
     androidx.activity.compose.BackHandler(enabled = isCurrent) { if (!saving) onBack() }
     Column(Modifier.fillMaxSize().background(c.background)) {
-        SubpageHeader("暂停伴生", onBack, backEnabled = !saving)
+        SubpageHeader(title, onBack, backEnabled = !saving)
         LazyColumn(modifier = Modifier.weight(1f).navigationBarsPadding().imePadding(),
             contentPadding = PaddingValues(start = LsSpace.page, end = LsSpace.page, bottom = LsSpace.card),
             verticalArrangement = Arrangement.spacedBy(LsSpace.groupAfter)) {
             item {
-                SubpageIntro("仅在自动化模式生效。开启某个应用后，进入时暂停纯伴生，离开后恢复；不改变该应用的规则开关。可减少伴生引起的无障碍检测提示，但不保证所有应用都不提示。")
+                SubpageIntro(if (scopedService)
+                    "进入所选应用后，临时关闭羊跳跳的无障碍或自动化服务及纯伴生，离开后恢复。期间不执行规则，不影响其他软件的无障碍；不保证目标应用一定不提示。"
+                    else "仅在自动化模式生效。开启某个应用后，进入时暂停纯伴生，离开后恢复；不改变该应用的规则开关。可减少伴生引起的无障碍检测提示，但不保证所有应用都不提示。")
+                if (scopedService) {
+                    LSCard {
+                        val canChange = !saving && (runtime.available || settings.scopedServiceEnabled)
+                        SettingRow(title = "启用局部关闭", subtitle = runtime.message,
+                            modifier = if (canChange) Modifier else Modifier.then(Modifier.background(c.card)).graphicsLayer { alpha = 0.5f },
+                            trailing = {
+                                LSSwitch(checked = settings.scopedServiceEnabled,
+                                    interactive = canChange, onCheckedChange = { next ->
+                                        if (!saving) {
+                                            saving = true
+                                            scope.launch {
+                                                val ok = withContext(Dispatchers.IO) { settings.setScopedServiceEnabled(next) }
+                                                error = if (ok) null else "运行条件未就绪或保存失败，请检查 WSS 与特权服务。"
+                                                saving = false
+                                            }
+                                        }
+                                    })
+                            })
+                        Text("需要实际 WSS 授权，以及可用的 ADB / Shizuku / Root 特权前台监听。无轮询；启用后以静默常驻通知保持恢复连接。",
+                            fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary)
+                    }
+                    Spacer(Modifier.height(LsSpace.card))
+                }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     SectionHeader("应用范围", modifier = Modifier.weight(1f))
                     AppsFilterMenu(order, { sortName = it.name }, showSystem, { showSystem = it }, showUser, { showUser = it })
                 }
                 Spacer(Modifier.height(LsSpace.groupAfter))
                 AppSearchArea(query, { query = it }, rows.size, rows.count { it.pkg in paused }, 0, {}, {},
-                    countText = "${rows.size} 个应用 · 已开启暂停 ${paused.size} 个 · 点击切换")
+                    countText = "${rows.size} 个应用 · 已选择 ${paused.size} 个 · 点击切换")
                 if (error != null) Text(error!!, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
             }
             if (bases.isEmpty()) item { Box(Modifier.fillMaxWidth().padding(LsSpace.groupBefore), contentAlignment = Alignment.Center) {
