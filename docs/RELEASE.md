@@ -16,14 +16,38 @@
 
 | 字段 | 规则 | 读取来源 |
 |---|---|---|
-| `versionName` | `2.3.YYMMDD.月内流水`，流水号同月递增、换月重置 | `app/build.gradle.kts` |
+| `versionName` | `2.4.YYMMDD.月内流水`，流水号**按月重置**、换月归零重计 | `app/build.gradle.kts` |
 | `versionCode` | `yyyymmddNN`，独立日序，必须大于已交付版本 | `app/build.gradle.kts` |
+
+流水号只在换月时重置，**换主线（2.3 → 2.4）不重置为 1**：2.4 首版沿当月既有进度取 `.100`。
+`versionCode` 与流水号无关，按构建当天的日序独立递增。
 
 文档和测试不维护“当前版本号”副本。构建版本从 Gradle 配置读取；更新通道的版本与简版说明从
 `update/sheepskip_update.json` 读取，并在构建时生成应用内发布信息。开发候选版允许领先更新通道，
 正式发布时再让清单与最终 APK 的元数据一致。详细日志保留 `update/sheepskip-changelog.txt` 原文，
 最新标题须与清单版本一致；简版与详版不要求逐字相同，历史正文不随开发构建改写。
 这两个公开发布信息文件须随源码保留；`update/` 中其余个人部署文件继续忽略。
+
+## 二之二、仓库对象格式（SHA-256）
+
+本仓库初始化时指定了 `git init --object-format=sha256`，**树上所有对象哈希都是 64 位**，
+与 GitHub 默认的 SHA-1 仓库不同。这一点必须全链路统一，不能一半按 SHA-1 处理：
+
+| 场景 | 影响 | 正确做法 |
+|---|---|---|
+| GitHub contents API | 报 `malformed blob SHA` | 改用 `git ls-tree` / `git cat-file`，或 raw 地址 |
+| 第三方脚本按 40 位解析提交哈希 | 截断或误判 | 一律用 `git rev-parse` 取完整哈希 |
+| 比较远端与本地 | 长度不同容易被当成“不一致” | 直接比对完整哈希字符串 |
+| Release 的 Source code (zip/tar.gz) | 与对象格式无关，GitHub 自行打包 | 照常作为对应源码提供 |
+
+```bash
+git rev-parse HEAD                       # 64 位，不是 40 位
+git ls-tree -r --name-only origin/main   # 列远端树，不依赖 contents API
+git cat-file -p HEAD:docs/RELEASE.md     # 读某提交下的文件
+```
+
+> **不要为了兼容某个工具改回 SHA-1。** 换对象格式等于重写全部历史哈希，
+> 已发布的 tag 与提交号全部失效，GPL 的源码追溯也会断掉。
 
 ## 三、签名
 
@@ -178,7 +202,19 @@ git push origin "v$VERSION_NAME"
 - **标题**：`羊跳跳 ${VERSION_NAME}`
 - **正文**：用户可见的更新说明，只写实际改动，不写开发过程
 - **附件**：补签后的 APK 重命名为 `SheepSkip-${VERSION_NAME}.apk` 后上传
+- **正文**：用户可见的更新说明，末尾附安装包大小与 SHA-256，便于下载后核对
 - **源码**：GitHub 会为 tag 自动生成 `Source code (zip/tar.gz)`，保留即可
+
+上传后回读附件校验，确认公开下载到的字节与本地一致：
+
+```bash
+curl -L -o check.apk \
+  "https://github.com/<owner>/<repo>/releases/download/v${VERSION_NAME}/SheepSkip-${VERSION_NAME}.apk"
+sha256sum check.apk dist/sheepskip-signed.apk
+```
+
+> 国内直连 Release 附件常被限速甚至中断，可套 `https://gh-proxy.com/<原始 URL>` 中转后
+> 再比对哈希；哈希一致即证明中转未改动内容。
 
 ## 七、GPL-3.0 合规检查
 
