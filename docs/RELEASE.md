@@ -103,18 +103,72 @@ ls -l dist/sheepskip-signed.apk
 sha256sum dist/sheepskip-signed.apk
 ```
 
-## 五、提交与打 tag
+## 五、同步源码到 GitHub
+
+代码与二进制分开：**仓库只放源码**，APK、签名材料、本机部署配置一律不进仓库
+（`.gitignore` 已覆盖 `*.apk`、`*.jks`、`keystore/lineage.bin`、`local.properties`、
+`dist/`、`logz*/`、`_bak/`）。`update/` 只放行版本清单与更新日志两份**公开文本**，
+其余个人部署文件继续忽略。
+
+### 提交前检查
+
+```bash
+# 1) 先看远端有没有别人（或网页端）改过的东西
+git fetch origin
+git log --oneline HEAD..origin/main
+
+# 2) 扫敏感信息：内网地址、私钥、签名密码
+git diff origin/main...HEAD | grep -nE "192\.168\.|PRIVATE KEY|SHEEPSKIP_(STORE|KEY)_PASSWORD=.{6,}"
+
+# 3) 确认没有二进制或证书被跟踪
+git ls-files | grep -iE "\.(apk|aab|jks|keystore)$|lineage\.bin"
+```
+
+三条命令都必须是空输出（第三条允许出现 `gradle.properties`，但里面只能有构建参数，
+签名密码放在 `~/.gradle/gradle.properties`，在仓库之外）。
+
+### 提交与推送
+
+远端可能因网页编辑而领先，**不要强推**，先变基保持线性历史：
+
+```bash
+git add -A
+git commit -F - <<'EOF'
+feat: 一句话概括本批改动
+
+分组列出：改了什么、为什么、验收方式
+EOF
+
+git pull --rebase origin main    # 有远端更新时
+git push origin main
+```
+
+提交信息按模块分组（局部关闭 / 签名校验 / 默认范围 / 发布信息），不要写成
+"update" 或 "修复若干问题"——GPL 要求对应源码可追溯，提交历史就是追溯依据。
+
+### 推送后核验
+
+```bash
+git ls-remote origin main            # 远端 HEAD 应与本地 git rev-parse HEAD 相同
+git ls-tree -r --name-only origin/main | grep -E "^update/|ScopedServiceController"
+git status --short                   # 工作区应干净
+```
+
+> **本仓库是 SHA256 对象格式**（`git init --object-format=sha256`）。
+> GitHub 的 contents API 会因 64 位 blob 哈希报 `malformed blob SHA`，
+> 核验请走 `git ls-tree` 或 raw 地址，不要据此判断推送失败。
+
+## 五之二、打 tag
 
 tag 必须指向**构建该 APK 时所用的那个提交**，否则 GPL 要求的「对应源码」与实际二进制不符。
 
 ```bash
 VERSION_NAME="$(python -c 'import json; print(json.load(open("app/build/outputs/apk/release/output-metadata.json", encoding="utf-8"))["elements"][0]["versionName"])')"
-git add -A
-git commit -m "release: $VERSION_NAME"
 git tag -a "v$VERSION_NAME" -m "羊跳跳 $VERSION_NAME"
-git push origin main
 git push origin "v$VERSION_NAME"
 ```
+
+只同步代码而不发布二进制时，**不打 tag、不建 Release**，避免 tag 指向一个没有对应产物的版本。
 
 ## 六、创建 GitHub Release
 
@@ -152,6 +206,28 @@ git push origin "v$VERSION_NAME"
 3. 在应用内手动触发一次检查，确认能读到新版本且不误报
 
 更新清单里的版本号必须与 `versionCode` 一致，否则客户端会判定为「已是最新」。
+
+## 八之二、同步 wiki
+
+项目 wiki 的内容源放在 `docs/wiki/`，**文件名即页面名**（`Home.md` → 首页，`常见问题.md` → 常见问题）。
+应用内「常见问题」页（`app/src/main/java/com/sheepskip/app/ui/pages/FaqPage.kt`）改动后，
+同步更新这里的 Markdown，避免两处说法分叉。
+
+GitHub wiki 是独立的 git 仓库（`SheepSkip.wiki.git`），且**必须先由网页创建第一个页面**才会初始化；
+未初始化时 push 会报 `Repository not found`，这是正常现象，不是权限问题。
+
+初始化之后：
+
+```bash
+git clone https://github.com/Daoqingjun/SheepSkip.wiki.git
+cp docs/wiki/*.md SheepSkip.wiki/
+cd SheepSkip.wiki
+git add -A
+git commit -m "wiki: 同步内置常见问题"
+git push origin master
+```
+
+wiki 页面链接用 `[[页面名]]`；对外链直接写完整 URL。
 
 ## 九、回滚
 
