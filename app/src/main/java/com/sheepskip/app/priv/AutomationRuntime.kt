@@ -26,6 +26,40 @@ object AutomationRuntime {
     private val main = Handler(Looper.getMainLooper())
     private val lock = Mutex()
     private val generation = AtomicLong()
+    private val recoveryPolicy = AutomationRecoveryPolicy()
+    @Volatile private var recoveryPending: Runnable? = null
+    @Volatile private var recoveryExhausted = false
+
+    private fun cancelConnectionRecovery() {
+        recoveryPending?.let(main::removeCallbacks)
+        recoveryPending = null
+        recoveryPolicy.reset()
+    }
+
+    private fun scheduleConnectionRecovery(context: Context, ticket: Long, error: Throwable) {
+        val allowed = ticket == generation.get() && selected && desired(context) &&
+            !A11yRestore.isExplicitOff(context) && !ScopedServiceController.blocks(context)
+        val delayMs = recoveryPolicy.nextDelay(error, allowed)
+        if (!allowed) return
+        if (delayMs == null) {
+            recoveryExhausted = true
+            status.value = Status(message = "自动化连接超时，有限恢复未成功；请手动启动重试")
+            KeepAliveDiagnostics.record(context, "automation_recovery", "connect_timeout", "exhausted")
+            return
+        }
+        lateinit var retry: Runnable
+        retry = Runnable {
+            if (recoveryPending !== retry) return@Runnable
+            recoveryPending = null
+            if (ticket != generation.get() || !selected || !desired(context) ||
+                A11yRestore.isExplicitOff(context) || ScopedServiceController.blocks(context)) return@Runnable
+            start(context, explicit = false)
+        }
+        recoveryPending = retry
+        status.value = Status(busy = true, message = "系统自动化连接超时，稍后恢复")
+        KeepAliveDiagnostics.record(context, "automation_recovery", "connect_timeout", "delayMs=$delayMs")
+        main.postDelayed(retry, delayMs)
+    }
     private var app: Context? = null
     @Volatile private var session: Session? = null
     @Volatile var selected = false
@@ -50,7 +84,7 @@ object AutomationRuntime {
                     }
                     return@collect
                 }
-                if (info != null && selected && desired(context) && !active && !status.value.busy)
+                if (info != null && selected && desired(context) && !active && !status.value.busy && !recoveryExhausted)
                     start(context, explicit = false)
             }
         }
@@ -65,9 +99,11 @@ object AutomationRuntime {
     private fun desired(context: Context): Boolean = context.getSharedPreferences("sheepskip_settings", Context.MODE_PRIVATE)
         .getBoolean("automation_desired", false)
     private fun writeIntent(context: Context, mode: Boolean, enabled: Boolean) {
+        if (mode != isSelected(context)) A11yRestore.invalidateRecovery()
         context.getSharedPreferences("sheepskip_settings", Context.MODE_PRIVATE).edit()
             .putBoolean("automation_mode", mode).putBoolean("automation_desired", enabled).commit()
         selected = mode
+        ScopedServiceController.refresh()
     }
 
     private fun selectAutomationChannel(context: Context, explicit: Boolean): Privilege.Channel {
@@ -94,9 +130,19 @@ object AutomationRuntime {
             val ok = lock.withLock {
                 if (ticket != generation.get()) return@withLock false
                 if (active) return@withLock true
+                if (explicit) {
+                    A11yRestore.invalidateRecovery()
+                    A11yRestore.resetRecoveryBudget(context)
+                    cancelConnectionRecovery()
+                    recoveryExhausted = false
+                } else if (recoveryPending != null || recoveryExhausted) return@withLock false
                 PureCompanionController.onForegroundChanged(context, null)
                 if (!explicit && (!selected || !desired(context))) return@withLock false
                 if (ScopedServiceController.blocks(context)) return@withLock false
+                if (!explicit && !A11yRestore.acquireAutomaticRecovery(context, "automation_connect")) {
+                    status.value = Status(message = "自动恢复已限流；可手动启动重试")
+                    return@withLock false
+                }
                 status.value = Status(busy = true, message = "正在连接特权自动化")
                 var candidate: Session? = null
                 try {
@@ -147,6 +193,8 @@ object AutomationRuntime {
                     RunLog.setEnabled(runtimeSettings.runLogEnabled)
                     candidate.begin()
                     check(ticket == generation.get()) { "启动已取消" }
+                    cancelConnectionRecovery()
+                    recoveryExhausted = false
                     status.value = Status(connected = true, matching = candidate.canMatch(), message = "自动化已连接")
                     AppState.serviceRunning.value = true
                     AppState.ruleHits.value = candidate.store.loadRuleHits()
@@ -166,8 +214,17 @@ object AutomationRuntime {
                     KeepAliveDiagnostics.record(context, "automation_start_failed", error.javaClass.simpleName,
                         (error.message ?: "unknown").take(240))
                     if (ticket == generation.get() && selected) {
-                        writeIntent(context, true, false)
-                        runtimeStopAfterFailure(context)
+                        if (AutomationRecoveryPolicy.isConnectionTimeout(error)) {
+                            // Keep the user's ON intent; each retry builds a fresh connection/client.
+                            scheduleConnectionRecovery(context, ticket, error)
+                        } else if (!KeepAliveService.causedStartFailure(error)) {
+                            writeIntent(context, true, false)
+                            runtimeStopAfterFailure(context)
+                        } else {
+                            // A rejected FGS launch is not a user OFF command; do not auto-loop.
+                            recoveryExhausted = true
+                            KeepAliveService.sync(context, false)
+                        }
                     }
                     if (explicit && !selected) A11yRestore.restoreAsync(context)
                     false
@@ -185,7 +242,9 @@ object AutomationRuntime {
     }
 
     fun stop(message: String = "已停用", keepSelected: Boolean = true, done: () -> Unit = {}) {
+        A11yRestore.invalidateRecovery()
         val ticket = generation.incrementAndGet()
+        cancelConnectionRecovery()
         val context = app ?: return done()
         // Invalidate action guards synchronously, before waiting for the serialized close.
         val old = session
@@ -232,8 +291,14 @@ object AutomationRuntime {
         if (!isSelected(context) || ScopedServiceController.blocks(context)) return
         initialize(context)
         if (!desired(context) || A11yRestore.isExplicitOff(context)) return
-        if (reason == "screen_on" || reason == "user_present") session?.screenChanged(reason == "screen_on")
-        if (!active && !status.value.busy && (reason == "app_start" || reason == "channel_connected" ||
+        if (AutomationScreenPolicy.reconciles(reason)) session?.screenChanged(reason)
+        val bootReady = reason.startsWith("boot:")
+        // markSystemEvent deduplicates this boot token; a late BOOT_COMPLETED is new readiness evidence.
+        if (bootReady && !active && !status.value.busy) {
+            recoveryPolicy.reset()
+            recoveryExhausted = false
+        }
+        if (!active && !status.value.busy && !recoveryExhausted && (bootReady || reason == "app_start" || reason == "channel_connected" ||
                 reason == "activity_resume" || reason == "foreground_service" || reason == "guard_restart"))
             start(context, explicit = false)
     }
@@ -267,6 +332,10 @@ object AutomationRuntime {
         private var receiverRegistered = false
         private val events = HandlerThread("sheep-automation-ingress").apply { start() }
         private val handler = Handler(events.looper)
+        private val screenRevision = AtomicLong()
+        private val unlockSettledCheck = Runnable {
+            if (effective && session === this) screenChanged("unlock_settled")
+        }
         private val companionRevision = AtomicLong()
         private val companionForegroundCheck = Runnable {
             val revision = companionRevision.get()
@@ -285,7 +354,13 @@ object AutomationRuntime {
         private val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (intent.action == Intent.ACTION_INPUT_METHOD_CHANGED) handler.post { readIme() }
-                else screenChanged(intent.action == Intent.ACTION_SCREEN_ON)
+                else screenChanged(when (intent.action) {
+                    Intent.ACTION_SCREEN_OFF -> "screen_off"
+                    Intent.ACTION_SCREEN_ON -> "screen_on"
+                    Intent.ACTION_USER_PRESENT -> "user_present"
+                    Intent.ACTION_USER_UNLOCKED -> "user_unlocked"
+                    else -> return
+                })
             }
         }
         private val actions = AutomationActions(
@@ -367,21 +442,29 @@ object AutomationRuntime {
             readIme()
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON)
-                addAction(Intent.ACTION_USER_PRESENT); addAction(Intent.ACTION_INPUT_METHOD_CHANGED)
+                addAction(Intent.ACTION_USER_PRESENT); addAction(Intent.ACTION_USER_UNLOCKED)
+                addAction(Intent.ACTION_INPUT_METHOD_CHANGED)
             }
-            if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            // Only protected system actions: ColorOS SystemUI sends USER_PRESENT from its own UID.
+            if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
             else context.registerReceiver(receiver, filter)
             receiverRegistered = true
-            screenChanged(false)
+            screenChanged("session_start")
             // A one-shot task metadata read may release ordinary pages; unknown/payment pages stay blocked.
         }
-        fun screenChanged(realScreenOn: Boolean) {
-            if (realScreenOn && !interactive) screenResetPending = true
-            val on = context.getSystemService(PowerManager::class.java).isInteractive &&
-                !context.getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
-            val wasInteractive = interactive
-            interactive = on
+        fun screenChanged(reason: String) {
+            val ticket = screenRevision.incrementAndGet()
+            if (reason == "screen_on" && !interactive) screenResetPending = true
+            val powerOn = context.getSystemService(PowerManager::class.java).isInteractive
+            val locked = context.getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
+            val on = AutomationScreenPolicy.usable(reason, powerOn, locked)
+            // A bounded follow-up handles broadcast/keyguard ordering; it never re-arms itself.
+            main.removeCallbacks(unlockSettledCheck)
+            handler.removeCallbacks(unlockSettledCheck)
+            if (AutomationScreenPolicy.needsSettledCheck(reason, on)) main.postDelayed(unlockSettledCheck, 400L)
             if (!on) {
+                interactive = false // Close query/input gates on receipt, before queued work can run.
+                maskReady = false
                 synchronized(companionRevision) {
                     companionRevision.incrementAndGet()
                     PureCompanionController.onForegroundChanged(context, null)
@@ -390,24 +473,32 @@ object AutomationRuntime {
                 launch = null; quiet = true; host.pause(); queue.invalidate()
             }
             handler.post {
-                if (!effective) return@post
+                if (!effective || session !== this || ticket != screenRevision.get()) return@post
+                val wasInteractive = interactive
                 if (on && !wasInteractive) {
+                    maskReady = false
                     val revision = companionRevision.get()
                     val top = runCatching { connection.topComponent() }.getOrNull()
+                    if (!effective || session !== this || ticket != screenRevision.get()) return@post
                     synchronized(companionRevision) {
-                        if (revision == companionRevision.get() && effective && session === this && interactive)
+                        if (revision == companionRevision.get())
                             PureCompanionController.onForegroundChanged(context, top?.packageName)
                     }
-                    // Unknown/task-mismatched content remains blocked; the native host still confirms the real root/window.
+                    // Financial/unknown pages stay protected; native host still confirms root/window identity.
                     if (top != null && SkipService.paymentPage(top.packageName, top.className, context.packageName) == SkipService.PaymentPage.ORDINARY)
                         quiet = false
+                    interactive = true
                 }
+                if (ticket != screenRevision.get()) return@post
                 updateMask()
+                if (!effective || session !== this || ticket != screenRevision.get()) return@post
                 if (on && screenResetPending) {
                     screenResetPending = false
                     host.screenOn()
                 } else if (canMatch() && !wasInteractive) host.resume()
-                if (session === this) status.value = Status(true, canMatch(), message = if (on) "自动化已连接" else "息屏待机")
+                status.value = Status(true, canMatch(), message = if (on) "自动化已连接" else "息屏待机")
+                KeepAliveDiagnostics.record(context, "automation_screen", reason,
+                    "power=$powerOn,locked=$locked,usable=$on,matching=${canMatch()},revision=$ticket")
             }
         }
         private fun updateMask() {
@@ -448,6 +539,8 @@ object AutomationRuntime {
         }
         override fun close() {
             effective = false
+            screenRevision.incrementAndGet()
+            main.removeCallbacks(unlockSettledCheck)
             queue.close()
             host.close()
             if (receiverRegistered) runCatching { context.unregisterReceiver(receiver) }

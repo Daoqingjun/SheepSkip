@@ -3,4 +3,6 @@
         android:targetPackage="com.sheepskip.app" android:functionalTest="true" />
     <instrumentation android:name="com.sheepskip.app.SystemAppScopeInstrumentation"
         android:targetPackage="com.sheepskip.app" android:functionalTest="true" />
+    <instrumentation android:name="com.sheepskip.app.AutomationUnlockInstrumentation"
+        android:targetPackage="com.sheepskip.app" android:functionalTest="true" />
 </manifest>

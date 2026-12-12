@@ -44,19 +44,17 @@ object PrivilegedGuardMain {
             while (restartTimes.isNotEmpty() && now - restartTimes.first > 60_000L) restartTimes.removeFirst()
             if (restartTimes.size >= 3) false else { restartTimes.addLast(now); true }
         }
-        val component = "${args[0]}/com.google.android.accessibility.selecttospeak.SelectToSpeakService"
         val user = uid / 100000
         fun repair() {
             // While the owner lives it arbitrates user/volume-key intent and all writes.
             if (!desired.get() || ownerConnected.get()) return
+            // Never bypass the owner's persistent budget or its newer mode/stop intent.
+            if (!allowRestart()) return
             runCatching {
-                val cr = context.contentResolver
-                val list = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-                    .orEmpty().split(':').filter { it.isNotBlank() && it != "null" }.distinct()
-                if (component !in list) Settings.Secure.putString(cr,
-                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, (list + component).joinToString(":"))
-                if (Settings.Secure.getInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 0) != 1)
-                    Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+                ProcessBuilder("/system/bin/am", "start-foreground-service", "--user", user.toString(),
+                    "-n", "${args[0]}/.KeepAliveService").start().also { process ->
+                    if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroy()
+                }
             }
         }
         val observer = object : ContentObserver(handler) {
@@ -108,10 +106,6 @@ object PrivilegedGuardMain {
                         Settings.Secure.ACCESSIBILITY_ENABLED), false, observer)
                 }
                 repair()
-                runCatching {
-                    ProcessBuilder("/system/bin/am", "start-foreground-service", "--user", user.toString(),
-                        "-n", "${args[0]}/.KeepAliveService").start()
-                }
             }
         }
         watchFramework()

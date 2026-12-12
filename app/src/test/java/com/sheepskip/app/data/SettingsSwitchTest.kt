@@ -6,26 +6,93 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SettingsSwitchTest {
-    @Test fun scopedClosePreferencesAreIndependentAndPersisted() {
+    @Test fun recentSkipSortAndSharedScopeFiltersPersistApartFromApplications() {
         val prefs = preferences()
         val settings = Settings(prefs, SELF)
-        settings.setCompanionPaused(OTHER, true)
-        settings.setGroupEnabled(APP, GROUP, false)
-        val before = prefs.all
-        assertFalse(settings.scopedServiceEnabled)
-        assertTrue(settings.scopedServiceApps().isEmpty())
-        assertTrue(settings.setScopedServiceApp(APP, true))
-        assertTrue(settings.setScopedServiceEnabled(true))
+        settings.appsSortOrder = "RECENT_SKIP"
+        settings.setScopeSortOrder(true, "RECENT_SKIP")
+        settings.setScopeSortOrder(false, "RECENT_INSTALL")
+        settings.setScopeShowsSystem(true, false)
+        settings.setScopeShowsUser(false, false)
         val restored = Settings(prefs, SELF)
-        assertTrue(restored.scopedServiceEnabled)
-        assertEquals(setOf(APP), restored.scopedServiceApps())
-        assertEquals(before, prefs.all.filterKeys { it !in setOf("scoped_service_enabled", "scoped_service_apps") })
-        assertFalse(settings.setScopedServiceApp(SELF, true))
-        assertFalse(settings.setScopedServiceApp(" ", true))
-        assertTrue(settings.setScopedServiceEnabled(false))
-        assertEquals(setOf(APP), Settings(prefs, SELF).scopedServiceApps())
+        assertEquals("RECENT_SKIP", restored.appsSortOrder)
+        assertEquals("RECENT_INSTALL", restored.scopeSortOrder(true))
+        assertEquals("RECENT_INSTALL", restored.scopeSortOrder(false))
+        assertFalse(restored.scopeShowsSystem(true))
+        assertFalse(restored.scopeShowsUser(true))
+        assertFalse(restored.scopeShowsSystem(false))
+        assertFalse(restored.scopeShowsUser(false))
+    }
+
+    @Test fun adCountersCommitOnceAndDoNotInvalidateRuleConfiguration() {
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF)
+        val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ROOT).parse("2026-12-11 12:00")!!.time
+        val before = prefs.commits
+        val revision = settings.revision.intValue
+        val first = settings.recordAdSkip(now)
+        assertEquals(1, prefs.commits - before)
+        assertEquals(revision, settings.revision.intValue)
+        assertEquals(SkipPeriodCounts(1, 1, 1, true), first)
+        val readCommits = prefs.commits
+        repeat(3) { assertEquals(first, settings.periodCounts(now)) }
+        assertEquals(readCommits, prefs.commits)
+        val nextDay = java.util.Calendar.getInstance().apply { timeInMillis = now; add(java.util.Calendar.DAY_OF_MONTH, 1) }.timeInMillis
+        assertEquals(SkipPeriodCounts(1, 2, 2, true), settings.recordAdSkip(nextDay))
+        val nextMonday = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ROOT).parse("2026-12-14 12:00")!!.time
+        assertEquals(SkipPeriodCounts(1, 1, 3, false), settings.recordAdSkip(nextMonday))
+        val restored = Settings(prefs, SELF)
+        assertEquals(settings.periodCounts(nextMonday), restored.periodCounts(nextMonday))
+        assertEquals(3, restored.totalCount)
+    }
+
+    @Test fun legacyCountersRemainAndPartialWeekDoesNotClaimCompleteHistory() {
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF)
+        val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ROOT).parse("2026-12-11 12:00")!!.time
+        settings.setStatDate("2026-12-11"); settings.setMonthKey("2026-12")
+        settings.todayCount = 10; settings.monthCount = 80; settings.totalCount = 200
+        val counts = settings.recordAdSkip(now)
+        assertEquals(SkipPeriodCounts(11, 11, 81, true), counts)
+        assertEquals(201, settings.totalCount)
+        assertTrue(counts.notificationText().contains("本周至少"))
+    }
+
+    @Test fun sharedScopeMigratesUnionOnceAndEmptySelectionCannotResurrectLegacyApps() {
+        val prefs = preferences()
+        prefs.edit().putStringSet("scoped_service_apps", setOf(APP, SELF, " "))
+            .putStringSet("companion_paused_apps", setOf(APP, OTHER)).commit()
+        val before = prefs.commits
+        val settings = Settings(prefs, SELF)
+        assertEquals(setOf(APP, OTHER), settings.serviceScopeApps())
+        assertEquals(before + 1, prefs.commits)
+        assertEquals(setOf(APP, OTHER), settings.companionPausedApps())
+        assertFalse(settings.scopedServiceEnabled)
+        assertEquals(before + 1, prefs.commits)
         assertTrue(settings.setScopedServiceApp(APP, false))
-        assertTrue(Settings(prefs, SELF).scopedServiceApps().isEmpty())
+        assertEquals(setOf(OTHER), settings.companionPausedApps())
+        assertTrue(settings.setCompanionPaused(OTHER, false))
+        assertTrue(Settings(prefs, SELF).serviceScopeApps().isEmpty())
+        assertTrue(prefs.contains("scoped_service_apps"))
+        assertTrue(prefs.contains("companion_paused_apps"))
+        assertFalse(settings.setServiceScopeApp(SELF, true))
+        assertFalse(settings.setServiceScopeApp(" ", true))
+        assertTrue(settings.setScopedServiceEnabled(true))
+        assertTrue(settings.setScopedServiceEnabled(false))
+        assertTrue(settings.serviceScopeApps().isEmpty())
+    }
+
+    @Test fun scopeFiltersInheritLegacyPreferencesAndThenStayShared() {
+        val prefs = preferences()
+        prefs.edit().putString("companion_sort_order", "RECENT_SKIP")
+            .putBoolean("companion_show_user", false).commit()
+        val settings = Settings(prefs, SELF)
+        assertEquals("RECENT_SKIP", settings.scopeSortOrder(true))
+        assertFalse(settings.scopeShowsUser(true))
+        settings.setScopeSortOrder(false, "NAME")
+        settings.setScopeShowsUser(true, true)
+        assertEquals("NAME", Settings(prefs, SELF).scopeSortOrder(true))
+        assertTrue(Settings(prefs, SELF).scopeShowsUser(false))
     }
 
     @Test fun companionPausePersistsIndependentlyOfRulesAndWhitelist() {
@@ -37,12 +104,12 @@ class SettingsSwitchTest {
         assertTrue(settings.companionPausedApps().isEmpty())
         assertTrue(settings.setCompanionPaused(APP, true))
         assertTrue(APP in Settings(prefs, SELF).companionPausedApps())
-        assertEquals(before, prefs.all.filterKeys { it != "companion_paused_apps" })
+        assertEquals(before, prefs.all.filterKeys { it != "service_scope_apps" })
         assertTrue(settings.setCompanionPaused(APP, true))
         assertTrue(settings.setCompanionPaused(APP, false))
         assertTrue(Settings(prefs, SELF).companionPausedApps().isEmpty())
         assertFalse(settings.setCompanionPaused(" ", true))
-        assertEquals(before, prefs.all.filterKeys { it != "companion_paused_apps" })
+        assertEquals(before, prefs.all.filterKeys { it != "service_scope_apps" })
     }
 
     @Test fun newlyAvailableOrdinaryAppDefaultsToGlobalWithoutWritingAWhitelistOrEnableOverride() {

@@ -50,8 +50,8 @@ android {
          * 「装的是 1.x 还是 2.0」—— 2026-11-06 那次两台机器都显示 v1.0 的排查
          * 就是版本号分不清导致的。
          */
-        versionCode = 2026121102
-        versionName = "2.4.261211.101"
+        versionCode = 2026121204
+        versionName = "2.5.261212.108"
         buildConfigField("String", "PUBLISHED_VERSION_NAME", publishedString("versionName"))
         buildConfigField("long", "PUBLISHED_VERSION_CODE", "${requireNotNull(publishedUpdate["versionCode"] as? Number).toLong()}L")
         buildConfigField("String", "PUBLISHED_RELEASE_NOTES", publishedString("notes"))

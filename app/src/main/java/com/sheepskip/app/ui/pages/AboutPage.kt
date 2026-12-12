@@ -9,7 +9,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
@@ -20,10 +19,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -41,7 +36,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -51,14 +45,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sheepskip.app.A11yRestore
 import com.sheepskip.app.AccessibilityShortcut
-import com.sheepskip.app.SkipService
 import com.sheepskip.app.R
 import com.sheepskip.app.data.FluidCloudNotification
 import com.sheepskip.app.data.RecentsVisibility
 import com.sheepskip.app.data.RunLog
 import com.sheepskip.app.data.Settings
 import com.sheepskip.app.engine.UpdateChecker
-import com.sheepskip.app.engine.SubscriptionClient
 import com.sheepskip.app.ui.LsAlertDialog
 import com.sheepskip.app.ui.ChoiceChip
 import com.sheepskip.app.ui.GreenGradientCard
@@ -78,7 +70,6 @@ import com.sheepskip.app.ui.LSSwitch
 import com.sheepskip.app.ui.PageHeader
 import com.sheepskip.app.ui.SettingRow
 import com.sheepskip.app.ui.SectionHeader
-import com.sheepskip.app.ui.TinyBadge
 import com.sheepskip.app.ui.theme.LsSpace
 import com.sheepskip.app.ui.theme.ls
 import kotlinx.coroutines.Dispatchers
@@ -96,14 +87,22 @@ fun AboutPage(
     onOpenReleaseNotes: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenCompanionScope: () -> Unit = {},
-    onOpenScopedService: () -> Unit = {}
+    onOpenScopedService: () -> Unit = {},
+    onOpenStatement: (String) -> Unit = {},
+    onNestedPageChange: (Boolean) -> Unit = {}
 ) {
     val c = ls
     val context = LocalContext.current
-    val bundled = remember(context) { SubscriptionClient.bundledIdentity(context) }
-    val repo = (context.applicationContext as? com.sheepskip.app.SkipApp)?.repo
-    val active = repo?.activeSubscription?.collectAsState()?.value
-    val subscriptionLabel = (active ?: bundled)?.let { "v${it.version}" } ?: "订阅规则"
+    fun openProject() {
+        val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/Daoqingjun/SheepSkip"))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+        val browser = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER)
+            .resolveActivity(context.packageManager)?.packageName
+        if (browser != null && browser != "android") intent.setPackage(browser)
+        runCatching { context.startActivity(intent) }.onFailure {
+            Toast.makeText(context, "未找到可用浏览器", Toast.LENGTH_SHORT).show()
+        }
+    }
     var logOn by remember { mutableStateOf(RunLog.isEnabled()) }
 
     settings.revision.intValue
@@ -264,10 +263,11 @@ fun AboutPage(
      */
     val settingsScroll = rememberScrollState()
     var showFaq by remember { mutableStateOf(false) }
+    LaunchedEffect(showFaq) { onNestedPageChange(showFaq) }
+    DisposableEffect(Unit) { onDispose { onNestedPageChange(false) } }
 
     /* 点「特权服务」先弹一段说明，确认后再进那一页。 */
     var showPrivilegeIntro by remember { mutableStateOf(false) }
-    var openSourceLicense by remember { mutableStateOf<OpenSourceLicense?>(null) }
 
     /*
      * 两个页面叠在同一个 Box 里做转场：
@@ -436,14 +436,9 @@ fun AboutPage(
             )
             LSHorizontalDivider()
             SettingRow(
-                title = "规则来源",
-                trailing = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TinyBadge(subscriptionLabel)
-                        Spacer(Modifier.width(6.dp))
-                        TinyBadge("仅供学习测试")
-                    }
-                }
+                title = "Github项目地址",
+                trailing = { GreenPill("点击查看", onClick = { openProject() }, small = true) },
+                onClick = { openProject() }
             )
             LSHorizontalDivider()
             SettingRow(
@@ -452,8 +447,8 @@ fun AboutPage(
             )
             LSHorizontalDivider()
             SettingRow(
-                title = "羊跳跳交流群",
-                subtitle = "群号：1132870600",
+                title = "交流反馈群",
+                subtitle = "Q群号：1132870600",
                 trailing = {
                     GreenPill("复制", onClick = {
                         try {
@@ -476,6 +471,17 @@ fun AboutPage(
         Spacer(Modifier.height(LsSpace.groupBefore))
 
 
+        SectionHeader("常见问题", hint = "首次使用问题请看这里")
+        Spacer(Modifier.height(LsSpace.groupAfter))
+        LSCard {
+            SettingRow(title = "掉无障碍、掉后台、跳不了先自查",
+                trailing = { Icon(Icons.Outlined.ChevronRight, null, tint = c.textTertiary) },
+                onClick = { showFaq = true })
+        }
+        Spacer(Modifier.height(LsSpace.groupBefore))
+        KeepAliveSettings(settings, onForegroundServiceChange, onOpenCompanionScope, onOpenScopedService) { showPrivilegeIntro = true }
+        Spacer(Modifier.height(LsSpace.groupBefore))
+
         // ---- 外观（自首页迁入）----
         SectionHeader("外观", hint = "跟随系统时随夜间模式自动切换")
         Spacer(Modifier.height(LsSpace.groupAfter))
@@ -483,8 +489,8 @@ fun AboutPage(
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 listOf(
                     "system" to "跟随系统",
-                    "light" to "浅色",
-                    "dark" to "深色"
+                    "light" to "白天",
+                    "dark" to "夜晚"
                 ).forEach { (mode, label) ->
                     ChoiceChip(label, themeMode == mode, {
                         themeMode = mode
@@ -492,20 +498,11 @@ fun AboutPage(
                     }, Modifier.weight(1f))
                 }
             }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                when (themeMode) {
-                    "light" -> "始终使用浅色界面"
-                    "dark" -> "始终使用深色界面"
-                    else -> "与系统设置保持一致，系统切换夜间模式时自动切换"
-                },
-                fontSize = 11.5.sp, lineHeight = 18.sp,
-                color = c.textTertiary
-            )
+            Spacer(Modifier.height(LsSpace.card))
             LSHorizontalDivider()
             SettingRow(
                 title = "毛玻璃效果",
-                subtitle = "背景模糊更通透，但会增加 GPU 负担；卡顿或黑屏时请保持关闭",
+                subtitle = "默认开启毛玻璃实时模糊效果，视觉显示更有质感。",
                 trailing = {
                     LSSwitch(checked = settings.glassBlur) { settings.glassBlur = it }
                 }
@@ -516,12 +513,12 @@ fun AboutPage(
 
 
         // ---- 提示（自首页迁入）----
-        SectionHeader("提示", hint = "跳过后给一句反馈")
+        SectionHeader("跳过提示", hint = "跳过后给你一句反馈")
         Spacer(Modifier.height(LsSpace.groupAfter))
         LSCard {
             SettingRow(
                 title = "跳过提示",
-                subtitle = "在屏幕下方显示提示语；关闭不影响流体云上岛",
+                subtitle = "在屏幕下方显示提示气泡，关闭不影响流体云",
                 trailing = {
                     LSSwitch(checked = settings.toastEnabled) { settings.toastEnabled = it }
                 }
@@ -530,7 +527,7 @@ fun AboutPage(
             SettingRow(
                 title = "流体云",
                 subtitle = if (settings.fluidCloudEnabled && fluidCloudHint != null) fluidCloudHint
-                    else "跳过开屏广告后上岛显示提示；需系统支持并允许通知",
+                    else "跳过开屏广告后上岛显示；需系统支持并允许通知",
                 trailing = {
                     LSSwitch(checked = settings.fluidCloudEnabled) { setFluidCloudEnabled(it) }
                 },
@@ -551,16 +548,13 @@ fun AboutPage(
         }
 
         Spacer(Modifier.height(LsSpace.groupBefore))
-        KeepAliveSettings(settings, onForegroundServiceChange, onOpenCompanionScope, onOpenScopedService) { showPrivilegeIntro = true }
-
-        Spacer(Modifier.height(LsSpace.groupBefore))
         // ---- 跳过记录（2026-11-20 自记录页迁入，对应设计文档「我的 → 跳过记录」）----
-        SectionHeader("跳过记录", hint = "全量保存在本机，可随时关掉")
+        SectionHeader("跳过记录", hint = "记录保存在本机，不上传")
         Spacer(Modifier.height(LsSpace.groupAfter))
         LSCard(padding = 14.dp) {
             SettingRow(
-                title = "记录跳明明细",
-                subtitle = "关闭后不再写入记录，已有记录保留",
+                title = "记录跳过明细",
+                subtitle = "关闭后不再写入记录",
                 trailing = {
                     LSSwitch(checked = settings.recordEnabled) { settings.recordEnabled = it }
                 }
@@ -568,7 +562,7 @@ fun AboutPage(
             LSHorizontalDivider()
             SettingRow(
                 title = "跳过时轻微振动",
-                subtitle = "需要确认点准时再打开",
+                subtitle = "听说震动手感不错",
                 trailing = {
                     LSSwitch(checked = settings.vibrateEnabled) { settings.vibrateEnabled = it }
                 }
@@ -577,35 +571,8 @@ fun AboutPage(
 
         Spacer(Modifier.height(LsSpace.groupBefore))
 
-        /*
-         * ---- 常见问题 ----
-         *
-         * 「首次使用问题请看这里」放在**分节标题的提示位**（标题旁的灰色小字），
-         * 不塞进卡片副标题 —— 那里是描述这一节有什么内容的，混一句引导语会挤成一行长文。
-         * 卡片里也不再重复「常见问题」这个标题（分节标题已经写了），只留一句内容说明。
-         */
-        SectionHeader("常见问题", hint = "首次使用问题请看这里")
-        Spacer(Modifier.height(LsSpace.groupAfter))
-        /*
-             * 内边距与全页其它卡片统一为 16dp（2026-11-21 用户反馈
-             * 「特权服务 / 常见问题 / 运行日志这三张卡的左右边框没了，文字撑满」）：
-             * 这三处之前是 4dp，与相邻的「记录跳明明细」等卡片差 12dp，一眼就看出不对。
-             */
-            LSCard() {
-            SettingRow(
-                title = "各品牌开启无障碍、后台保活、跳不了怎么查",
-                trailing = {
-                    Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary)
-                },
-                onClick = { showFaq = true }
-            )
-        }
-
-        Spacer(Modifier.height(LsSpace.groupBefore))
-
-
         // ---- 运行日志 ----
-        SectionHeader("运行日志")
+        SectionHeader("日志")
         Spacer(Modifier.height(LsSpace.groupAfter))
         /*
              * 内边距与全页其它卡片统一为 16dp（2026-11-21 用户反馈
@@ -614,8 +581,8 @@ fun AboutPage(
              */
             LSCard() {
             SettingRow(
-                title = "记录全部过程日志",
-                subtitle = "跳不过的应用，可抓日志反馈；界面文字脱敏，静止时不写文件",
+                title = "记录详细日志",
+                subtitle = "遇到问题可抓日志反馈，不要杀掉目标App的进程。",
                 trailing = {
                     LSSwitch(checked = logOn) {
                         settings.runLogEnabled = it
@@ -627,7 +594,7 @@ fun AboutPage(
             LSHorizontalDivider()
             SettingRow(
                 title = "一键导出日志",
-                subtitle = "打包运行日志与诊断信息，不要杀掉问题app的进程。",
+                subtitle = "打包运行日志与诊断信息，隐私已脱敏。",
                 trailing = {
                     GreenPill("分享", onClick = {
                         runCatching { RunLog.share(context) }.onFailure {
@@ -644,7 +611,7 @@ fun AboutPage(
 
         Spacer(Modifier.height(LsSpace.card))
         LSCard {
-            SettingRow(title = "更新日志", onClick = onOpenReleaseNotes, trailing = {
+            SettingRow(title = "更新日志", subtitle = "点击查看所有更新记录", onClick = onOpenReleaseNotes, trailing = {
                 Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary)
             })
         }
@@ -655,231 +622,17 @@ fun AboutPage(
         SectionHeader("声明")
         Spacer(Modifier.height(LsSpace.groupAfter))
 
-        // ① 隐私声明：排第一位，把能验证的边界一次说清
-        // 版式与下面的测试声明完全一致（同一套卡片 / 图标块 / 标题 / 两级正文），
-        // 只换图标与配色，避免两张卡一张「绿底无边框 + 裸图标」、一张「白底描边 + 色块图标」。
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(20.dp),
-            color = c.card,
-            border = BorderStroke(1.dp, c.cardBorder)
-        ) {
-            Column(Modifier.padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier
-                            .size(30.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(c.accentSoft),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Filled.Shield,
-                            contentDescription = null,
-                            tint = c.accentText,
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        "隐私声明",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = c.textPrimary
-                    )
+        listOf("privacy" to "隐私声明", "testing" to "测试声明", "open_source" to "开源声明")
+            .forEachIndexed { index, (kind, title) ->
+                if (index > 0) Spacer(Modifier.height(LsSpace.card))
+                LSCard {
+                    SettingRow(title = title,
+                        trailing = { Icon(Icons.Outlined.ChevronRight, null, tint = c.textTertiary) },
+                        onClick = { onOpenStatement(kind) })
                 }
-                Spacer(Modifier.height(11.dp))
-                Text(
-                    "规则与草稿本地存储 · 联网获取规则与版本更新；使用 AI 规则助手时，仅在你点击生成后向所填服务商发送目标描述及预览中的节点数据。不发送截图或设备使用记录。\n\n" +
-                        "AI 功能默认不请求网络，发送前可预览所选快照的节点内容；" +
-                        "跳过记录与已安装应用列表不会随 AI 请求发送。\n\n" +
-                        "无障碍服务只在窗口切换或开屏广告出现时检查界面控件，命中规则后点「跳过」，" +
-                        "用完即弃；主动使用 AI 快照采集时，节点文字保存在本机独立快照和草稿区，密码或可编辑页面不保存。" +
-                        "直接标记时，仅按需截取一帧用于冻结画面，图片只留内存，停止或确认后释放，不保存、不上传。" +
-                        "息屏、桌面、白名单应用一概不检查。\n\n" +
-                        "支付保护页面整页静默：不读取控件、不识别页面、不执行任何规则。",
-                    fontSize = 13.sp,
-                    lineHeight = 21.sp,
-                    color = c.textSecondary
-                )
-                Spacer(Modifier.height(9.dp))
-                Text(
-                    "另外两处都由你主动触发：开启「运行日志」后只在本机记下脱敏的判断过程，" +
-                        "点「分享」才生成临时文件；点「开始录制」时会把点到的控件信息写到本机用于生成规则，" +
-                        "停止录制后不再记录。详见「常见问题 → 隐私与读屏」。",
-                    fontSize = 11.5.sp,
-                    lineHeight = 18.sp,
-                    color = c.textTertiary
-                )
             }
-        }
 
-        Spacer(Modifier.height(LsSpace.card))
-
-        // ② 测试声明（原「说明备注」）
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(20.dp),
-            color = c.card,
-            border = BorderStroke(1.dp, c.cardBorder)
-        ) {
-            Column(Modifier.padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier
-                            .size(30.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0x1AFF9500)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Filled.Info,
-                            contentDescription = null,
-                            tint = Color(0xFFFF9500),
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        "测试声明",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = c.textPrimary
-                    )
-                }
-                Spacer(Modifier.height(11.dp))
-                Text(
-                    "本版本用于学习参考和测试，按现状提供。此说明不限制开源许可证授予的权利。",
-                    fontSize = 13.sp,
-                    lineHeight = 21.sp,
-                    color = c.textSecondary
-                )
-                Spacer(Modifier.height(9.dp))
-                Text(
-                    "内置规则库来自社区续更的 GKD 订阅（Lin-arm/GKD_subscription）。" +
-                        "订阅规则数据与应用代码分别授权，分享规则文件时请遵守规则作者的许可。" +
-                        "日常跳过只读取本机界面控件；直接标记时按需截取一帧在本机临时显示，不保存或上传图片。",
-                    fontSize = 11.5.sp,
-                    lineHeight = 18.sp,
-                    color = c.textTertiary
-                )
-            }
-        }
-
-        Spacer(Modifier.height(LsSpace.card))
-
-        LSCard(padding = 16.dp) {
-            Text("开源声明", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "羊跳跳不是 GKD 官方应用。原生订阅解析移植自 GKD，原始版权归 GKD 作者及贡献者所有。",
-                fontSize = 13.sp, lineHeight = 21.sp, color = c.textSecondary
-            )
-            SettingRow(
-                title = "GKD v1.13.2（301e7e0）",
-                subtitle = "GPL-3.0 · github.com/gkd-kit/gkd",
-                trailing = {
-                    Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary)
-                },
-                onClick = { openSourceLicense = OpenSourceLicense.GKD }
-            )
-            LSHorizontalDivider()
-            SettingRow(
-                title = "Shizuku API 13.1.5",
-                subtitle = "MIT · github.com/RikkaApps/Shizuku-API",
-                trailing = {
-                    Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary)
-                },
-                onClick = { openSourceLicense = OpenSourceLicense.SHIZUKU }
-            )
-            LSHorizontalDivider()
-            SettingRow(
-                title = "Priv Kit Core 0.20.0 / Input 0.21.0 · HiddenApiBypass 6.2",
-                subtitle = "Apache-2.0 · github.com/priv-kit/priv-kit · github.com/LSPosed/AndroidHiddenApiBypass",
-                trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary) },
-                onClick = { openSourceLicense = OpenSourceLicense.APACHE }
-            )
-            LSHorizontalDivider()
-            SettingRow(
-                title = "LibADB Android 3.1.1",
-                subtitle = "Apache-2.0 / BSD-3-Clause · Muntashir Al-Islam、Cameron Gutman",
-                trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary) },
-                onClick = { openSourceLicense = OpenSourceLicense.LIBADB }
-            )
-            LSHorizontalDivider()
-            SettingRow(
-                title = "SPAKE2 Android 2.2.1",
-                subtitle = "LGPL-3.0 · Muntashir Al-Islam · MuntashirAkon/spake2-java",
-                trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary) },
-                onClick = { openSourceLicense = OpenSourceLicense.SPAKE2 }
-            )
-            LSHorizontalDivider()
-            SettingRow(
-                title = "XXPermissions 28.3 / DeviceCompat 2.6",
-                subtitle = "Apache-2.0 · getActivity · 应用列表权限适配",
-                trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary) },
-                onClick = { openSourceLicense = OpenSourceLicense.APACHE }
-            )
-            LSHorizontalDivider()
-            SettingRow(
-                title = "Conscrypt 2.5.3",
-                subtitle = "Apache-2.0 · The Conscrypt Project Authors · google/conscrypt",
-                trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary) },
-                onClick = { openSourceLicense = OpenSourceLicense.APACHE }
-            )
-            LSHorizontalDivider()
-            SettingRow(
-                title = "Bouncy Castle 1.81",
-                subtitle = "MIT · The Legion of the Bouncy Castle Inc.",
-                trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary) },
-                onClick = { openSourceLicense = OpenSourceLicense.BOUNCY_CASTLE }
-            )
-            LSHorizontalDivider()
-            SettingRow(
-                title = "JSON5 与 Kotlin 序列化",
-                subtitle = "Apache-2.0 · kotlin-json5、kotlinx.serialization",
-                trailing = {
-                    Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary)
-                },
-                onClick = { openSourceLicense = OpenSourceLicense.APACHE }
-            )
-            LSHorizontalDivider()
-            Spacer(Modifier.height(9.dp))
-            Text(
-                "请在本 APK 的原发布渠道查找与 $versionName 对应的完整源码包；未找到时，请向该渠道的发布者索取。" +
-                    "GKD 上游仓库不含羊跳跳的修改，不能代替本版本的对应源码。",
-                fontSize = 12.sp, lineHeight = 19.sp, color = c.textSecondary
-            )
-        }
-
-        Spacer(Modifier.height(LsSpace.card))
-
-        // 底部落款
-        Column(
-            Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Text(
-                "羊跳跳 $versionName",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                color = c.textTertiary
-            )
-            Spacer(Modifier.height(3.dp))
-            Text(
-                "整合人：道清",
-                fontSize = 11.5.sp, lineHeight = 18.sp,
-                color = c.textTertiary
-            )
-            Spacer(Modifier.height(3.dp))
-            Text(
-                "学习与测试版本",
-                fontSize = 11.5.sp, lineHeight = 18.sp,
-                color = c.textTertiary
-            )
-        }
-
-        Spacer(Modifier.height(LsSpace.card))
+        Spacer(Modifier.height(LsSpace.navClearance))
     }
         }
 
@@ -892,20 +645,15 @@ fun AboutPage(
         }
     }
 
-    openSourceLicense?.let { license ->
-        OpenSourceLicenseDialog(license, onDismiss = { openSourceLicense = null })
-    }
-
     if (showPrivilegeIntro) {
         LsAlertDialog(
             onDismissRequest = { showPrivilegeIntro = false },
             title = { Text("特权服务", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "此页面用于管理特权服务。授权后，羊跳跳可执行少数固定操作，" +
+                    "此页面用于授予更多权限。授权后，羊跳跳可执行用于保活的指令，" +
                         "例如写入系统设置或加入电池优化白名单。\n\n" +
-                        "支持 ADB、Shizuku 或 Root；请按所选通道完成连接和授权。" +
-                        "基础跳过功能仍由 Android 无障碍服务提供，不需要特权服务。",
+                        "支持 ADB无线调试、Shizuku 或 Root，请按所选通道完成连接和授权。",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = c.textSecondary
@@ -1072,7 +820,7 @@ fun AboutPage(
 
 }
 
-private enum class OpenSourceLicense(val title: String, val assetPath: String) {
+internal enum class OpenSourceLicense(val title: String, val assetPath: String) {
     LIBADB("LibADB · Apache-2.0 / BSD-3-Clause", "open_source/LibADB-COPYING.txt"),
     GKD("GKD · GPL-3.0", "open_source/GPL-3.0.txt"),
     SHIZUKU("Shizuku API · MIT", "open_source/Shizuku-MIT.txt"),
@@ -1082,7 +830,7 @@ private enum class OpenSourceLicense(val title: String, val assetPath: String) {
 }
 
 @Composable
-private fun OpenSourceLicenseDialog(license: OpenSourceLicense, onDismiss: () -> Unit) {
+internal fun OpenSourceLicenseDialog(license: OpenSourceLicense, onDismiss: () -> Unit) {
     val c = ls
     val assets = LocalContext.current.assets
     val maxTextHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.48f).coerceAtMost(420.dp)
@@ -1172,7 +920,7 @@ private data class KeepAliveStatus(
     val shortcut: AccessibilityShortcut.Status
 )
 
-private enum class KeepAlivePrompt { AUTOMATION, SHORTCUT, HIDE_RECENTS }
+private enum class KeepAlivePrompt { AUTOMATION, HIDE_RECENTS }
 
 @Composable
 private fun KeepAliveSettings(
@@ -1202,9 +950,7 @@ private fun KeepAliveSettings(
     val automationMode = com.sheepskip.app.priv.AutomationRuntime.isSelected(app)
     var modeBusy by remember { mutableStateOf(false) }
     var prompt by remember { mutableStateOf<KeepAlivePrompt?>(null) }
-    var shortcutBusy by remember { mutableStateOf(false) }
     var recentsBusy by remember { mutableStateOf(false) }
-    val shortcutSet = status?.shortcut?.let { it.enabled && it.targetsMainService } == true
     settings.revision.intValue
     val hidden = settings.hideFromRecents
 
@@ -1267,7 +1013,7 @@ private fun KeepAliveSettings(
     LSCard {
         SettingRow(
             title = "工作模式",
-            subtitle = if (automationMode) automation.message else "使用系统无障碍服务，无需特权服务。",
+            subtitle = if (automationMode) automation.message else "默认启用无障碍服务模式（推荐）。",
 
             trailing = {
                 Box {
@@ -1301,20 +1047,12 @@ private fun KeepAliveSettings(
             onClick = { expanded = true }
         )
         LSHorizontalDivider()
-        SettingRow(title = "局部关闭", subtitle = "${if (settings.scopedServiceEnabled) "已启用" else "未启用"} · 已选择 ${settings.scopedServiceApps().size} 个应用",
-            trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary) },
-            onClick = onScopedService)
-        LSHorizontalDivider()
-        SettingRow(title = "暂停伴生", subtitle = "已选择 ${settings.companionPausedApps().size} 个应用 · 仅自动化模式生效",
-            trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary) },
-            onClick = onCompanionScope)
-        LSHorizontalDivider()
         val authorized = status?.authorized
         SettingRow(
             title = "无障碍服务",
-            subtitle = if (automationMode) "无需开启普通服务；纯伴生由自动化自动管理，请勿手工开启。" else when (authorized) {
-                true -> if (settings.silentMode) "系统开关已开启；首页已暂停跳过规则。" else "系统无障碍开关已开启。"
-                false -> "设置 → ${rom.accessibilityPath} → 羊跳跳。若开关不可用，请先看应用详情中的系统提示。"
+            subtitle = if (automationMode) "会关闭普通无障碍服务；纯伴生由自动化模式管理，请勿手工开启。" else when (authorized) {
+                true -> "无障碍服务已开启。"
+                false -> "设置 → ${rom.accessibilityPath} → 羊跳跳。若开关不可用，请前往设置 → 常见问题自查。解决不了再反馈。"
                 null -> "正在读取系统设置…"
             },
             leading = { StatusDot(authorized == true, neutral = authorized == null) },
@@ -1333,14 +1071,14 @@ private fun KeepAliveSettings(
             SettingRow(
                 title = "最近任务锁定羊跳跳",
                 subtitle = if (hidden) "后台隐藏已开启。请先关闭隐藏，再到最近任务锁定羊跳跳。"
-                else "从屏幕底部上滑并停顿（或按多任务键）。$path 锁定可避免一键清理；应用无法检测锁定状态。"
+                else "在「最近任务」长按羊跳跳卡片，或点卡片菜单，选择「锁定」（部分机型是下拉卡片）。锁定可避免一键清理掉状态。"
             )
         }
         rom.autostartPath?.let { path ->
             LSHorizontalDivider()
             SettingRow(
                 title = "允许自启动",
-                subtitle = "$path 应用无法读取厂商开关，请在系统中确认。",
+                subtitle = path,
                 trailing = {
                     GreenPill("去设置", {
                         if (!openAutoStartSettings(context) && rom == KeepAliveRom.COLOROS) {
@@ -1353,17 +1091,13 @@ private fun KeepAliveSettings(
         LSHorizontalDivider()
         SettingRow(
             title = "完全允许后台",
-            subtitle = rom.backgroundPath + when (status?.backgroundRestricted) {
-                true -> " Android 报告后台受限。"
-                false -> " Android 未报告后台受限；厂商开关仍需手动确认。"
-                null -> " 厂商开关需手动确认。"
-            },
+            subtitle = rom.backgroundPath + " 否则可能被杀后台。",
             trailing = { GreenPill("去设置", { openAppDetails(context) }, small = true) }
         )
         LSHorizontalDivider()
         SettingRow(
             title = "电池优化白名单",
-            subtitle = "这是 Android 的电池优化豁免，与厂商后台开关不同。",
+            subtitle = "减少系统电池优化对后台运行的限制。",
             leading = { StatusDot(status?.batteryWhitelisted == true, neutral = status == null) },
             trailing = {
                 if (status?.batteryWhitelisted == true) NeutralPill("已豁免", small = true)
@@ -1374,7 +1108,7 @@ private fun KeepAliveSettings(
             LSHorizontalDivider()
             SettingRow(
                 title = "支付保护里「信任此应用」",
-                subtitle = "手机管家 → 支付保护 → 检测到羊跳跳在用无障碍 → 点「信任此应用」。不加白名单，微信、支付宝可能直接拒付。应用无法读取名单。",
+                subtitle = "手机管家 → 支付保护 → 检测到羊跳跳 → 点「信任此应用」。不进白名单，支付APP会提示风险，可能直接拒绝运行。",
                 trailing = {
                     GreenPill("去手机管家", {
                         if (!openPaymentGuard(context)) {
@@ -1386,8 +1120,8 @@ private fun KeepAliveSettings(
         } else if (rom == KeepAliveRom.FLYME) {
             LSHorizontalDivider()
             SettingRow(
-                title = "关闭支付保护（可选）",
-                subtitle = "若确认支付保护影响服务，可到手机管家 → 设置 → Flyme 支付保护查看。关闭会减少系统支付防护，建议保持开启。",
+                title = "支付保护设置",
+                subtitle = "在支付保护中关闭对羊跳跳的检测。",
                 trailing = {
                     GreenPill("去查看", {
                         val opened = runCatching {
@@ -1404,36 +1138,20 @@ private fun KeepAliveSettings(
     }
 
     Spacer(Modifier.height(LsSpace.groupBefore))
-    SectionHeader("增强的保活策略", hint = "服务易掉线时再按需启用")
+    SectionHeader("增强的保活策略", hint = "容易掉无障碍或被杀后台时再按需启用。")
     Spacer(Modifier.height(LsSpace.groupAfter))
     LSCard {
         SettingRow(
-            title = "无障碍快捷键",
-            subtitle = if (automationMode) "此快捷键只控制无障碍模式。自动化请用首页开关或快捷磁贴启停。"
-            else if (shortcutSet) "系统快捷键已指向羊跳跳。长按音量＋和音量－可尝试启停。"
-            else "长按音量＋和音量－启停羊跳跳。有系统设置权限时可直接绑定，否则到系统无障碍设置手动配置。",
-            trailing = {
-                if (automationMode) NeutralPill("不适用", small = true)
-                else if (shortcutSet) NeutralPill("已配置", small = true)
-                else GreenPill(if (shortcutBusy) "设置中…" else "启用", {
-                    if (!shortcutBusy) {
-                        if (SkipService.canWriteSecure(app)) prompt = KeepAlivePrompt.SHORTCUT
-                        else openAccessibilitySettings(context)
-                    }
-                }, small = true)
-            }
-        )
-        LSHorizontalDivider()
-        SettingRow(
             title = "前台服务",
-            subtitle = if (automationMode) "自动化运行时必须保留静默通知；此开关仅保存无障碍模式下的偏好。"
-                else "开启后可降低被系统回收的概率，可能增加耗电。通知获准时会常驻通知栏。",
-            trailing = { LSSwitch(checked = settings.foregroundService, onCheckedChange = onForegroundServiceChange) }
+            subtitle = if (automationMode) "自动化运行时必须保留静默通知，无法关闭。"
+                else "开启后会常驻通知栏，可降低被系统回收的概率，可能增加耗电。",
+            trailing = { LSSwitch(checked = automationMode || settings.foregroundService,
+                interactive = !automationMode, onCheckedChange = onForegroundServiceChange) }
         )
         LSHorizontalDivider()
         SettingRow(
             title = "后台隐藏",
-            subtitle = "从最近任务移除羊跳跳卡片。与任务锁定二选一，开启前请先手动解锁。",
+            subtitle = "在最近任务隐藏羊跳跳。与任务锁定二选一，开启前请先解除锁定。",
             trailing = {
                 LSSwitch(checked = hidden) { hide ->
                     if (!recentsBusy) {
@@ -1445,15 +1163,20 @@ private fun KeepAliveSettings(
         LSHorizontalDivider()
         SettingRow(
             title = "特权服务",
-            subtitle = "通过 ADB、Shizuku 或 Root 配置辅助权限。服务异常断开时，已有的无障碍自愈会在权限允许时尝试重新绑定。",
+            subtitle = "通过 ADB、Shizuku 或 Root 授予权限，解锁更多能力，保活更强更稳定。",
             trailing = { Icon(Icons.Outlined.ChevronRight, null, tint = c.textSecondary) },
             onClick = onPrivilege
         )
+        LSHorizontalDivider()
+        SettingRow(title = if (automationMode) "暂停伴生" else "局部关闭",
+            subtitle = "已选择 ${settings.serviceScopeApps().size} 个应用 · 两种模式共用名单",
+            trailing = { Icon(Icons.Outlined.ChevronRight, null, tint = c.textTertiary) },
+            onClick = if (automationMode) onCompanionScope else onScopedService)
     }
 
     when (prompt) {
         KeepAlivePrompt.AUTOMATION -> KeepAliveDialog("启用自动化",
-            "通过特权服务接收界面事件并执行同一套规则，不依赖普通无障碍服务。需要 Android 8 以上。可连接 ADB、Shizuku，或在此次启用时确认 Root 授权。\n\n启动成功后停用羊跳跳的普通规则无障碍，自动管理「羊跳跳纯伴生服务（请勿手工开启）」以辅助后台运行；纯伴生不读取界面、不执行手势，不影响其他辅助工具。特权失效时停止动作，不暗中切回无障碍。自动化运行期间保留一条静默通知，不修改你的前台服务开关。",
+            "自动化模式需要 WSS 权限，执行同一套规则库，结合伴生暂停名单，可以在一定程度上规避被部分应用检测到无障碍而无法使用的问题。\n\n运行期间会停用羊跳跳的无障碍服务，在通知栏常驻一条静默通知。",
             "启用", { prompt = null }, {
                 modeBusy = true
                 com.sheepskip.app.priv.AutomationRuntime.start(app) { ok ->
@@ -1463,22 +1186,8 @@ private fun KeepAliveSettings(
                 }
             })
         KeepAlivePrompt.HIDE_RECENTS -> KeepAliveDialog("先解除最近任务锁定",
-            "如果羊跳跳已锁定，请先在最近任务中手动解锁。羊跳跳无法检测锁定状态。",
+            "无法检测任务锁定状态，如果羊跳跳已锁定，请先在最近任务中手动解锁。",
             "已解锁或未锁定", { prompt = null }, { updateRecents(true) })
-        KeepAlivePrompt.SHORTCUT -> KeepAliveDialog("绑定双音量键",
-            "这会把双音量键的快捷目标改为羊跳跳，替换原有目标，但不会关闭其他无障碍服务。",
-            "确认绑定", { prompt = null }, {
-                shortcutBusy = true
-                scope.launch {
-                    try {
-                        val ok = withContext(Dispatchers.IO) { AccessibilityShortcut.restore(app) }
-                        refresh++
-                        if (!ok) openAccessibilitySettings(context)
-                    } finally {
-                        shortcutBusy = false
-                    }
-                }
-            })
         null -> Unit
     }
 }

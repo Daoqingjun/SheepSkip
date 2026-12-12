@@ -52,7 +52,7 @@ internal object A11yRestorePolicy {
     }
 }
 
-/** 历史自愈路径：设置观察 + 开机/升级补写 + 持久一次性 Job；台账只记录、不阻止恢复。 */
+/** Event-driven recovery; automatic mutations share a persistent budget and intent epoch. */
 object A11yRestore {
     private const val PREFS = "a11y_recovery_ledger"
     private const val EVENTS = "events"
@@ -71,12 +71,80 @@ object A11yRestore {
     private const val LEGACY_SERVICE = "com.sheepskip.app.SkipService"
     private val worker by lazy { Handler(HandlerThread("a11y-recovery").apply { start() }.looper) }
     private var observerRegistered = false
-    private var recoveryQueued = false
-    private var retryQueued = false
+    @Volatile private var recoveryQueued = false
+    @Volatile private var retryQueued = false
     @Volatile private var repairing = false
     @Volatile private var stopping = false
     @Volatile private var shortcutOffUntil = 0L
     private var lastObservedAuthorized: Boolean? = null
+    private val recoveryEpoch = java.util.concurrent.atomic.AtomicLong()
+    private val recoveryToken = Any()
+    private val recoveryQueueLock = Any()
+    private val recoveryBudget = RecoveryBudget()
+    private var budgetLoaded = false
+    private var lastBudgetLimit: Pair<String, Long>? = null
+
+    /** Invalidate before asynchronous teardown; queued work cannot revive an older intent. */
+    fun invalidateRecovery() = synchronized(recoveryQueueLock) {
+        recoveryEpoch.incrementAndGet()
+        worker.removeCallbacksAndMessages(recoveryToken)
+        recoveryQueued = false
+        retryQueued = false
+    }
+
+    @Synchronized
+    fun resetRecoveryBudget(context: Context) {
+        recoveryBudget.clear()
+        budgetLoaded = true
+        lastBudgetLimit = null
+        prefs(context).edit().remove("recovery_attempts").remove("recovery_blocked_until").apply()
+    }
+
+    @Synchronized
+    fun acquireAutomaticRecovery(context: Context, reason: String): Boolean {
+        val p = prefs(context)
+        val now = SystemClock.elapsedRealtime()
+        val boot = runCatching { Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1) }.getOrDefault(-1)
+        if (!budgetLoaded) {
+            if (boot >= 0 && p.getInt("recovery_budget_boot", -2) == boot) {
+                val times = p.getString("recovery_attempts", "").orEmpty().split(',').mapNotNull { it.toLongOrNull() }
+                recoveryBudget.restore(times, p.getLong("recovery_blocked_until", 0L), now)
+            }
+            budgetLoaded = true
+        }
+        val permit = recoveryBudget.acquire(now)
+        val (times, until) = recoveryBudget.snapshot()
+        if (!permit.allowed) {
+            val limit = permit.reason to until
+            if (lastBudgetLimit != limit) {
+                lastBudgetLimit = limit
+                append(context, "recovery_limited", reason, "${permit.reason}:${permit.retryAfterMs}ms")
+            }
+            return false
+        }
+        lastBudgetLimit = null
+        val saved = p.edit().putString("recovery_attempts", times.joinToString(","))
+            .putLong("recovery_blocked_until", until).putInt("recovery_budget_boot", boot).commit()
+        if (!saved) append(context, "recovery_limited", reason, "budget_persist_failed")
+        return saved
+    }
+
+    @Synchronized
+    internal fun recoverySnapshot(): String {
+        val (times, until) = recoveryBudget.snapshot()
+        return "epoch=${recoveryEpoch.get()},attempts=${times.size}/${RecoveryBudget.MAX_ATTEMPTS}," +
+            "waitMs=${maxOf(0L, until - SystemClock.elapsedRealtime())},loaded=$budgetLoaded"
+    }
+
+    private fun postRecovery(delayMs: Long = 0L, block: () -> Unit) = synchronized(recoveryQueueLock) {
+        val epoch = recoveryEpoch.get()
+        worker.postAtTime({
+            synchronized(this@A11yRestore) {
+                if (epoch == recoveryEpoch.get()) block()
+            }
+        }, recoveryToken, SystemClock.uptimeMillis() + delayMs)
+        Unit
+    }
 
     fun markShortcutToggle() {
         shortcutOffUntil = SystemClock.elapsedRealtime() + 5_000L
@@ -107,16 +175,17 @@ object A11yRestore {
         (prefs(context).getBoolean(KEY_ON, false) || isMainAuthorized(context))
 
     fun checkEvent(context: Context, reason: String) {
+        // Permission preparation is independent of the matching mode and temporary suspension.
+        com.sheepskip.app.priv.Privilege.autoGrantWriteSecure(context, reason)
         if (com.sheepskip.app.priv.ScopedServiceController.blocks(context)) return
         if (com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) {
             com.sheepskip.app.priv.AutomationRuntime.checkEvent(context, reason)
             return
         }
         val app = context.applicationContext
-        worker.post {
+        postRecovery {
             KeepAliveDiagnostics.record(app, "state_check", reason,
                 "authorized=${isMainAuthorized(app)},bound=${SkipService.instance != null},off=${isExplicitOff(app)}")
-            com.sheepskip.app.priv.Privilege.autoGrantWriteSecure(app, reason)
             SkipService.instance?.checkConnection(reason)
             requestRecovery(app, reason, delayedCheck = true)
             KeepAliveRuntime.syncGuard()
@@ -150,6 +219,7 @@ object A11yRestore {
 
     @Synchronized
     fun recordExplicitDisable(context: Context, result: Boolean) {
+        invalidateRecovery()
         prefs(context).edit().putBoolean(KEY_OFF, true).putBoolean(KEY_OFF_CONFIRMED, result).remove(KEY_PENDING).commit()
         com.sheepskip.app.priv.ScopedServiceController.onUserStopped(context)
         append(context, "explicit_user_disable", "user_action", if (result) "success" else "failed")
@@ -191,12 +261,13 @@ object A11yRestore {
     private fun checkAfterDisconnect(context: Context, reason: String) {
         val app = context.applicationContext
         val generation = bindGeneration
-        worker.postDelayed({
+        postRecovery(8_000L) {
             // 新实例已经绑定则旧实例的退出回调作废，不与正常升级/重绑争抢。
-            if (generation != bindGeneration) return@postDelayed
-            recover(app, reason, isMainAuthorized(app) && SkipService.instance == null)
-            BootJobService.schedule(app)
-        }, 8_000L)
+            if (generation == bindGeneration) {
+                recover(app, reason, isMainAuthorized(app) && SkipService.instance == null)
+                BootJobService.schedule(app)
+            }
+        }
     }
 
     fun recordAppStart(context: Context) {
@@ -205,7 +276,7 @@ object A11yRestore {
             return
         }
         val app = context.applicationContext
-        worker.post {
+        postRecovery {
             val p = prefs(app)
             val version = runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionCode.toLong() }.getOrDefault(0L)
             val boot = runCatching { Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, -1) }.getOrDefault(-1)
@@ -251,7 +322,9 @@ object A11yRestore {
         val shouldSchedule = A11yRestorePolicy.shouldSchedule(token, p.getString(KEY_PENDING, null), p.getString(KEY_ATTEMPTED, null))
         p.edit().putString(KEY_PENDING, token).commit()
         append(context, token.substringBefore(':'), "system_event_$token", if (isMainAuthorized(context)) "already_authorized" else "detected_off")
-        if (shouldSchedule) requestRecovery(context, token, delayedCheck = true)
+        if (shouldSchedule && com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) {
+            com.sheepskip.app.priv.AutomationRuntime.checkEvent(context, token)
+        } else if (shouldSchedule) requestRecovery(context, token, delayedCheck = true)
         BootJobService.scheduleRetry(context)
     }
 
@@ -270,6 +343,7 @@ object A11yRestore {
             com.sheepskip.app.data.Settings(context).silentMode = false
         }
         if (!on && SystemClock.elapsedRealtime() < shortcutOffUntil) {
+            invalidateRecovery()
             p.edit().putBoolean(KEY_OFF, true).putBoolean(KEY_OFF_CONFIRMED, true).remove(KEY_PENDING).commit()
             com.sheepskip.app.data.Settings(context).silentMode = true
             BootJobService.cancel(context)
@@ -297,42 +371,44 @@ object A11yRestore {
         observerRegistered = true
     }
 
-    @Synchronized
-    private fun requestRecovery(context: Context, reason: String, delayedCheck: Boolean = false) {
+    private fun requestRecovery(context: Context, reason: String, delayedCheck: Boolean = false) = synchronized(recoveryQueueLock) {
         val app = context.applicationContext
         if (!recoveryQueued) {
             recoveryQueued = true
-            worker.post {
-                synchronized(this) { recoveryQueued = false }
+            postRecovery {
+                synchronized(recoveryQueueLock) { recoveryQueued = false }
                 recover(app, reason, false)
             }
         }
         if (delayedCheck && !retryQueued) {
             retryQueued = true
-            worker.postDelayed({
-                synchronized(this) { retryQueued = false }
+            postRecovery(8_000L) {
+                synchronized(recoveryQueueLock) { retryQueued = false }
                 recover(app, "${reason}_settled", false)
-            }, 8_000L)
+            }
         }
+        Unit
     }
 
     fun restoreAsync(context: Context, onDone: ((Boolean) -> Unit)? = null) {
         val app = context.applicationContext
+        val epoch = recoveryEpoch.get()
         worker.post {
-            val ok = restore(app)
+            val ok = synchronized(this) { epoch == recoveryEpoch.get() && restore(app) }
             if (onDone != null) Handler(Looper.getMainLooper()).post { onDone(ok) }
         }
     }
     fun rebindAsync(context: Context, reason: String = "service_unresponsive") {
         val app = context.applicationContext
-        worker.post { recover(app, reason, true) }
+        postRecovery { recover(app, reason, true) }
     }
     fun restore(context: Context): Boolean = recover(context, "self_check", false)
     fun tryRecover(context: Context): Boolean = recover(context, "persistent_job", false)
 
     @Synchronized
     private fun recover(context: Context, reason: String, forceRebind: Boolean): Boolean {
-        if (com.sheepskip.app.priv.ScopedServiceController.blocks(context)) return false
+        val epoch = recoveryEpoch.get()
+        if (stopping || com.sheepskip.app.priv.ScopedServiceController.blocks(context)) return false
         if (com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) {
             com.sheepskip.app.priv.AutomationRuntime.checkEvent(context, reason)
             return false
@@ -358,13 +434,18 @@ object A11yRestore {
             return authorized && !p.getBoolean(KEY_OFF, false)
         }
         if (repairing || (needsRebind && lastRebindAt != 0L && SystemClock.elapsedRealtime() - lastRebindAt < 30_000L)) return false
+        if (!acquireAutomaticRecovery(context, reason)) return false
         repairing = true
+        fun stillAllowed() = epoch == recoveryEpoch.get() && !stopping && !isExplicitOff(context) &&
+            !com.sheepskip.app.priv.AutomationRuntime.isSelected(context) &&
+            !com.sheepskip.app.priv.ScopedServiceController.blocks(context)
         /*
          * 重绑要先把自己从名单里摘掉再写回，中间存在一个空窗：写回失败或进程在这段时间
          * 被杀，名单就永久少了我们。所以摘除前把原名单留一份，失败时立刻写回去。
          */
         var stripped: String? = null
         try {
+            if (!stillAllowed()) return false
             val cr = context.contentResolver
             val others = A11yRestorePolicy.withoutOwn(list, context.packageName)
             if (needsRebind) {
@@ -377,19 +458,22 @@ object A11yRestore {
                 // 历史重绑的摘除间隔；只在后台线程执行，绝不删除其它服务。
                 Thread.sleep(800L)
             }
-            val latestOthers = if (needsRebind) {
-                val latest = currentList(context)
-                if (latest == null) {
-                    restoreStripped(context, stripped, "list_unreadable")
-                    return false
-                }
-                A11yRestorePolicy.withoutOwn(latest, context.packageName)
-            } else others
+            if (!stillAllowed()) {
+                append(context, "recovery_cancelled", reason, "intent_changed")
+                return false
+            }
+            val latest = currentList(context)
+            if (latest == null) {
+                restoreStripped(context, stripped, "list_unreadable", epoch)
+                return false
+            }
+            val latestOthers = A11yRestorePolicy.withoutOwn(latest, context.packageName)
             val next = latestOthers + main(context)
-            val wrote = (next == currentList(context) || Settings.Secure.putString(cr, KEY_LIST, next.joinToString(":"))) &&
-                (enabledFlag(context) == true || Settings.Secure.putInt(cr, KEY_ENABLED, 1))
+            val wrote = stillAllowed() &&
+                (next == currentList(context) || Settings.Secure.putString(cr, KEY_LIST, next.joinToString(":"))) &&
+                stillAllowed() && (enabledFlag(context) == true || Settings.Secure.putInt(cr, KEY_ENABLED, 1))
             val success = wrote && isMainAuthorized(context)
-            if (!success) restoreStripped(context, stripped, "write_failed")
+            if (!success) restoreStripped(context, stripped, "write_failed", epoch)
             p.edit().putString(KEY_ATTEMPTED, p.getString(KEY_PENDING, reason)).commit()
             if (success) {
                 p.edit().putBoolean(KEY_ON, true).putBoolean(KEY_UNKNOWN, false).remove(KEY_PENDING).commit()
@@ -398,7 +482,7 @@ object A11yRestore {
             append(context, "recovery_result", if (needsRebind) "rebind_$reason" else reason, if (success) "success" else "failed")
             return success
         } catch (error: Exception) {
-            restoreStripped(context, stripped, error.javaClass.simpleName)
+            restoreStripped(context, stripped, error.javaClass.simpleName, epoch)
             append(context, "recovery_result", reason, "failed_${error.javaClass.simpleName}")
             return false
         } finally {
@@ -483,16 +567,22 @@ object A11yRestore {
     }
 
     /** 重绑中途失败时把摘掉的名单写回去 —— 不写回就是永久缺席。 */
-    private fun restoreStripped(context: Context, stripped: String?, reason: String) {
-        if (stripped == null) return
+    private fun restoreStripped(context: Context, stripped: String?, reason: String, epoch: Long) {
+        if (epoch != recoveryEpoch.get() || stripped == null || stopping || isExplicitOff(context) ||
+            com.sheepskip.app.priv.AutomationRuntime.isSelected(context) ||
+            com.sheepskip.app.priv.ScopedServiceController.blocks(context)) return
         val ok = runCatching {
-            Settings.Secure.putString(context.contentResolver, KEY_LIST, stripped)
+            val latest = currentList(context) ?: return@runCatching false
+            val next = (latest + main(context)).distinct()
+            next == latest || Settings.Secure.putString(context.contentResolver, KEY_LIST, next.joinToString(":"))
         }.getOrDefault(false)
         append(context, "recovery_rollback", reason, if (ok) "restored" else "failed")
     }
 
     @Synchronized
     fun enableByUser(context: Context): Boolean = runCatching {
+        invalidateRecovery()
+        resetRecoveryBudget(context)
         prefs(context).edit().putBoolean(KEY_OFF, false).putBoolean(KEY_ON, true).commit()
         if (isMainAuthorized(context)) { recordExplicitEnable(context, true); return true }
         if (!SkipService.canWriteSecure(context)) {
@@ -529,8 +619,10 @@ object A11yRestore {
     }
 
     fun disableByUserAsync(context: Context, onDone: (Boolean) -> Unit) {
+        stopping = true
+        invalidateRecovery()
         if (com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) {
-            com.sheepskip.app.priv.AutomationRuntime.disableByUser(context, onDone)
+            com.sheepskip.app.priv.AutomationRuntime.disableByUser(context) { ok -> stopping = false; onDone(ok) }
             return
         }
         val app = context.applicationContext
@@ -563,6 +655,7 @@ object A11yRestore {
 
     @Synchronized
     fun disableByUser(context: Context): Boolean = runCatching {
+        invalidateRecovery()
         prefs(context).edit().putBoolean(KEY_OFF, true).remove(KEY_PENDING).commit()
         val existing = currentList(context) ?: return false
         val ours = setOf(component(context, MAIN_SERVICE), component(context, LEGACY_SERVICE))

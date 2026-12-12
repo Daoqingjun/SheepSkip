@@ -74,8 +74,8 @@ class GkdNativeLoaderTest {
         val raw = File("src/main/assets/gkd.json5").readText()
         val loaded = GkdNativeLoader.load(raw)
         assertEquals(667L, loaded.subscriptionId)
-        assertEquals(657, loaded.version)
-        assertEquals(1019, loaded.appCount)
+        assertEquals(659, loaded.version)
+        assertEquals(1021, loaded.appCount)
         assertTrue(loaded.ruleCount >= 4133)
         val all = loaded.byApp.values.flatten() + loaded.global
         assertEquals(all.size, all.map { it.id }.toSet().size)
@@ -95,8 +95,8 @@ class GkdNativeLoaderTest {
         val baseIds = (ids - newIds).sorted().joinToString("\n")
         val digest = MessageDigest.getInstance("SHA-256").digest(baseIds.toByteArray(Charsets.UTF_8))
             .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-        // 654 基线及657稳定键新增之外的完整身份快照；旧规则逐项核对保留。
-        assertEquals("240df4f23529f8363e38ac11cde0ad1e363deb5c5b90ab5937529d0359030777", digest)
+        // v659 全量身份快照；早期稳定键新增与实际规则逐项核对保留。
+        assertEquals("eca2fbdc0a4c61632ea27422faafc3de3b1ef0b471dac0610d8cca7722c7346f", digest)
 
         val meta = kotlinx.serialization.json.Json.parseToJsonElement(File("src/main/assets/rules_meta.json").readText())
             as kotlinx.serialization.json.JsonObject

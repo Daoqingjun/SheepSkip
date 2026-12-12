@@ -42,16 +42,22 @@ class PureCompanionContractTest {
         assertTrue(source.contains("override fun onAccessibilityEvent(event: AccessibilityEvent?) {}"))
     }
 
-    @Test fun companionIsNamedExactlyAndNotExported() {
+    @Test fun companionUsesGoogleStyleComponentNameAndIsNotExported() {
         val document = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(File("src/main/AndroidManifest.xml"))
         val services = document.getElementsByTagName("service")
         val own = (0 until services.length).map { services.item(it) as org.w3c.dom.Element }
-        val companion = own.single { it.getAttribute("android:name") == ".PureCompanionService" }
+        val name = "com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion"
+        val companion = own.single { it.getAttribute("android:name") == name }
         assertEquals("false", companion.getAttribute("android:exported"))
         assertEquals("android.permission.BIND_ACCESSIBILITY_SERVICE", companion.getAttribute("android:permission"))
+        // Same component path GKD registers; implementations stay in our own package.
+        assertTrue(File("src/main/java/com/google/android/accessibility/selecttospeak/SelectToSpeakServiceCompanion.kt")
+            .readText().contains("class SelectToSpeakServiceCompanion : PureCompanionService()"))
+        assertTrue(source.contains("SelectToSpeakServiceCompanion\")"))
         assertTrue(File("src/main/res/values/strings.xml").readText()
             .contains("羊跳跳纯伴生服务（请勿手工开启）"))
         assertFalse(own.any { it.getAttribute("android:name").endsWith("ServicePrivileged") })
+        assertFalse(own.any { it.getAttribute("android:name") == ".PureCompanionService" })
     }
 
     @Test fun onlyActiveAutomationRequestsCompanionAndManualStartIsRejected() {
@@ -63,7 +69,7 @@ class PureCompanionContractTest {
         assertTrue(source.contains("alpha = 0f"))
         assertFalse(source.contains("while ("))
         assertFalse(Regex("putInt\\([^\\n]*ACCESSIBILITY_ENABLED, 0").containsMatchIn(source))
-        assertTrue(source.contains("filterNot { ComponentName.unflattenFromString(it) == component }"))
+        assertTrue(source.contains("c == component || c == legacy"))
         val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
         assertTrue(Regex("PureCompanionController.reconcileNow").findAll(runtime).count() >= 3)
     }

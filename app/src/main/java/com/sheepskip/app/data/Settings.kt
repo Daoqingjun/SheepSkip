@@ -66,6 +66,7 @@ class Settings private constructor(
     val revision: androidx.compose.runtime.IntState get() = sharedRevision
 
     init {
+        serviceScopeApps()
         /*
          * 运行日志默认关（2026-11-16 用户定）。
          *
@@ -134,34 +135,44 @@ class Settings private constructor(
         return ok
     }
 
-    fun scopedServiceApps(): Set<String> = sp.getStringSet("scoped_service_apps", emptySet()).orEmpty().toSet()
-    fun setScopedServiceApp(pkg: String, enabled: Boolean): Boolean {
-        if (pkg.isBlank() || pkg == packageName) return false
-        val ok = synchronized(sp) {
-            val previous = scopedServiceApps()
-            val next = if (enabled) previous + pkg else previous - pkg
-            next == previous || sp.edit().putStringSet("scoped_service_apps", next).commit()
-        }
-        if (ok) { bump(); context?.let { com.sheepskip.app.priv.ScopedServiceController.changed() } }
-        return ok
+    /** One scope for ordinary-service suspension and automation companion suspension. */
+    fun serviceScopeApps(): Set<String> = synchronized(sp) {
+        if (sp.contains("service_scope_apps"))
+            return@synchronized sp.getStringSet("service_scope_apps", emptySet()).orEmpty().toSet()
+        val merged = (sp.getStringSet("scoped_service_apps", emptySet()).orEmpty() +
+            sp.getStringSet("companion_paused_apps", emptySet()).orEmpty())
+            .filter { it.isNotBlank() && it != packageName }.toSet()
+        // Keep legacy keys for rollback; a present unified key, even empty, is authoritative.
+        if (sp.contains("scoped_service_apps") || sp.contains("companion_paused_apps"))
+            check(sp.edit().putStringSet("service_scope_apps", merged).commit())
+        merged
     }
 
-    /** Independent from rule switches and the rule whitelist. Empty means no app is selected. */
-    fun companionPausedApps(): Set<String> = sp.getStringSet("companion_paused_apps", emptySet()).orEmpty().toSet()
-
-    fun setCompanionPaused(pkg: String, paused: Boolean): Boolean {
-        if (pkg.isBlank()) return false
+    fun setServiceScopeApp(pkg: String, enabled: Boolean): Boolean {
+        if (pkg.isBlank() || pkg == packageName) return false
         val saved = synchronized(sp) {
-            val previous = companionPausedApps()
-            val next = if (paused) previous + pkg else previous - pkg
-            next == previous || sp.edit().putStringSet("companion_paused_apps", next).commit()
+            val previous = serviceScopeApps()
+            val next = if (enabled) previous + pkg else previous - pkg
+            next == previous || sp.edit().putStringSet("service_scope_apps", next).commit()
         }
         if (saved) {
             bump()
-            context?.let { com.sheepskip.app.PureCompanionController.onScopeChanged(it) }
+            context?.let {
+                com.sheepskip.app.priv.ScopedServiceController.changed()
+                com.sheepskip.app.PureCompanionController.onScopeChanged(it)
+            }
         }
         return saved
     }
+
+    fun scopedServiceApps(): Set<String> = serviceScopeApps()
+    fun setScopedServiceApp(pkg: String, enabled: Boolean): Boolean = setServiceScopeApp(pkg, enabled)
+    fun companionPausedApps(): Set<String> = serviceScopeApps()
+    fun setCompanionPaused(pkg: String, paused: Boolean): Boolean = setServiceScopeApp(pkg, paused)
+
+    /** Same application switch predicate as the applications page, independent of list filters. */
+    fun isAppSwitchOn(pkg: String): Boolean =
+        pkg !in com.sheepskip.app.engine.RuleEngine.NEVER_SCAN && isAppEnabled(pkg)
 
     // 未设置时由已开启的类别决定；手动暂停优先于开屏、青少年专属规则的默认。
     fun appEnabledOverride(pkg: String): Boolean? =
@@ -704,12 +715,36 @@ class Settings private constructor(
     /** List presentation only; save each user choice without changing any rule/app switch. */
     var appsSortOrder: String
         get() = sp.getString("apps_sort_order", "NAME").orEmpty()
-            .takeIf { it in setOf("NAME", "RECENT_INSTALL", "ENABLED_FIRST") } ?: "NAME"
+            .takeIf { it in setOf("NAME", "RECENT_INSTALL", "RECENT_SKIP", "ENABLED_FIRST") } ?: "NAME"
         set(v) {
-            require(v in setOf("NAME", "RECENT_INSTALL", "ENABLED_FIRST"))
+            require(v in setOf("NAME", "RECENT_INSTALL", "RECENT_SKIP", "ENABLED_FIRST"))
             sp.edit().putString("apps_sort_order", v).commit()
             bump()
         }
+
+    fun scopeSortOrder(scopedService: Boolean): String =
+        sp.getString("service_scope_sort_order",
+            sp.getString("scoped_sort_order", sp.getString("companion_sort_order", "NAME"))).orEmpty()
+            .takeIf { it in setOf("NAME", "RECENT_INSTALL", "RECENT_SKIP", "ENABLED_FIRST") } ?: "NAME"
+
+    fun setScopeSortOrder(scopedService: Boolean, value: String) {
+        require(value in setOf("NAME", "RECENT_INSTALL", "RECENT_SKIP", "ENABLED_FIRST"))
+        sp.edit().putString("service_scope_sort_order", value).commit()
+        bump()
+    }
+
+    fun scopeShowsSystem(scopedService: Boolean): Boolean =
+        sp.getBoolean("service_scope_show_system", sp.getBoolean("scoped_show_system", sp.getBoolean("companion_show_system", true)))
+    fun setScopeShowsSystem(scopedService: Boolean, value: Boolean) {
+        sp.edit().putBoolean("service_scope_show_system", value).commit()
+        bump()
+    }
+    fun scopeShowsUser(scopedService: Boolean): Boolean =
+        sp.getBoolean("service_scope_show_user", sp.getBoolean("scoped_show_user", sp.getBoolean("companion_show_user", true)))
+    fun setScopeShowsUser(scopedService: Boolean, value: Boolean) {
+        sp.edit().putBoolean("service_scope_show_user", value).commit()
+        bump()
+    }
 
     var appsShowSystem: Boolean
         get() = sp.getBoolean("apps_show_system", true)
@@ -1593,6 +1628,29 @@ class Settings private constructor(
     }
 
     // ---- 统计 ----
+    internal fun periodCounts(now: Long): SkipPeriodCounts {
+        val keys = skipPeriodKeys(now)
+        val today = if (statDate() == keys.day) todayCount else 0
+        val savedWeek = sp.getString("stat_week", null)
+        return SkipPeriodCounts(today,
+            if (savedWeek == keys.week) sp.getInt("week_count", 0) else if (savedWeek == null) today else 0,
+            if (monthKey() == keys.month) monthCount else 0,
+            if (savedWeek == null) true else savedWeek == keys.week && sp.getBoolean("week_partial", false))
+    }
+
+    /** One existing success event, one atomic preference commit; notification reads never write. */
+    internal fun recordAdSkip(now: Long): SkipPeriodCounts = synchronized(sp) {
+        val keys = skipPeriodKeys(now)
+        val current = periodCounts(now)
+        val next = current.copy(today = current.today + 1, week = current.week + 1, month = current.month + 1)
+        sp.edit().putString("stat_date", keys.day).putInt("today_count", next.today)
+            .putString("stat_week", keys.week).putInt("week_count", next.week)
+            .putBoolean("week_partial", next.weekPartial)
+            .putString("stat_month", keys.month).putInt("month_count", next.month)
+            .putInt("total_count", totalCount + 1).commit()
+        next
+    }
+
     fun statDate(): String = sp.getString("stat_date", "") ?: ""
     fun setStatDate(d: String) = sp.edit().putString("stat_date", d).commit()
 
@@ -1709,6 +1767,14 @@ class Settings private constructor(
             "com.oneplus.brickmode|global_splash",
             // 2026-12-11 用户点名：系统内置工具默认不跑全局开屏，避免在相册/文件/通讯录类页面误点。
             "com.coloros.gallery3d|global_splash",       // 相册
+            // 2026-12-12 用户点名：社区与管理器类应用默认不跑全局开屏。
+            "com.max.xiaoheihe|global_splash",           // 小黑盒
+            "com.resukisu.resukisu|global_splash",       // BakaSU
+            "com.sukisu.ultra|global_splash",            // SukiSU
+            "com.hamondev.shevery|global_splash",        // shevery
+            "me.yuki.fina|global_splash",                // FinaSU
+            "me.yuki.fina.pr|global_splash",             // FinaSU PR 构建
+            "dev.maplesu.manager|global_splash",         // MapleSU
             "com.android.documentsui|global_splash",     // 文件
             "com.coloros.digitalwellbeing|global_splash",// 数字健康与家人守护
             "com.android.contacts|global_splash",        // 电话本

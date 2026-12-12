@@ -87,7 +87,7 @@ object PrivilegeService {
      *
      * 「已授权」看的是 Shizuku 侧给不给羊跳跳权限；权限过了才谈得上执行命令。
      */
-    fun startShizuku(onDone: (Boolean) -> Unit) {
+    fun startShizuku(context: Context, onDone: (Boolean) -> Unit) {
         log("启动来源：Shizuku")
         if (!Privilege.shizukuReady()) {
             log("Shizuku 不可用：没装、没运行，或还没给羊跳跳授权")
@@ -108,6 +108,7 @@ object PrivilegeService {
         if (r.ok) {
             running = true
             source = "Shizuku"
+            Privilege.autoGrantWriteSecure(context, "channel_connected")
             log("已连接")
         } else {
             running = false
@@ -140,8 +141,13 @@ object PrivilegeService {
             return
         }
         if (source == "ADB" && AdbConnectionClient.isConnected()) {
-            PrivilegedTouch.prepare(app, Privilege.Channel.ADB)
+            Privilege.autoGrantWriteSecure(app, "channel_connected")
             onDone(true, "ADB 特权服务已启动")
+            return
+        }
+        if (!AdbDiscovery.hasLocalNetworkPermission(app)) {
+            log(AdbDiscovery.LOCAL_NETWORK_REQUIRED)
+            onDone(false, AdbDiscovery.LOCAL_NETWORK_REQUIRED)
             return
         }
         adbStarting = true
@@ -158,7 +164,7 @@ object PrivilegeService {
             if (ok) {
                 running = true
                 source = "ADB"
-                PrivilegedTouch.prepare(app, Privilege.Channel.ADB)
+                // Grant commands run before ordinary input preparation on the shared ADB connection.
                 Privilege.autoGrantWriteSecure(app, "channel_connected")
             } else {
                 adbGeneration++
@@ -184,21 +190,8 @@ object PrivilegeService {
                     } catch (e: Exception) {
                         Privilege.Result(false, -1, "", Privilege.Channel.ADB, e.message ?: "连接异常")
                     }
-                    // 只补授本应用已声明的写设置权限；失败不冒称授权成功，也不妨碍 shell 通道启动。
-                    var grantMessage: String? = null
-                    if (result.ok && generation == adbGeneration && !com.sheepskip.app.SkipService.canWriteSecure(context)) {
-                        val grant = AdbConnectionClient.exec(
-                            "pm grant ${context.packageName} android.permission.WRITE_SECURE_SETTINGS", 5_000L
-                        )
-                        val granted = grant.ok && com.sheepskip.app.SkipService.canWriteSecure(context)
-                        com.sheepskip.app.A11yRestore.recordAutoGrant(context, granted, grant.error, "ADB")
-                        grantMessage = if (granted) "已授予写系统设置权限" else "写系统设置授权失败，请检查系统权限监控设置"
-                        if (granted) com.sheepskip.app.A11yRestore.restoreAsync(context)
-                        Privilege.autoGrantWriteSecure(context, "channel_connected")
-                    }
                     adbMain.post {
                         if (generation != adbGeneration || !adbStarting) return@post
-                        grantMessage?.let { log(it) }
                         if (result.ok) app.getSharedPreferences("adb_pairing", Context.MODE_PRIVATE)
                             .edit().putInt("connect_port", endpoint.port).apply()
                         complete(result.ok, if (result.ok) "ADB 已启动：${result.output}" else "ADB 启动失败：${result.error ?: result.output}")

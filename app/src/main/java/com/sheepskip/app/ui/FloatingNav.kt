@@ -107,7 +107,7 @@ fun FloatingNavBar(
                     shadow = Shadow(
                         radius = 10.dp,
                         spread = 1.dp,
-                        color = Color(0x66303834)
+                        color = Color.Black.copy(alpha = if (darkTheme) 0.20f else 0.16f)
                     )
                 )
                 .clip(shape)

@@ -11,7 +11,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import priv.kit.core.Privilege as BinderPrivilege
 import priv.kit.core.PrivilegeServerInfo
-import priv.kit.core.binder.PrivilegeBinderWrapper
 import priv.kit.input.PrivilegeInput
 
 /** Privileged input only. It never registers UiAutomation or reads a window/node. */
@@ -38,7 +37,7 @@ internal object PrivilegedTouch {
         ready = null
         if (server != null && enabled) runCatching {
             if (BinderPrivilege.checkServerPermission("android.permission.INJECT_EVENTS") == PackageManager.PERMISSION_GRANTED) {
-                val input = PrivilegeInput(checkNotNull(PrivilegeBinderWrapper.fromSystemService(Context.INPUT_SERVICE)))
+                val input = PrivilegeInput(PrivilegedSystemServices.require(Context.INPUT_SERVICE))
                 if (enabled && runCatching { BinderPrivilege.getServerInfo() }.getOrNull()?.lifecycleBinder === server.lifecycleBinder)
                     ready = Transport(server, input)
             }

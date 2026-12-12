@@ -125,7 +125,7 @@
         </service>
 
         <service
-            android:name=".PureCompanionService"
+            android:name="com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion"
             android:exported="false"
             android:label="@string/pure_companion_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">

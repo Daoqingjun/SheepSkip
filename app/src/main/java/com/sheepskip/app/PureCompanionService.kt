@@ -25,7 +25,7 @@ internal object CompanionScopePolicy {
 }
 
 /** GKD-style companion: no node reads, gestures, matching or event subscriptions. */
-class PureCompanionService : AccessibilityService() {
+open class PureCompanionService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
     override fun onServiceConnected() {
@@ -102,10 +102,15 @@ internal object PureCompanionController {
             }
             runCatching {
                 val cr = context.contentResolver
-                val component = ComponentName(context, PureCompanionService::class.java)
+                val component = ComponentName(context.packageName,
+                    "com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion")
+                // Earlier builds registered the app-package component; never leave that behind.
+                val legacy = ComponentName(context, PureCompanionService::class.java)
                 val old = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
                     .orEmpty().split(':').filter { it.isNotBlank() && it != "null" }
-                val others = old.filterNot { ComponentName.unflattenFromString(it) == component }
+                val others = old.filterNot {
+                    val c = ComponentName.unflattenFromString(it); c == component || c == legacy
+                }
                 val next = if (enabled) others + component.flattenToString() else others
                 if (enabled && Settings.Secure.getInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 0) != 1)
                     check(Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1))

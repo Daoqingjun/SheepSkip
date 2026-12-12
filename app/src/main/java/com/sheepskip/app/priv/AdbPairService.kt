@@ -37,8 +37,11 @@ class AdbPairService : Service() {
         private const val REQ_OPEN = 0xA0B3
         private const val SEARCH_TIMEOUT_MS = 5 * 60 * 1000L
         private val pairingInFlight = AtomicBoolean(false)
+        @Volatile var running = false
+            private set
 
         fun start(ctx: Context) {
+            if (!AdbDiscovery.hasLocalNetworkPermission(ctx)) return
             val i = Intent(ctx, AdbPairService::class.java).setAction(ACTION_START)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
             else ctx.startService(i)
@@ -84,10 +87,17 @@ class AdbPairService : Service() {
         when (intent?.action) {
             ACTION_START -> if (!active) {
                 active = true
+                running = true
                 session++
                 status = "正在搜索配对服务，请打开系统的「使用配对码配对设备」页面"
                 getSystemService(NotificationManager::class.java)?.cancel(RESULT_NOTIF_ID)
                 startForeground(NOTIF_ID, buildNotification())
+                if (!AdbDiscovery.hasLocalNetworkPermission(this)) {
+                    status = AdbDiscovery.LOCAL_NETWORK_REQUIRED
+                    broadcast("需要本地网络权限", false, status, null, 0)
+                    finish(keepResult = true)
+                    return START_NOT_STICKY
+                }
                 main.postDelayed(timeout, SEARCH_TIMEOUT_MS)
                 startSearch()
             }
@@ -132,6 +142,9 @@ class AdbPairService : Service() {
                 status = error
                 notifyChanged()
                 broadcast("服务发现提示", false, error, null, 0)
+                if (!AdbDiscovery.hasLocalNetworkPermission(this)) {
+                    main.post { if (active) finish(keepResult = true) }
+                }
             }
         }) { list ->
             if (active) {
@@ -153,6 +166,12 @@ class AdbPairService : Service() {
 
     private fun doPair(code: String) {
         if (pairing) return
+        if (!AdbDiscovery.hasLocalNetworkPermission(this)) {
+            status = AdbDiscovery.LOCAL_NETWORK_REQUIRED
+            broadcast("需要本地网络权限", false, status, null, 0)
+            finish(keepResult = true)
+            return
+        }
         if (code.length != 6 || code.any { it !in '0'..'9' }) {
             status = "请输入六位数字配对码"
             broadcast("配对码无效", false, status, null, 0)
@@ -204,6 +223,7 @@ class AdbPairService : Service() {
                         pairing = true
                         autoStarting = true
                         notifyChanged()
+                        discovery?.stop()
                         PrivilegeService.startAdb(this) { ok, message ->
                             if (!active || session != attempt) return@startAdb
                             pairing = false
@@ -227,6 +247,7 @@ class AdbPairService : Service() {
 
     private fun release() {
         active = false
+        running = false
         session++
         if (autoStarting) {
             autoStarting = false

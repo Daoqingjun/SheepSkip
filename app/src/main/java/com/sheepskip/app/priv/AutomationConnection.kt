@@ -15,7 +15,6 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
 import priv.kit.core.Privilege as BinderPrivilege
 import priv.kit.core.PrivilegeServerInfo
-import priv.kit.core.binder.PrivilegeBinderWrapper
 import priv.kit.input.PrivilegeInput
 
 /** GKD 301e7e0's UiAutomation/privileged-manager bridge, without a second matching engine. */
@@ -26,14 +25,14 @@ internal class AutomationConnection(private val context: Context, val server: Pr
     private val managerType = Class.forName("android.view.accessibility.IAccessibilityManager")
     private val manager = Class.forName("android.view.accessibility.IAccessibilityManager\$Stub")
         .getMethod("asInterface", IBinder::class.java).invoke(null,
-            checkNotNull(PrivilegeBinderWrapper.fromSystemService(Context.ACCESSIBILITY_SERVICE)))
+            PrivilegedSystemServices.require(Context.ACCESSIBILITY_SERVICE))
     private var client: Any? = null
     private var registered = false
     private var connected = false
     private var closed = false
     private val token = Binder()
     private val input by lazy {
-        PrivilegeInput(checkNotNull(PrivilegeBinderWrapper.fromSystemService(Context.INPUT_SERVICE)))
+        PrivilegeInput(PrivilegedSystemServices.require(Context.INPUT_SERVICE))
     }
     private val proxy = Proxy.newProxyInstance(connectionType.classLoader, arrayOf(connectionType)) { _, method, args ->
         when (method.name) {
@@ -82,7 +81,7 @@ internal class AutomationConnection(private val context: Context, val server: Pr
     fun topComponent(): ComponentName? {
         val type = Class.forName("android.app.IActivityManager")
         val manager = Class.forName("android.app.IActivityManager\$Stub").getMethod("asInterface", IBinder::class.java)
-            .invoke(null, checkNotNull(PrivilegeBinderWrapper.fromSystemService(Context.ACTIVITY_SERVICE)))
+            .invoke(null, PrivilegedSystemServices.require(Context.ACTIVITY_SERVICE))
         val method = type.methods.first { it.name == "getTasks" && it.parameterCount == (if (Build.VERSION.SDK_INT >= 28) 1 else 2) }
         @Suppress("UNCHECKED_CAST")
         val tasks = invoke { if (method.parameterCount == 1) method.invoke(manager, 1) else method.invoke(manager, 1, 0) }
@@ -153,7 +152,7 @@ internal class AutomationConnection(private val context: Context, val server: Pr
 
         /** Only on explicit start: don't replace another app's UiAutomation owner. */
         fun isOccupied(): Boolean {
-            val binder = checkNotNull(PrivilegeBinderWrapper.fromSystemService(Context.ACCESSIBILITY_SERVICE))
+            val binder = PrivilegedSystemServices.require(Context.ACCESSIBILITY_SERVICE)
             val pipe = android.os.ParcelFileDescriptor.createPipe()
             val output = java.util.concurrent.FutureTask {
                 android.os.ParcelFileDescriptor.AutoCloseInputStream(pipe[0]).bufferedReader().use { it.readText() }

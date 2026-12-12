@@ -208,7 +208,7 @@ object RunLog {
                 append("羊跳跳 运行日志\n")
                 append("采集起点: ${fmt(startedAt)}\n")
                 append("本次进程共 ${snapshot.lines.size} 行，溢出丢弃 ${snapshot.dropped} 行\n")
-                append("说明: 旧文本日志仅对特定格式局部脱敏，可能包含未识别的界面内容，请检查后分享\n\n")
+                append("说明: 日志在本机缓存，点击分享时导出；旧文本日志对 MATCH / TOAST-CALL 的 text、desc 字段及 INDEX-SKIP 的 label 字段进行脱敏\n\n")
                 snapshot.lines.forEach { append(it).append('\n') }
             })
             z.writeText("诊断信息.txt", diagnose(context))

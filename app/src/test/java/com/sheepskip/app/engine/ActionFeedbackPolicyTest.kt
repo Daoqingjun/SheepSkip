@@ -6,6 +6,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ActionFeedbackPolicyTest {
+    @Test fun recentSkipSortExcludesFeatureHitsAndUsesNameForTies() {
+        val groups = listOf(
+            com.sheepskip.app.data.RuleHitSummary("a", "开屏", "a", "splash", 1, 100),
+            com.sheepskip.app.data.RuleHitSummary("b", "开屏", "b", "global_splash", 1, 200),
+            com.sheepskip.app.data.RuleHitSummary("a", "原图", "c", "feature", 1, 900),
+            com.sheepskip.app.data.RuleHitSummary("c", "原图", "d", "feature", 1, 999))
+        val recent = com.sheepskip.app.ui.pages.recentAdSkips(groups)
+        assertEquals(mapOf("a" to 100L, "b" to 200L), recent)
+        val entries = listOf("c", "a", "b").map { com.sheepskip.app.ui.pages.AppEntry(it, it) }
+        assertEquals(listOf("b", "a", "c"), entries.sortedWith(com.sheepskip.app.ui.pages.appEntryComparator(
+            com.sheepskip.app.ui.pages.AppSortOrder.RECENT_SKIP, recent)).map { it.pkg })
+    }
+
     private fun recorded(ruleId: String, group: String = "", category: String = "splash", source: String = "rule") =
         SkipRecord("test.app", "测试应用", 1L, category, "文案", ruleId, source, groupName = group)
 

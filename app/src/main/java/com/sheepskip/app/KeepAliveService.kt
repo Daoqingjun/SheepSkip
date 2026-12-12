@@ -9,43 +9,151 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import android.content.pm.ServiceInfo
 import com.sheepskip.app.data.RunLog
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collect
 
-/**
- * 常驻通知的前台服务，用来把进程钉在「前台服务」这一档优先级上。
- *
- * 为什么需要它：无障碍服务本身是系统绑定的，理论上不会被普通清理杀掉，
- * 但 ColorOS / 澎湃OS 这类 ROM 的后台清理会按「进程优先级」整片回收，
- * 无障碍绑定也会跟着断。前台服务是应用能给到自己的最高一档，配合常驻通知，
- * 被清理的概率明显下降 —— 李跳跳的「常驻通知栏」、GKD 的同名选项都是这个思路。
- *
- * 代价也说清楚：通知栏会一直有一条（优先级压到最低、静默、不响不亮），
- * 且会多占一点电。默认关闭，由「前台服务」开关控制。
- */
+/** User-visible background work; FGS is not immortal or necessarily above an a11y binding. */
 class KeepAliveService : Service() {
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private lateinit var settings: com.sheepskip.app.data.Settings
+    private var refreshQueued = false
+    private var lastStatsText = ""
+    private var receiverRegistered = false
+    private val statsScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private var installedPackages: Set<String>? = null
+    private var enabledApps: Int? = null
+    private var appCountDirty = true
+    private var countingApps = false
+    private var statsGeneration = 0L
+    private lateinit var preferences: android.content.SharedPreferences
+    private val preferencesListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key !in setOf("today_count", "week_count", "month_count", "total_count", "stat_date", "stat_week", "stat_month", "week_partial"))
+            main.post { appCountDirty = true; queueStats() }
+    }
+    private val updateStats = Runnable {
+        refreshQueued = false
+        if (!running || instance !== this) return@Runnable
+        if (countingApps) { publishStats(); return@Runnable }
+        val ticket = ++statsGeneration
+        if (appCountDirty && com.sheepskip.app.data.AppState.rulesLoaded.value) {
+            countingApps = true
+            appCountDirty = false
+            val cached = installedPackages
+            statsScope.launch {
+                val result = runCatching {
+                    val packages = cached ?: run {
+                        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                        (packageManager.getInstalledApplications(0).map { it.packageName } +
+                            packageManager.queryIntentActivities(launcher, 0).map { it.activityInfo.packageName }).toSet()
+                    }
+                    packages to packages.count { settings.isAppSwitchOn(it) }
+                }
+                main.post {
+                    if (instance === this@KeepAliveService && running && ticket == statsGeneration) {
+                        countingApps = false
+                        result.onSuccess { (packages, count) ->
+                            if (!appCountDirty) { installedPackages = packages; enabledApps = count }
+                        }.onFailure { appCountDirty = true; RunLog.w("FGS app count failed: ${it.javaClass.simpleName}") }
+                        publishStats()
+                        if (result.isSuccess && appCountDirty) queueStats()
+                    }
+                }
+            }
+        } else publishStats()
+    }
+    private val dateReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action in setOf(Intent.ACTION_PACKAGE_ADDED, Intent.ACTION_PACKAGE_REMOVED, Intent.ACTION_PACKAGE_CHANGED)) {
+                installedPackages = null
+                appCountDirty = true
+            }
+            queueStats()
+        }
+    }
+    private fun statsText(): String = "今日跳过 ${settings.periodCounts(System.currentTimeMillis()).today} 次 · " +
+        (enabledApps?.let { "已启用 $it 个应用" } ?: "应用统计中")
+    private fun publishStats() {
+        val text = statsText()
+        if (text != lastStatsText) runCatching {
+            getSystemService(NotificationManager::class.java).notify(NOTIFY_ID, buildNotification(text))
+            lastStatsText = text
+        }.onFailure { RunLog.w("FGS stats update failed: ${it.javaClass.simpleName}") }
+    }
+    private fun queueStats() {
+        if (!refreshQueued) { refreshQueued = true; main.postDelayed(updateStats, 1_500L) }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        createChannel()
+        settings = com.sheepskip.app.data.Settings(this)
+        preferences = getSharedPreferences("sheepskip_settings", MODE_PRIVATE)
+        preferences.registerOnSharedPreferenceChangeListener(preferencesListener)
+        statsScope.launch {
+            kotlinx.coroutines.flow.combine(
+                com.sheepskip.app.data.AppState.rulesLoaded,
+                com.sheepskip.app.data.AppState.ruleCount,
+                com.sheepskip.app.data.AppState.learnedRules,
+                com.sheepskip.app.data.AppState.userRules
+            ) { _, _, _, _ -> Unit }.collect {
+                main.post { appCountDirty = true; queueStats() }
+            }
+        }
+        instance = this
+        val filter = android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_DATE_CHANGED); addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(dateReceiver, filter, RECEIVER_EXPORTED)
+            else registerReceiver(dateReceiver, filter)
+            receiverRegistered = true
+        }.onFailure { KeepAliveDiagnostics.record(this, "fgs_date_receiver_failed", result = it.javaClass.simpleName) }
+        val packages = android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED); addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED); addDataScheme("package")
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(dateReceiver, packages, RECEIVER_EXPORTED)
+            else registerReceiver(dateReceiver, packages)
+            receiverRegistered = true
+        }.onFailure { KeepAliveDiagnostics.record(this, "fgs_package_receiver_failed", result = it.javaClass.simpleName) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIFY_ID, buildNotification())
-        if (A11yRestore.isExplicitOff(this)) { stopSelf(); return START_NOT_STICKY }
+        try {
+            createChannel()
+            lastStatsText = statsText()
+            ServiceCompat.startForeground(this, NOTIFY_ID, buildNotification(lastStatsText),
+                if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0)
+        } catch (error: Exception) {
+            failForeground(this, error, "promote")
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (A11yRestore.isExplicitOff(this)) {
+            running = false
+            finishReady(Result.failure(IllegalStateException("服务已手动停用")))
+            stopSelf(); return START_NOT_STICKY
+        }
         // A privileged recovery entry must still reconcile when persistent notification is off.
         A11yRestore.checkEvent(this, "foreground_service")
         if (!getSharedPreferences("sheepskip_settings", MODE_PRIVATE)
                 .getBoolean("foreground_service", false) && !com.sheepskip.app.priv.AutomationRuntime.isSelected(this) &&
                 !com.sheepskip.app.priv.ScopedServiceController.needsForeground(this)) {
+            running = false
+            finishReady(Result.failure(IllegalStateException("前台服务未启用")))
             stopSelf(); return START_NOT_STICKY
         }
         running = true
-        synchronized(readyWaiters) {
-            readyWaiters.toList().also { readyWaiters.clear() }
-                .forEach { if (it.isActive) it.resumeWith(Result.success(Unit)) }
-        }
+        startFailure = null
+        queueStats()
+        finishReady(Result.success(Unit))
         KeepAliveRuntime.syncGuard()
         KeepAliveDiagnostics.record(this, "fgs_started")
         RunLog.i("FGS keepalive foreground")
@@ -54,48 +162,87 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
-        running = false
+        main.removeCallbacks(updateStats)
+        statsGeneration++
+        statsScope.cancel()
+        preferences.unregisterOnSharedPreferenceChangeListener(preferencesListener)
+        if (receiverRegistered) runCatching { unregisterReceiver(dateReceiver) }
+        receiverRegistered = false
+        if (instance === this) {
+            instance = null
+            running = false
+            finishReady(Result.failure(IllegalStateException("前台服务已停止")))
+        }
         KeepAliveDiagnostics.record(this, "fgs_destroyed")
         RunLog.i("FGS keepalive destroyed")
         super.onDestroy()
     }
 
-    private fun buildNotification(): Notification =
+    private fun buildNotification(text: String): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_sheep)
             .setContentTitle("羊跳跳正在守护")
-            .setContentText(if (com.sheepskip.app.priv.AutomationRuntime.isSelected(this))
-                "自动化运行中 · 保持后台事件连接" else "常驻通知可降低被系统清理的概率")
+            .setContentText(text)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
             .setOngoing(true)
             .setSilent(true)
-            // 压到最低优先级：不响、不亮、不顶到通知栏顶部
-            .setPriority(NotificationCompat.PRIORITY_MIN)
+            // LOW satisfies FGS notification guidance; silent is independent of process priority.
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+        // Existing channels retain user choices; never delete/recreate them to force importance.
+        val existing = nm.getNotificationChannel(CHANNEL_ID)
+        if (existing != null) {
+            KeepAliveDiagnostics.record(this, "fgs_channel", result = "existing_importance=${existing.importance}")
+            return
+        }
         val ch = NotificationChannel(
             CHANNEL_ID,
             "后台守护",
-            NotificationManager.IMPORTANCE_MIN
+            NotificationManager.IMPORTANCE_LOW
         ).apply {
             description = "保持羊跳跳在后台运行，避免被系统清理"
             setShowBadge(false)
             enableLights(false)
             enableVibration(false)
+            setSound(null, null)
         }
         nm.createNotificationChannel(ch)
     }
 
     companion object {
+        @Volatile private var instance: KeepAliveService? = null
+        fun refreshStats() { instance?.let { service -> service.main.post { service.queueStats() } } }
         @Volatile var running = false
             private set
+        @Volatile private var startFailure: Throwable? = null
+        internal val failureMessage: String? get() = startFailure?.let { "${it.javaClass.simpleName}: ${it.message.orEmpty().take(160)}" }
+        internal fun causedStartFailure(error: Throwable): Boolean = generateSequence(error) { it.cause }
+            .take(8).any { it === startFailure }
+        private fun markStopped() {
+            running = false
+            finishReady(Result.failure(IllegalStateException("前台服务已停止")))
+        }
         private val readyWaiters = mutableListOf<kotlinx.coroutines.CancellableContinuation<Unit>>()
+        private fun finishReady(result: Result<Unit>) {
+            val waiters = synchronized(readyWaiters) { readyWaiters.toList().also { readyWaiters.clear() } }
+            waiters.forEach { if (it.isActive) it.resumeWith(result) }
+        }
+        private fun failForeground(context: Context, error: Throwable, phase: String) {
+            startFailure = error
+            running = false
+            finishReady(Result.failure(error))
+            KeepAliveDiagnostics.record(context, "fgs_failed", phase, "${error.javaClass.simpleName}:${error.message.orEmpty().take(120)}")
+            RunLog.w("FGS $phase failed", error)
+        }
         internal fun whenReady(waiter: kotlinx.coroutines.CancellableContinuation<Unit>) {
             synchronized(readyWaiters) {
                 if (running) { waiter.resumeWith(Result.success(Unit)); return }
+                startFailure?.let { waiter.resumeWith(Result.failure(it)); return }
                 readyWaiters.add(waiter)
             }
             waiter.invokeOnCancellation { synchronized(readyWaiters) { readyWaiters.remove(waiter) } }
@@ -119,16 +266,18 @@ class KeepAliveService : Service() {
                 if ((enabled || automation || com.sheepskip.app.priv.ScopedServiceController.needsForeground(context)) &&
                     !A11yRestore.isExplicitOff(context)) {
                     if (running && !KeepAliveDiagnostics.processName(context).endsWith(":guard")) return
+                    startFailure = null
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         context.startForegroundService(i)
                     } else {
                         context.startService(i)
                     }
                 } else {
+                    markStopped()
                     context.stopService(i)
                 }
             } catch (e: Exception) {
-                RunLog.w("FGS keepalive sync failed enabled=$enabled", e)
+                failForeground(context, e, "request")
             }
         }
     }

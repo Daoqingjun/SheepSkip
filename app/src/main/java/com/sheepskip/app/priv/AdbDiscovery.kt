@@ -1,8 +1,11 @@
 package com.sheepskip.app.priv
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.net.nsd.DiscoveryRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -30,6 +33,21 @@ class AdbDiscovery(
     companion object {
         const val TYPE_PAIRING = "pairing"
         const val TYPE_CONNECT = "connect"
+        internal const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
+        internal const val LOCAL_NETWORK_REQUIRED = "ADB 需要本地网络权限，请在系统应用权限中允许后重试"
+
+        /** 兼容提供此权限的旧固件；没有该权限定义的系统不额外索取。 */
+        internal fun hasLocalNetworkPermission(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < 36) return true
+            val declared = try {
+                context.packageManager.getPermissionInfo(LOCAL_NETWORK_PERMISSION, 0)
+                true
+            } catch (_: PackageManager.NameNotFoundException) {
+                false
+            }
+            return !declared || context.checkSelfPermission(LOCAL_NETWORK_PERMISSION) == PackageManager.PERMISSION_GRANTED
+        }
+
         private const val SUFFIX_PAIRING = "_adb-tls-pairing._tcp."
         private const val SUFFIX_CONNECT = "_adb-tls-connect._tcp."
 
@@ -44,6 +62,11 @@ class AdbDiscovery(
             while (resolveQueue.isNotEmpty()) {
                 val request = resolveQueue.removeFirst()
                 if (!request.owner.isCurrent(request)) continue
+                if (!hasLocalNetworkPermission(request.owner.app)) {
+                    request.owner.stop()
+                    request.owner.report(LOCAL_NETWORK_REQUIRED)
+                    continue
+                }
                 resolving = request
                 try {
                     request.owner.nsd!!.resolveService(request.info, object : NsdManager.ResolveListener {
@@ -76,8 +99,9 @@ class AdbDiscovery(
         }
     }
 
+    private val app = context.applicationContext
     private val nsd: NsdManager? = try {
-        context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        app.getSystemService(Context.NSD_SERVICE) as? NsdManager
     } catch (_: RuntimeException) {
         null
     }
@@ -161,6 +185,11 @@ class AdbDiscovery(
     }
 
     fun start() = onMain {
+        if (!hasLocalNetworkPermission(app)) {
+            stop()
+            report(LOCAL_NETWORK_REQUIRED)
+            return@onMain
+        }
         if (running) return@onMain
         reported.clear()
         val manager = nsd
@@ -177,7 +206,13 @@ class AdbDiscovery(
             val listener = listener(type, generation)
             listeners += listener
             try {
-                manager.discoverServices(suffix, NsdManager.PROTOCOL_DNS_SD, listener)
+                if (Build.VERSION.SDK_INT >= 37) {
+                    val request = DiscoveryRequest.Builder(suffix)
+                        .setFlags(DiscoveryRequest.FLAG_NO_PICKER).build()
+                    manager.discoverServices(request, app.mainExecutor, listener)
+                } else {
+                    manager.discoverServices(suffix, NsdManager.PROTOCOL_DNS_SD, listener)
+                }
             } catch (e: RuntimeException) {
                 listeners.remove(listener)
                 report("启动$type 服务发现失败（${e.javaClass.simpleName}）")

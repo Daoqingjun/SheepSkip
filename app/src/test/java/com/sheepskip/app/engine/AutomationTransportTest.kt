@@ -7,6 +7,70 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AutomationTransportTest {
+    @Test fun frameworkServicesUseFreshAppProcessBindersAfterSoftRestart() {
+        for (name in listOf("AutomationConnection", "PrivilegedTouch", "ScopedServiceController")) {
+            val source = File("src/main/java/com/sheepskip/app/priv/$name.kt").readText()
+            assertFalse("$name must bypass the surviving server's system-service cache",
+                source.contains("PrivilegeBinderWrapper.fromSystemService("))
+            assertTrue(source.contains("PrivilegedSystemServices.require("))
+        }
+        val resolver = File("src/main/java/com/sheepskip/app/priv/PrivilegedSystemServices.kt").readText()
+        assertTrue(resolver.contains("android.os.ServiceManager"))
+        assertTrue(resolver.contains("binder.isBinderAlive"))
+        assertTrue(resolver.contains("PrivilegeBinderWrapper.fromBinder(binder)"))
+        assertFalse(resolver.contains("HashMap"))
+        assertFalse(resolver.contains("REMOTE_PROCESS"))
+    }
+
+    @Test fun unlockAndForegroundReturnReconcileTheExistingSession() {
+        val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        val check = runtime.substringAfter("fun checkEvent(").substringBefore("fun reloadCurrentRules(")
+        assertTrue("首页恢复不能只在会话断开时重启，已有会话也必须核对屏幕", check.contains("AutomationScreenPolicy.reconciles(reason)"))
+        assertTrue(check.contains("session?.screenChanged(reason)"))
+        assertTrue(runtime.contains("val ticket = screenRevision.incrementAndGet()"))
+        assertTrue(runtime.contains("ticket != screenRevision.get()"))
+        assertTrue(runtime.contains("handler.removeCallbacks(unlockSettledCheck)"))
+        val close = runtime.substringAfter("override fun close()")
+        assertTrue(close.contains("main.removeCallbacks(unlockSettledCheck)"))
+    }
+
+    @Test fun protectedUnlockBroadcastAcceptsSystemUiOutsideTheSystemUid() {
+        val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        val register = runtime.substringAfter("fun begin()").substringBefore("fun screenChanged(")
+        assertTrue(register.contains("Context.RECEIVER_EXPORTED"))
+        assertTrue(register.contains("Intent.ACTION_USER_PRESENT"))
+        assertTrue(register.contains("Intent.ACTION_USER_UNLOCKED"))
+        val keepalive = File("src/main/java/com/sheepskip/app/KeepAliveRuntime.kt").readText()
+        val receiver = keepalive.substringAfter("val receiver = object : BroadcastReceiver()").substringBefore("val manager =")
+        assertTrue(receiver.contains("Context.RECEIVER_EXPORTED"))
+        assertTrue(receiver.contains("else -> return"))
+        assertFalse(receiver.contains("addAction(\"com.sheepskip.app."))
+    }
+
+    @Test fun connectionTimeoutDuringAutomaticRecoveryNeverBecomesUserDisable() {
+        val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText().replace("\r\n", "\n")
+        val failure = runtime.substringAfter("} catch (error: Exception) {").substringBefore("fun stop(")
+        assertTrue(failure.contains("AutomationRecoveryPolicy.isConnectionTimeout(error)"))
+        val timeout = failure.substringAfter("if (AutomationRecoveryPolicy.isConnectionTimeout(error)) {").substringBefore("} else")
+        assertTrue(timeout.contains("scheduleConnectionRecovery(context, ticket, error)"))
+        assertFalse("连接超时不能清除用户运行意图", timeout.contains("writeIntent("))
+        assertFalse("连接超时不能伪造用户关闭", timeout.contains("runtimeStopAfterFailure("))
+        val stop = runtime.substringAfter("fun stop(").substringBefore("fun disableByUser(")
+        assertTrue(stop.contains("cancelConnectionRecovery()"))
+    }
+
+    @Test fun lateBootReadinessReachesAutomationWithoutOverridingUserOff() {
+        val restore = File("src/main/java/com/sheepskip/app/A11yRestore.kt").readText()
+        val system = restore.substringAfter("fun markSystemEvent(").substringBefore("fun onSettingsChanged(")
+        assertTrue(system.contains("if (shouldSchedule && com.sheepskip.app.priv.AutomationRuntime.isSelected(context))"))
+        assertTrue(system.contains("AutomationRuntime.checkEvent(context, token)"))
+        val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        val check = runtime.substringAfter("fun checkEvent(").substringBefore("fun reloadCurrentRules(")
+        assertTrue(check.indexOf("A11yRestore.isExplicitOff(context)") < check.indexOf("val bootReady"))
+        assertTrue(check.contains("reason.startsWith(\"boot:\")"))
+        assertTrue(check.contains("bootReady && !active && !status.value.busy"))
+    }
+
     @Test fun explicitAutomationStartChecksActualRootWithoutRequiringAnInternalMarker() {
         val source = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
         val select = source.substringAfter("private fun selectAutomationChannel(").substringBefore("fun start(")

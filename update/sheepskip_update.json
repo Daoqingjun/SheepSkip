@@ -1,10 +1,10 @@
 {
   "_comment": "羊跳跳版本描述。每次发版改 versionCode/versionName/url/size/notes 后覆盖上传；sub_url 控制订阅源地址。",
-  "versionCode": 2026121102,
-  "versionName": "2.4.261211.101",
-  "url": "https://www.daoqing.fun:2053/upload/sheepskip-2.4.261211.101.apk",
-  "size": 4439683,
+  "versionCode": 2026121204,
+  "versionName": "2.5.261212.108",
+  "url": "https://www.daoqing.fun:2053/upload/sheepskip-2.5.261212.108.apk",
+  "size": 4451971,
   "changelog": "https://www.daoqing.fun:2053/upload/sheepskip-changelog.txt",
   "sub_url": "https://gkd-subscription-667.pages.dev/gkd.json5",
-  "notes": "1、修复安卓13以下版本签名校验错误的问题。\n2、新增局部关闭，在有WSS授权（特权服务中授予）的前提下，可以针对某个应用暂停无障碍服务，避免误报。\n3、修复系统应用默认全部白名单的bug。"
+  "notes": "1、重构设置页面布局和排版，精简文案说明，更新常见问题。\n2、合并局部关闭和暂停伴生的白名单，避免重复设置。\n3、增强部分机型的保活运行，优化常驻通知文案。\n4、修复特权服务在特定场景的闪频问题，优化授权后的权限授予。\n5、修复自动化在息屏、重启无法正确恢复的问题。\n6、应用排序新增最近跳过，操作更便捷。\n7、修复自动化模式下小程序无法跳过的问题。"
 }

@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import priv.kit.core.Privilege as BinderPrivilege
-import priv.kit.core.binder.PrivilegeBinderWrapper
 import java.lang.reflect.Proxy
 import java.util.concurrent.atomic.AtomicLong
 
@@ -39,11 +38,11 @@ internal object ScopedServiceController {
     private var pending: Job? = null
     private val main = Handler(Looper.getMainLooper())
     private fun state(context: Context) = context.getSharedPreferences("scoped_service_state", Context.MODE_PRIVATE)
-    fun blocks(context: Context): Boolean = state(context).getBoolean("held", false)
+    fun blocks(context: Context): Boolean = !AutomationRuntime.isSelected(context) && state(context).getBoolean("held", false)
     fun configured(context: Context): Boolean = context.getSharedPreferences("sheepskip_settings", Context.MODE_PRIVATE)
         .getBoolean("scoped_service_enabled", false)
     private fun wanted(context: Context) = A11yRestore.shouldRun(context) && !Settings(context).silentMode
-    fun needsForeground(context: Context) = configured(context) && wanted(context)
+    fun needsForeground(context: Context) = !AutomationRuntime.isSelected(context) && configured(context) && wanted(context)
 
     @Synchronized fun initialize(context: Context) {
         if (app != null) return
@@ -64,6 +63,15 @@ internal object ScopedServiceController {
         revision.incrementAndGet()
         scope.launch {
             lock.withLock {
+                if (AutomationRuntime.isSelected(context)) {
+                    unregister()
+                    synchronized(A11yRestore) {
+                        if (state(context).getBoolean("held", false))
+                            check(state(context).edit().putBoolean("held", false).commit())
+                    }
+                    status.value = Status(message = "自动化模式使用同一名单暂停伴生，规则继续运行")
+                    return@withLock
+                }
                 val wss = SkipService.canWriteSecure(context)
                 val server = runCatching { BinderPrivilege.getServerInfo() }.getOrNull()
                 if (!wss || server?.lifecycleBinder !== listenerOwner || listenerOwner?.isBinderAlive != true) {
@@ -101,7 +109,7 @@ internal object ScopedServiceController {
             BinderPrivilege.checkServerPermission("android.permission.MANAGE_ACTIVITY_STACKS") == PackageManager.PERMISSION_GRANTED)
         val type = Class.forName("android.app.IActivityManager")
         val remote = Class.forName("android.app.IActivityManager\$Stub").getMethod("asInterface", IBinder::class.java)
-            .invoke(null, checkNotNull(PrivilegeBinderWrapper.fromSystemService(Context.ACTIVITY_SERVICE)))
+            .invoke(null, PrivilegedSystemServices.require(Context.ACTIVITY_SERVICE))
         val callbackType = Class.forName("android.app.ITaskStackListener")
         // Callbacks are one-way invalidations. Never deserialize snapshots or read UI nodes.
         val callback = object : Binder() {
@@ -186,6 +194,16 @@ internal object ScopedServiceController {
     private suspend fun reconcile(ticket: Long) {
         val context = app ?: return
         val settings = Settings(context)
+        if (AutomationRuntime.isSelected(context)) {
+            // Automation remains active: only PureCompanionController consumes the shared scope.
+            synchronized(A11yRestore) {
+                if (ticket != revision.get()) return
+                if (state(context).getBoolean("held", false))
+                    check(state(context).edit().putBoolean("held", false).commit())
+            }
+            status.value = status.value.copy(held = false, message = "自动化模式使用同一名单暂停伴生，规则继续运行")
+            return
+        }
         val configured = settings.scopedServiceEnabled
         if (!configured) {
             if (blocks(context)) resume(context, ticket)
@@ -205,32 +223,35 @@ internal object ScopedServiceController {
     }
 
     private suspend fun suspendCurrent(context: Context, ticket: Long) {
-        if (blocks(context) || ticket != revision.get() || !wanted(context) || !SkipService.canWriteSecure(context)) return
+        if (AutomationRuntime.isSelected(context) || blocks(context) || ticket != revision.get() || !wanted(context) || !SkipService.canWriteSecure(context)) return
         withContext(Dispatchers.Main) { KeepAliveService.restoreConfigured(context) }
         withTimeout(5_000L) {
             suspendCancellableCoroutine<Unit> { continuation -> KeepAliveService.whenReady(continuation) }
         }
         if (ticket != revision.get()) return
-        val automation = AutomationRuntime.isSelected(context)
+        // Invalidate first, even if an older recovery currently owns the settings lock.
+        A11yRestore.invalidateRecovery()
         // Commit temporary intent before any asynchronous teardown or settings observers.
         synchronized(A11yRestore) {
-            if (ticket != revision.get() || !wanted(context) || !configured(context)) return
+            if (AutomationRuntime.isSelected(context) || ticket != revision.get() || !wanted(context) || !configured(context)) return
             check(state(context).edit().putBoolean("held", true).commit())
         }
         status.value = status.value.copy(held = true, message = "局部关闭中，离开所选应用后恢复")
         PrivilegedKeepAlive.stop()
-        if (automation) {
-            suspendCancellableCoroutine<Unit> { continuation ->
-                AutomationRuntime.stop("局部关闭中") { if (continuation.isActive) continuation.resumeWith(Result.success(Unit)) }
-            }
-        } else withContext(Dispatchers.Main) { SkipService.instance?.suspendForScopedClose() }
+        withContext(Dispatchers.Main) {
+            if (!AutomationRuntime.isSelected(context)) SkipService.instance?.suspendForScopedClose()
+        }
         // Remove only our components. A concurrently bound/restarting service cannot remain listed.
         synchronized(A11yRestore) {
+            if (AutomationRuntime.isSelected(context)) {
+                check(state(context).edit().putBoolean("held", false).commit())
+                return
+            }
             val cr = context.contentResolver
             val old = android.provider.Settings.Secure.getString(cr, android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
                 .orEmpty().split(':').filter { it.isNotBlank() && it != "null" }
             val own = setOf("com.google.android.accessibility.selecttospeak.SelectToSpeakService",
-                "com.sheepskip.app.SkipService", "com.sheepskip.app.PureCompanionService")
+                "com.sheepskip.app.SkipService", "com.sheepskip.app/com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion")
             val next = old.filterNot {
                 val c = android.content.ComponentName.unflattenFromString(it)
                 c?.packageName == context.packageName && c.className in own
@@ -238,7 +259,7 @@ internal object ScopedServiceController {
             if (next != old) check(android.provider.Settings.Secure.putString(cr,
                 android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, next.joinToString(":")))
         }
-        KeepAliveDiagnostics.record(context, "scoped_suspend", result = if (automation) "automation" else "accessibility")
+        KeepAliveDiagnostics.record(context, "scoped_suspend", result = "accessibility")
         // If the foreground changed during teardown, one fresh metadata read finishes the handoff.
         if (ticket != revision.get()) changed()
     }

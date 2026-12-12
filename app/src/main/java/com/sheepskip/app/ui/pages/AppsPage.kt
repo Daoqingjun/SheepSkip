@@ -94,14 +94,21 @@ data class AppEntry(
 )
 
 internal enum class AppSortOrder(val label: String) {
-    NAME("名称升序"), RECENT_INSTALL("最近安装"), ENABLED_FIRST("已开启优先")
+    NAME("名称升序"), RECENT_INSTALL("最近安装"), RECENT_SKIP("最近跳过"), ENABLED_FIRST("已开启优先")
 }
 
-internal fun appEntryComparator(order: AppSortOrder): Comparator<AppEntry> {
+internal fun appEntryComparator(order: AppSortOrder, recentSkips: Map<String, Long> = emptyMap()): Comparator<AppEntry> {
     val byName = appNameComparator()
-    return if (order == AppSortOrder.RECENT_INSTALL)
-        compareByDescending<AppEntry> { it.firstInstallTime }.then(byName) else byName
+    return when (order) {
+        AppSortOrder.RECENT_INSTALL -> compareByDescending<AppEntry> { it.firstInstallTime }.then(byName)
+        AppSortOrder.RECENT_SKIP -> compareByDescending<AppEntry> { recentSkips[it.pkg] ?: 0L }.then(byName)
+        else -> byName
+    }
 }
+
+internal fun recentAdSkips(groups: List<com.sheepskip.app.data.RuleHitSummary>): Map<String, Long> =
+    groups.asSequence().filter { it.skipType in setOf("splash", "global_splash", "full_ad", "local_ad", "segment_ad") }
+        .groupBy { it.pkg }.mapValues { (_, entries) -> entries.maxOf { it.lastTime } }
 
 internal fun appNameComparator(): Comparator<AppEntry> {
     val collator = java.text.Collator.getInstance(java.util.Locale.SIMPLIFIED_CHINESE)
@@ -644,9 +651,7 @@ fun AppsPage(
     }
 
     // 列表与详情读取同一个应用总开关。
-    fun appSwitchOn(app: AppEntry): Boolean =
-        app.pkg !in com.sheepskip.app.engine.RuleEngine.NEVER_SCAN &&
-            !settings.isWhitelisted(app.pkg) && settings.isAppEnabled(app.pkg)
+    fun appSwitchOn(app: AppEntry): Boolean = settings.isAppSwitchOn(app.pkg)
     /*
      * 列表顺序: 已开启的排前面, 未开启的排后面, 两组内部各自按名称。
      *
@@ -698,6 +703,8 @@ fun AppsPage(
         }
     }
     val sortOrder = AppSortOrder.valueOf(settings.appsSortOrder)
+    val hitSummaries by com.sheepskip.app.data.AppState.ruleHits.collectAsState()
+    val recentSkips = remember(hitSummaries) { recentAdSkips(hitSummaries) }
     val showSystemApps = settings.appsShowSystem
     val showUserApps = settings.appsShowUser
     val filteredRows = remember(allRows, query, showSystemApps, showUserApps) {
@@ -706,8 +713,8 @@ fun AppsPage(
                 (query.isBlank() || row.app.name.contains(query, true) || row.app.pkg.contains(query, true))
         }
     }
-    val rows = remember(filteredRows, sortOrder) {
-        val byApp = appEntryComparator(sortOrder)
+    val rows = remember(filteredRows, sortOrder, recentSkips) {
+        val byApp = appEntryComparator(sortOrder, recentSkips)
         val comparator = Comparator<AppRowUi> { left, right -> byApp.compare(left.app, right.app) }
         filteredRows.sortedWith(if (sortOrder == AppSortOrder.ENABLED_FIRST)
             compareBy<AppRowUi> { !it.checked }.then(comparator) else comparator)
@@ -1056,24 +1063,29 @@ internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var query by rememberSaveable { mutableStateOf("") }
-    var sortName by rememberSaveable { mutableStateOf(AppSortOrder.NAME.name) }
-    var showSystem by rememberSaveable { mutableStateOf(true) }
-    var showUser by rememberSaveable { mutableStateOf(true) }
+    settings.revision.intValue
+    val sortName = settings.scopeSortOrder(true)
+    val showSystem = settings.scopeShowsSystem(true)
+    val showUser = settings.scopeShowsUser(true)
+    val automation by com.sheepskip.app.priv.AutomationRuntime.status.collectAsState()
+    val ordinaryMode = remember(automation, settings.revision.intValue) {
+        !com.sheepskip.app.priv.AutomationRuntime.isSelected(context)
+    }
+    val hitSummaries by com.sheepskip.app.data.AppState.ruleHits.collectAsState()
+    val recentSkips = remember(hitSummaries) { recentAdSkips(hitSummaries) }
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val runtime by com.sheepskip.app.priv.ScopedServiceController.status.collectAsState()
-    val title = if (scopedService) "局部关闭" else "暂停伴生"
-    val paused = remember(settings, scopedService, settings.revision.intValue) {
-        if (scopedService) settings.scopedServiceApps() else settings.companionPausedApps()
-    }
+    val title = if (ordinaryMode) "局部关闭" else "暂停伴生"
+    val paused = remember(settings, settings.revision.intValue) { settings.serviceScopeApps() }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle, scopedService) {
+    DisposableEffect(lifecycle, ordinaryMode) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (scopedService && event == Lifecycle.Event.ON_RESUME)
+            if (ordinaryMode && event == Lifecycle.Event.ON_RESUME)
                 com.sheepskip.app.priv.ScopedServiceController.reconnect(context)
         }
         lifecycle.addObserver(observer)
-        if (scopedService) com.sheepskip.app.priv.ScopedServiceController.reconnect(context)
+        if (ordinaryMode) com.sheepskip.app.priv.ScopedServiceController.reconnect(context)
         onDispose { lifecycle.removeObserver(observer) }
     }
     val bases = AppsListHolder.base
@@ -1082,9 +1094,9 @@ internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: 
     }
     val entries = remember(bases) { bases.map { AppEntry(it.pkg, it.name, it.systemApp, it.firstInstallTime) } }
     val order = AppSortOrder.valueOf(sortName)
-    val rows = remember(entries, paused, query, order, showSystem, showUser, scopedService) {
-        val comparator = appEntryComparator(order)
-        entries.filter { (!scopedService || it.pkg != context.packageName) &&
+    val rows = remember(entries, paused, query, order, showSystem, showUser, recentSkips) {
+        val comparator = appEntryComparator(order, recentSkips)
+        entries.filter { it.pkg != context.packageName &&
             (if (it.systemApp) showSystem else showUser) &&
             (query.isBlank() || it.name.contains(query, true) || it.pkg.contains(query, true)) }
             .sortedWith(if (order == AppSortOrder.ENABLED_FIRST)
@@ -1096,7 +1108,7 @@ internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: 
         val next = pkg !in paused
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
-                if (scopedService) settings.setScopedServiceApp(pkg, next) else settings.setCompanionPaused(pkg, next)
+                settings.setServiceScopeApp(pkg, next)
             }
             error = if (ok) null else "未能保存，请重试。"
             saving = false
@@ -1109,10 +1121,10 @@ internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: 
             contentPadding = PaddingValues(start = LsSpace.page, end = LsSpace.page, bottom = LsSpace.card),
             verticalArrangement = Arrangement.spacedBy(LsSpace.groupAfter)) {
             item {
-                SubpageIntro(if (scopedService)
-                    "进入所选应用后，临时关闭羊跳跳的无障碍或自动化服务及纯伴生，离开后恢复。期间不执行规则，不影响其他软件的无障碍；不保证目标应用一定不提示。"
-                    else "仅在自动化模式生效。开启某个应用后，进入时暂停纯伴生，离开后恢复；不改变该应用的规则开关。可减少伴生引起的无障碍检测提示，但不保证所有应用都不提示。")
-                if (scopedService) {
+                SubpageIntro("两种模式共用同一份应用名单。" + (if (ordinaryMode)
+                    "进入所选应用后，临时关闭羊跳跳的无障碍服务，离开后恢复服务和规则运行。"
+                    else "进入所选应用后，暂停纯伴生，离开后恢复；自动化规则继续运行。"))
+                if (ordinaryMode) {
                     LSCard {
                         val canChange = !saving && (runtime.available || settings.scopedServiceEnabled)
                         SettingRow(title = "启用局部关闭", subtitle = runtime.message,
@@ -1137,7 +1149,9 @@ internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: 
                 }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     SectionHeader("应用范围", modifier = Modifier.weight(1f))
-                    AppsFilterMenu(order, { sortName = it.name }, showSystem, { showSystem = it }, showUser, { showUser = it })
+                    AppsFilterMenu(order, { settings.setScopeSortOrder(true, it.name) },
+                        showSystem, { settings.setScopeShowsSystem(true, it) },
+                        showUser, { settings.setScopeShowsUser(true, it) })
                 }
                 Spacer(Modifier.height(LsSpace.groupAfter))
                 AppSearchArea(query, { query = it }, rows.size, rows.count { it.pkg in paused }, 0, {}, {},

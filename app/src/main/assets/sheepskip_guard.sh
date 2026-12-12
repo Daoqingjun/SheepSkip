@@ -2,8 +2,6 @@
 # 可选 root 一次性恢复；只处理羊跳跳组件，绝不替换其它无障碍服务。
 # 新主服务已经是 SelectToSpeakService，不再补回退役的 SkipService/旧附加服务。
 PKG=com.sheepskip.app
-MAIN=$PKG/com.google.android.accessibility.selecttospeak.SelectToSpeakService
-LEGACY=$PKG/$PKG.SkipService
 PREFS=/data/user/0/$PKG/shared_prefs/a11y_recovery_ledger.xml
 
 [ "$1" = "once" ] || exit 0
@@ -32,40 +30,7 @@ while [ "$i" -lt 60 ]; do
 done
 [ "$i" -lt 60 ] || exit 0
 
-current=$(settings get secure enabled_accessibility_services 2>/dev/null) || exit 0
-others=""
-old_ifs=$IFS
-IFS=:
-for entry in $current; do
-  case "$entry" in
-    ""|null|"$MAIN"|"$LEGACY"|"$PKG/.SkipService") ;;
-    *) others="${others:+$others:}$entry" ;;
-  esac
-done
-IFS=$old_ifs
-# 历史强制重绑：摘除本组件再补回，其他服务名单保持不变。
-settings put secure enabled_accessibility_services "$others" || exit 0
-sleep 1
-# 重读台账，避免等待期间用户明确关闭后又被开启。
-if grep -q 'name="explicit_off" value="true"' "$PREFS"; then exit 0; fi
-# 重读列表，保留这一秒内其它服务的变更。
-latest=$(settings get secure enabled_accessibility_services 2>/dev/null) || exit 0
-case "$latest" in null) latest="" ;; esac
-case ":$latest:" in
-  *":$MAIN:"*) ;;
-  *) settings put secure enabled_accessibility_services "${latest:+$latest:}$MAIN" || exit 0 ;;
-esac
-settings put secure accessibility_enabled 1
-# Main application reconnects the authenticated event-driven privileged guard.
+# Recheck user intent after waiting. The owner alone applies budget/mode/scope policy.
+grep -q 'name="explicit_off" value="true"' "$PREFS" && exit 0
 am start-foreground-service --user 0 -n "$PKG/.KeepAliveService" >/dev/null 2>&1
-
-# 仅补自己的厂商豁免项；非 ColorOS 不创建该键。
-exempt=$(settings get secure accessibility_turn_off_skip_package 2>/dev/null)
-case "$exempt" in
-  null) ;;
-  *) case ":$exempt:" in
-       *":$PKG:"*) ;;
-       *) settings put secure accessibility_turn_off_skip_package "${exempt:+$exempt:}$PKG" ;;
-     esac ;;
-esac
 exit 0

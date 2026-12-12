@@ -273,7 +273,7 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 else -> ExternalTab(
                     busy = busy,
                     state = shizukuState,
-                    onStart = { PrivilegeService.startShizuku { } },
+                    onStart = { PrivilegeService.startShizuku(context) { } },
                     onRequestPermission = {
                         Privilege.requestShizukuPermission { ok, msg ->
                             shizukuState = Privilege.shizukuState()
@@ -493,20 +493,44 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
     var showPairHelp by remember { mutableStateOf(false) }
     var showTcpHelp by remember { mutableStateOf(false) }
     var manualPort by remember { mutableStateOf(pairPrefs.getInt("connect_port", 0).takeIf { it > 0 }?.toString().orEmpty()) }
-    val discovery = remember { AdbDiscovery(context) { services = it } }
+    val discovery = remember { AdbDiscovery(context, onError = { pairHint = it }) { services = it } }
     val lifecycleOwner = LocalLifecycleOwner.current
     val currentEnabled by rememberUpdatedState(enabled)
+    val currentShowPair by rememberUpdatedState(showPair)
+    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingPairing by remember { mutableStateOf(false) }
     val permissions = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        if (!currentEnabled) return@rememberLauncherForActivityResult
-        if (adbPairPermissions(context).isEmpty()) {
+        val action = pendingAction
+        pendingAction = null
+        if (!currentEnabled || action == null) return@rememberLauncherForActivityResult
+        if (adbPermissions(context, pendingPairing).isEmpty()) action()
+        else {
             discovery.stop()
-            discovery.start()
-            AdbPairService.start(context)
-            showPair = true
-        } else {
-            pairHint = "通知配对需要通知和本地网络权限，请在系统应用权限中允许后重试。"
+            pairHint = "ADB 所需权限未允许，已停止发现；请在系统应用权限中允许后重试。"
+        }
+    }
+    // 仅开关、配对或启动按钮调用；进入页面和恢复可见不自动弹授权窗口。
+    fun withAdbPermissions(pairing: Boolean = false, action: () -> Unit) {
+        if (pendingAction != null) return
+        val missing = adbPermissions(context, pairing)
+        if (missing.isEmpty()) action()
+        else {
+            discovery.stop()
+            pendingPairing = pairing
+            pendingAction = action
+            permissions.launch(missing.toTypedArray())
+        }
+    }
+    fun refreshDiscovery() {
+        if (currentEnabled && !currentShowPair && !AdbPairService.running &&
+            !PrivilegeService.adbStarting && PrivilegeService.source != "ADB" &&
+            AdbDiscovery.hasLocalNetworkPermission(context)) discovery.start()
+        else {
+            discovery.stop()
+            if (currentEnabled && !AdbDiscovery.hasLocalNetworkPermission(context))
+                pairHint = "ADB 需要本地网络权限，请点击「配对」或「启动」授权。"
         }
     }
     fun beginPairing() {
@@ -514,35 +538,31 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
             pairHint = "系统无线调试配对需要 Android 11 或更新版本。"
             return
         }
-        val missing = adbPairPermissions(context)
-        if (missing.isNotEmpty()) permissions.launch(missing.toTypedArray())
-        else {
+        withAdbPermissions(pairing = true) {
+            discovery.stop()
             AdbPairService.start(context)
             showPair = true
         }
     }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
+            if (event == Lifecycle.Event.ON_START) {
                 adbPaired = pairPrefs.getBoolean("paired", false)
                 PrivilegeService.refreshAdbState()
-                if (currentEnabled && PrivilegeService.source != "ADB") discovery.start()
-            } else if (event == Lifecycle.Event.ON_PAUSE) {
+                refreshDiscovery()
+            } else if (event == Lifecycle.Event.ON_STOP) {
                 discovery.stop()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            discovery.stop()
+            pendingAction = null
+        }
     }
 
-    /*
-     * 这条通道不常驻：开关打开才生成密钥、才跑 mDNS 发现；关掉立刻停。
-     * 它连的是**局域网里的本机**（无线调试），不是互联网，也不上传任何东西。
-     *
-     * Android 16 起，发现局域网里的 mDNS 服务要**运行时**申请 ACCESS_LOCAL_NETWORK ——
-     * 只在 manifest 里声明不够（2026-11-16 实测：声明了但没申请，NsdManager 收不到任何服务，
-     * 而设备确实在广播 _adb-tls-connect._tcp）。
-     */
+    // 页面可见期间复用同一次发现；普通弹窗的暂停/恢复不能反复重启 NSD。
     /*
      * 配对服务（前台服务 + 常驻通知）把进展和结果用广播发回来，
      * 这里接收后更新界面上的提示。
@@ -576,9 +596,10 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
                 main.post { fingerprint = if (ok) AdbKey.fingerprint() else "密钥生成失败，请查看配对结果" }
             }.apply { name = "adb-key-load" }.start()
             fingerprint = AdbKey.fingerprint()
-            if (PrivilegeService.source != "ADB") discovery.start()
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) refreshDiscovery()
         } else {
             discovery.stop()
+            pendingAction = null
         }
         onDispose { discovery.stop() }
     }
@@ -606,7 +627,10 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
                 settings.adbChannelEnabled = it
                 enabled = it
                 // 权限要在用户点击时申请（必须处于 resumed 状态，组合里申请会被系统拒绝）
-                if (!it) {
+                if (it) withAdbPermissions { refreshDiscovery() }
+                else {
+                    pendingAction = null
+                    discovery.stop()
                     AdbPairService.stop(context)
                     PrivilegeService.stopAdb()
                 }
@@ -656,10 +680,10 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
                         PrivilegeService.stopAdb()
                         pairHint = "ADB 已断开"
                     } else {
-                        pairHint = "正在启动 ADB…"
-                        PrivilegeService.startAdb(context) { ok, message ->
-                            pairHint = message
-                            if (ok) discovery.stop()
+                        withAdbPermissions {
+                            discovery.stop()
+                            pairHint = "正在启动 ADB…"
+                            PrivilegeService.startAdb(context) { _, message -> pairHint = message }
                         }
                     }
                 }
@@ -675,9 +699,9 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
             PrimaryButton("启 动", modifier = Modifier.weight(2f),
                 enabled = !PrivilegeService.adbStarting && manualPort.toIntOrNull() in 1..65535,
                 onClick = {
-                    PrivilegeService.startAdb(context, manualPort.toIntOrNull()) { ok, message ->
-                        pairHint = message
-                        if (ok) discovery.stop()
+                    withAdbPermissions {
+                        discovery.stop()
+                        PrivilegeService.startAdb(context, manualPort.toIntOrNull()) { _, message -> pairHint = message }
                     }
                 })
         }
@@ -1112,12 +1136,10 @@ private fun CustomCommandSection(context: Context) {
     }
 }
 
-/** 先等运行时授权返回，再启动通知配对服务。 */
-private fun adbPairPermissions(context: Context): List<String> = buildList {
-    if (android.os.Build.VERSION.SDK_INT >= 33) add("android.permission.POST_NOTIFICATIONS")
-    if (android.os.Build.VERSION.SDK_INT >= 36 &&
-        runCatching {
-            context.packageManager.getPermissionInfo("android.permission.ACCESS_LOCAL_NETWORK", 0)
-        }.isSuccess
-    ) add("android.permission.ACCESS_LOCAL_NETWORK")
-}.filter { context.checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
+/** 连接仅需本地网络；通知权限只在用户主动配对时申请。 */
+private fun adbPermissions(context: Context, pairing: Boolean): List<String> = buildList {
+    if (pairing && android.os.Build.VERSION.SDK_INT >= 33 &&
+        context.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED
+    ) add("android.permission.POST_NOTIFICATIONS")
+    if (!AdbDiscovery.hasLocalNetworkPermission(context)) add(AdbDiscovery.LOCAL_NETWORK_PERMISSION)
+}

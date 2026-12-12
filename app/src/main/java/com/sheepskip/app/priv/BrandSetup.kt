@@ -15,6 +15,18 @@ import android.os.Build
  */
 object BrandSetup {
 
+    internal const val SHOW_SYSTEM_OPTIMIZATION = "settings put secure system_opt_enable 1"
+
+    /** 只认厂商 ROM 版本，不把 Android 版本当成 ColorOS 版本。 */
+    internal fun shouldShowSystemOptimization(colorOs: Boolean, versions: String): Boolean {
+        if (!colorOs) return false
+        val major = versions.lineSequence().mapNotNull {
+            Regex("(?i)^(?:ColorOS\\s*|V)?(\\d+)(?:\\.|$)")
+                .find(it.trim())?.groupValues?.get(1)?.toIntOrNull()
+        }.firstOrNull()
+        return major != null && major >= 16
+    }
+
     data class SetupCommand(
         val title: String,
         val command: String,
@@ -42,7 +54,7 @@ object BrandSetup {
     private fun colorOsCommands(): List<SetupCommand> = listOf(
         SetupCommand(
             title = "显示禁用系统优化",
-            command = "settings put secure system_opt_enable 1",
+            command = SHOW_SYSTEM_OPTIMIZATION,
             note = "让开发者选项里的「禁用系统优化」显示出来；ColorOS 中文界面默认隐藏这一项。\n" +
                 "显示之后，要到开发者选项中，下滑到最后一页，找到禁用系统优化，开启。等执行完下述命令，再关闭本选项。"
         ),

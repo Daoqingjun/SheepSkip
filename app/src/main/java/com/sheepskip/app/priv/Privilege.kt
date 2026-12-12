@@ -91,9 +91,9 @@ object Privilege {
      * 不碰用户数据。少了这一步，用户还得先找到「特权服务」页再点一次按钮，
      * 同类应用（GKD）在授权后就直接做了。
      *
-     * 通道选择：**Shizuku 优先**（静默、不弹窗）；没有才退到 root。
-     * root 那条第一次会弹 KernelSU/Magisk 的授权框 —— 所以只自动探一次，
-     * 结果记在 [AUTO_PREFS]，用户拒绝之后不再打扰。
+     * 通道选择：已连接 ADB 优先，其次已授权 Shizuku，最后仅使用已明确授权的 root。
+     * 补授不受无障碍/自动化模式或局部关闭影响；模式专属恢复放在授权之后。
+     * ColorOS 16+ 仅显示「禁用系统优化」入口，实际开关仍由用户手动确认。
      *
      * 边界（不可破）：
      *  - 命令是硬编码常量，不吃任何外部输入；规则引擎 / 订阅 / 网络层到不了这里；
@@ -115,10 +115,6 @@ object Privilege {
                     prefs.getBoolean("root_authorized", false) && RootShell.available() -> Channel.ROOT
                     else -> Channel.NONE
                 }
-                if (com.sheepskip.app.priv.AutomationRuntime.isSelected(app)) {
-                    com.sheepskip.app.priv.AutomationRuntime.checkEvent(app, reason)
-                    return@Thread
-                }
                 val now = SystemClock.elapsedRealtime()
                 val explicitEvent = reason == "channel_connected" || reason == "activity_resume" || reason == "shizuku_permission_granted"
                 if (!com.sheepskip.app.KeepAlivePolicy.allowGrantRetry(now, lastAutoGrantAt,
@@ -126,16 +122,33 @@ object Privilege {
                 if (channel == Channel.NONE && !SkipService.canWriteSecure(app)) return@Thread
                 lastAutoGrantAt = now
                 lastGrantChannel = channel
-                if (com.sheepskip.app.A11yRestore.shouldRun(app)) PrivilegedTouch.prepare(app, channel)
-                ScopedServiceController.reconnect(app)
-                if (ScopedServiceController.blocks(app)) return@Thread
                 if (!SkipService.canWriteSecure(app) && channel != Channel.NONE) {
+                    if (BrandSetup.isColorOs()) {
+                        val rom = exec(app, channel,
+                            "getprop ro.build.version.oplusrom; getprop ro.build.oplusrom; getprop ro.build.version.opporom", 5_000L)
+                        if (rom.ok && BrandSetup.shouldShowSystemOptimization(true, rom.output)) {
+                            val shown = exec(app, channel, BrandSetup.SHOW_SYSTEM_OPTIMIZATION, 5_000L)
+                            PrivilegeService.log(if (shown.ok)
+                                "已执行显示「禁用系统优化」入口，实际开关仍需手动开启" else
+                                "显示「禁用系统优化」入口失败：${shown.error ?: shown.output}")
+                        }
+                    }
                     val r = exec(app, channel,
                         "pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS", 5_000L)
                     val ok = r.ok && SkipService.canWriteSecure(app)
-                    A11yRestore.recordAutoGrant(app, ok, r.error, channel.name)
-                    if (!ok) return@Thread
+                    val error = r.error ?: r.output.takeIf { it.isNotBlank() }
+                    A11yRestore.recordAutoGrant(app, ok, error, channel.name)
+                    PrivilegeService.log(if (ok) "已授予写系统设置权限（WSS）" else
+                        "WSS 自动授权未成功，请检查系统权限监控或「禁用系统优化」设置：${error ?: "权限回读未通过"}")
+                    // 授权失败不停止已有自动化，后续仍走原模式检查。
                 }
+                if (AutomationRuntime.isSelected(app)) {
+                    AutomationRuntime.checkEvent(app, reason)
+                    return@Thread
+                }
+                if (com.sheepskip.app.A11yRestore.shouldRun(app)) PrivilegedTouch.prepare(app, channel)
+                ScopedServiceController.reconnect(app)
+                if (ScopedServiceController.blocks(app)) return@Thread
                 if (SkipService.canWriteSecure(app)) {
                     if (!A11yRestore.shouldRun(app)) return@Thread
                     A11yRestore.ensureExempt(app)

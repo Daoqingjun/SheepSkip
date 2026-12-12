@@ -14,6 +14,7 @@ object KeepAliveRuntime {
     @Volatile var guardConnected = false
         private set
     private var lastWake = -2_000L
+    private var lastWakeReason: String? = null
     private var lastServiceCheck = -2_000L
     private var lastServiceState: Pair<Boolean, Long?>? = null
     private var reconnects = 0
@@ -78,7 +79,8 @@ object KeepAliveRuntime {
             addAction(Intent.ACTION_USER_PRESENT)
             addAction(Intent.ACTION_USER_UNLOCKED)
         }
-        if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        // USER_PRESENT may come from SystemUI's separate UID; every action here is OS-protected.
+        if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
         else app.registerReceiver(receiver, filter)
         val manager = app.getSystemService(AccessibilityManager::class.java)
         manager.addAccessibilityStateChangeListener { check("accessibility_state") }
@@ -102,10 +104,12 @@ object KeepAliveRuntime {
             lastServiceState = state
             lastServiceCheck = now
         }
-        if ((reason == "screen_on" || reason == "user_present") && now - lastWake < 1_000L) return
-        if (reason == "screen_on" || reason == "user_present") lastWake = now
-        if (reason == "screen_on" || reason == "user_present")
+        if (reason == "screen_on" || reason == "user_present" || reason == "user_unlocked") {
+            if (!KeepAlivePolicy.allowWake(now, lastWake, reason, lastWakeReason)) return
+            lastWake = now
+            lastWakeReason = reason
             com.sheepskip.app.priv.ScopedServiceController.refresh()
+        }
         A11yRestore.checkEvent(app, reason)
     }
 
@@ -167,8 +171,7 @@ class ProcessGuardService : Service() {
             }
             restartTimes.addLast(now)
             if (foreground) runCatching {
-                if (Build.VERSION.SDK_INT >= 26) startForegroundService(Intent(this, KeepAliveService::class.java))
-                else startService(Intent(this, KeepAliveService::class.java))
+                KeepAliveService.sync(this, true)
             }.onFailure { KeepAliveDiagnostics.record(this, "owner_restart", result = it.javaClass.simpleName) }
             else runCatching {
                 // This may be rejected by modern background policy; retain the real result.

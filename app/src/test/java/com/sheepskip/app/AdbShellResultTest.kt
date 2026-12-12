@@ -7,6 +7,7 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.EOFException
 import java.io.IOException
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -80,6 +81,68 @@ class AdbShellResultTest {
     fun combinedStdoutAndStderrCannotExceedOutputLimit() {
         val bytes = frame(1, ByteArray(1_048_576)) + header(2, 1)
         assertEquals(IOException::class.java, assertThrows(IOException::class.java) { decode(bytes) }.javaClass)
+    }
+
+    @Test
+    fun silentDiscoveryRequiresNetworkPermissionAndForbidsSystemPickerOnApi37() {
+        val source = File("src/main/java/com/sheepskip/app/priv/AdbDiscovery.kt").readText()
+        val start = source.substringAfter("fun start() = onMain {").substringBefore("fun stop()")
+        assertTrue(start.indexOf("!hasLocalNetworkPermission(app)") < start.indexOf("running = true"))
+        assertTrue(start.contains("report(LOCAL_NETWORK_REQUIRED)"))
+        assertTrue(start.contains("Build.VERSION.SDK_INT >= 37"))
+        assertTrue(start.contains(".setFlags(DiscoveryRequest.FLAG_NO_PICKER)"))
+        assertTrue(start.contains("manager.discoverServices(request, app.mainExecutor, listener)"))
+        assertFalse(start.contains("FLAG_SHOW_PICKER"))
+        val resolve = source.substringAfter("private fun resolveNext()").substringBefore("private fun finishResolve(")
+        assertTrue(resolve.indexOf("hasLocalNetworkPermission(request.owner.app)") < resolve.indexOf("nsd!!.resolveService("))
+        val check = source.substringAfter("fun hasLocalNetworkPermission(").substringBefore("private const val SUFFIX_PAIRING")
+        assertTrue(check.contains("getPermissionInfo(LOCAL_NETWORK_PERMISSION, 0)"))
+        assertTrue(check.contains("checkSelfPermission(LOCAL_NETWORK_PERMISSION)"))
+        assertTrue(check.contains("PackageManager.NameNotFoundException"))
+    }
+
+    @Test
+    fun permissionRequestsOnlyResumeTheExplicitAdbActionAndDenialStopsDiscovery() {
+        val source = File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText()
+        val tab = source.substringAfter("private fun AdbTab(").substringBefore("// ---- 执行命令")
+        assertFalse(tab.contains("Lifecycle.Event.ON_RESUME"))
+        assertFalse(tab.contains("Lifecycle.Event.ON_PAUSE"))
+        assertTrue(tab.contains("Lifecycle.Event.ON_START"))
+        assertTrue(tab.contains("Lifecycle.Event.ON_STOP"))
+        val lifecycle = tab.substringAfter("DisposableEffect(lifecycleOwner)").substringBefore("DisposableEffect(Unit)")
+        assertFalse(lifecycle.contains("permissions.launch("))
+        assertEquals(1, Regex("discovery\\.start\\(").findAll(tab).count())
+        val refresh = tab.substringAfter("fun refreshDiscovery()").substringBefore("fun beginPairing()")
+        assertTrue(refresh.contains("!AdbPairService.running"))
+        assertTrue(refresh.contains("!PrivilegeService.adbStarting"))
+        assertTrue(refresh.contains("AdbDiscovery.hasLocalNetworkPermission(context)"))
+        val launch = tab.substringAfter("fun withAdbPermissions(").substringBefore("fun refreshDiscovery()")
+        assertTrue(launch.contains("pendingAction = action"))
+        assertTrue(launch.contains("permissions.launch("))
+        val callback = tab.substringAfter("ActivityResultContracts.RequestMultiplePermissions()").substringBefore("fun withAdbPermissions(")
+        assertTrue(callback.contains("pendingAction = null"))
+        assertTrue(callback.contains("if (adbPermissions(context, pendingPairing).isEmpty()) action()"))
+        assertTrue(callback.contains("discovery.stop()"))
+        assertFalse(callback.contains("permissions.launch("))
+        assertEquals(4, Regex("withAdbPermissions(?:\\(| \\{)").findAll(tab).count() - 1)
+        val permissions = source.substringAfter("private fun adbPermissions(")
+        assertTrue(permissions.contains("if (pairing &&"))
+        assertTrue(permissions.contains("AdbDiscovery.hasLocalNetworkPermission(context)"))
+    }
+
+    @Test
+    fun serviceAndNotificationPairingCannotBypassTheNetworkPermissionGate() {
+        val source = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+        val start = source.substringAfter("fun startAdb(").substringBefore("fun refreshAdbState(")
+        assertTrue(start.indexOf("!AdbDiscovery.hasLocalNetworkPermission(app)") < start.indexOf("adbStarting = true"))
+        assertTrue(start.indexOf("!AdbDiscovery.hasLocalNetworkPermission(app)") < start.indexOf("if (port != null)"))
+        val pair = File("src/main/java/com/sheepskip/app/priv/AdbPairService.kt").readText()
+        val submit = pair.substringAfter("private fun doPair(").substringBefore("private fun release()")
+        assertTrue(submit.indexOf("!AdbDiscovery.hasLocalNetworkPermission(this)") < submit.indexOf("pairingInFlight.compareAndSet"))
+        assertTrue(submit.contains("finish(keepResult = true)"))
+        assertTrue(submit.indexOf("discovery?.stop()") < submit.indexOf("PrivilegeService.startAdb(this)"))
+        assertTrue(pair.substringAfter("fun start(ctx: Context)").substringBefore("fun stop(ctx:")
+            .contains("!AdbDiscovery.hasLocalNetworkPermission(ctx)"))
     }
 
     private fun decode(bytes: ByteArray) = AdbConnectionClient.decodeShell(ByteArrayInputStream(bytes))

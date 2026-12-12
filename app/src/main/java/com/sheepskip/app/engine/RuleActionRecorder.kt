@@ -5,9 +5,6 @@ import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import com.sheepskip.app.data.*
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /** Physical-result recording uses the existing ad-only statistics contract; never reads the screen. */
 internal class RuleActionRecorder(
@@ -49,16 +46,11 @@ internal class RuleActionRecorder(
                 if (settings.fluidCloudEnabled) FluidCloudNotification.show(context, tip)
             }
         }
-        val today = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
-        if (settings.statDate() != today) { settings.setStatDate(today); settings.todayCount = 0 }
-        val month = SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date())
-        if (settings.monthKey() != month) { settings.setMonthKey(month); settings.monthCount = 0 }
-        settings.todayCount += 1
-        settings.monthCount += 1
-        settings.totalCount += 1
-        AppState.todayCount.value = settings.todayCount
-        AppState.monthCount.value = settings.monthCount
+        val counts = settings.recordAdSkip(now)
+        AppState.todayCount.value = counts.today
+        AppState.monthCount.value = counts.month
         AppState.totalCount.value = settings.totalCount
+        com.sheepskip.app.KeepAliveService.refreshStats()
         AppState.lastSkip.value = record
         if (settings.recordEnabled) {
             val list = store.loadRecords()
