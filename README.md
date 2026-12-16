@@ -146,7 +146,7 @@ docs/                       软件简介、常见问题、开发记录、上游�
 
 ## 赞赏
 
-如果觉得项目对你有帮助，可以随缘赞赏：[Daoqingjun/sponsor](https://github.com/Daoqingjun/sponsor)
+赞赏此项目：[Daoqingjun/sponsor](https://github.com/Daoqingjun/sponsor)
 
 ## 免责声明
 
