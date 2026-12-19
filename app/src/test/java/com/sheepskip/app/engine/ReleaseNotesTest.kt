@@ -60,18 +60,24 @@ class ReleaseNotesTest {
         val latestBody = changelog.substring(headers.first().range.last + 1,
             headers.getOrNull(1)?.range?.first ?: changelog.length)
         // 清单为简版、日志为详版，比较条目编号，不改写用户原文来凑逐字相同。
-        fun itemNumbers(text: String) = Regex("(?m)^(\\d+)、").findAll(text).map { it.groupValues[1] }.toList()
+        fun itemNumbers(text: String) = Regex("(?m)^(\\d+)(?:、|\\.\\s)").findAll(text).map { it.groupValues[1] }.toList()
         assertTrue(ReleaseNotes.currentBody.isNotBlank())
         assertEquals(itemNumbers(com.sheepskip.app.BuildConfig.PUBLISHED_RELEASE_NOTES), itemNumbers(latestBody))
-        for (header in headers)
-            assertTrue("详细日志历史不能丢失：${header.groupValues[1]}",
-                ReleaseNotes.history.any { it.version == header.groupValues[1] })
+        for (header in headers) {
+            val version = header.groupValues[1]
+            // 当前版本正文由 BUNDLED 当前日志展示，其余版本须保留在历史列表。
+            assertTrue("详细日志历史不能丢失：$version",
+                version == com.sheepskip.app.BuildConfig.VERSION_NAME ||
+                    ReleaseNotes.history.any { it.version == version })
+        }
         assertEquals(ReleaseNotes.history.size, ReleaseNotes.history.map { it.version }.distinct().size)
     }
 
     @Test fun currentPublishedCopyIsNotDuplicatedInArchivedHistory() {
         assertFalse(ReleaseNotes.history.any { it.version == com.sheepskip.app.BuildConfig.VERSION_NAME })
-        assertTrue(ReleaseNotes.history.any { it.version == com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_NAME })
+        if (com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_NAME != com.sheepskip.app.BuildConfig.VERSION_NAME) {
+            assertTrue(ReleaseNotes.history.any { it.version == com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_NAME })
+        }
         assertFalse(ReleaseNotes.history.any { it.body == ReleaseNotes.currentBody })
     }
 }
