@@ -1,5 +1,7 @@
 <p align="center">
-  <img src="docs/images/home.jpg" width="260" alt="羊跳跳首页">
+  <img src="docs/images/home.jpg" width="240" alt="羊跳跳首页">
+  &nbsp;&nbsp;
+  <img src="docs/images/setting.jpg" width="240" alt="羊跳跳设置页">
 </p>
 
 <h1 align="center">羊跳跳 · SheepSkip</h1>
@@ -54,13 +56,27 @@
 | 可观测 | 每次跳过记录命中规则、匹配耗时与实际动作，便于排查 |
 | 规则可扩展 | 支持导入订阅、本地自定义文案与单条规则编辑 |
 
+## 界面预览
+
 <p align="center">
-  <img src="docs/images/list.jpg" width="152" alt="应用列表">
-  <img src="docs/images/rules.jpg" width="152" alt="规则">
-  <img src="docs/images/history.jpg" width="152" alt="跳过记录">
-  <img src="docs/images/setting.jpg" width="152" alt="设置">
+  <img src="docs/images/list.jpg" width="150" alt="应用列表">
+  <img src="docs/images/rules.jpg" width="150" alt="规则">
+  <img src="docs/images/history.jpg" width="150" alt="跳过记录">
+  <img src="docs/images/faq.jpg" width="150" alt="常见问题">
 </p>
-<p align="center"><sub>应用 · 规则 · 记录 · 设置</sub></p>
+<p align="center"><sub>应用 · 规则 · 记录 · 常见问题</sub></p>
+
+<p align="center">
+  <img src="docs/images/custom-rules.jpg" width="210" alt="自定义规则">
+  &nbsp;&nbsp;
+  <img src="docs/images/privilege.jpg" width="210" alt="特权服务">
+</p>
+<p align="center"><sub>自定义规则 · 特权服务</sub></p>
+
+<p align="center">
+  <img src="docs/images/recording.gif" width="210" alt="快照录制演示">
+</p>
+<p align="center"><sub>快照录制</sub></p>
 
 ## 使用
 
