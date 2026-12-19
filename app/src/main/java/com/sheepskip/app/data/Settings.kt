@@ -3,9 +3,20 @@ import com.sheepskip.app.data.RunLog
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.sheepskip.app.engine.AuxSource
+import com.sheepskip.app.engine.AuxSourceConfig
+import com.sheepskip.app.engine.AuxSourceModels
+import com.sheepskip.app.engine.AuxSourceState
 import com.sheepskip.app.engine.GlobalSplashPolicy
 import com.sheepskip.app.engine.Rule
 import com.sheepskip.app.engine.SkipType
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.long
 
 /** 应用设置 */
 class Settings private constructor(
@@ -110,6 +121,23 @@ class Settings private constructor(
                 .commit()
             bump()
         }
+        // 2026-12-15 用户点名：红果短剧/漫剧的上滑跳过广告默认开启（反馈用户多）。
+        // 只播种这两个包的 feature；用户此前显式开/关/暂停过的一律不动。
+        if (!sp.getBoolean("hongguo_swipe_default_on_v1", false)) {
+            val on = HashSet(sp.getStringSet("enabled_types", emptySet()) ?: emptySet())
+            val off = sp.getStringSet("disabled_types", emptySet()) ?: emptySet()
+            val paused = sp.getStringSet("paused_types", emptySet()) ?: emptySet()
+            val decided = on + off + paused
+            var changed = false
+            for (pkg in listOf("com.phoenix.read", "com.kylin.read")) {
+                val key = "$pkg|feature"
+                if (key !in decided && on.add(key)) changed = true
+            }
+            val e = sp.edit().putBoolean("hongguo_swipe_default_on_v1", true)
+            if (changed) e.putStringSet("enabled_types", on)
+            e.commit()
+            if (changed) bump()
+        }
     }
 
     private fun bump() {
@@ -196,6 +224,7 @@ class Settings private constructor(
             (!isOff("$pkg|$GLOBAL_SPLASH_TYPE") &&
                 canUseGlobalSplashScope(pkg, "$pkg|$GLOBAL_SPLASH_TYPE" in on)) ||
             (hasDedicatedTeen(pkg) && !isOff("$pkg|${SkipType.TEEN.key}")) ||
+            (hasDefaultFeatureGroup(pkg) && !isOff("$pkg|${SkipType.FEATURE.key}")) ||
             SkipType.entries.any { type ->
                 val key = "$pkg|${type.key}"
                 key in on && !isOff(key)
@@ -607,23 +636,21 @@ class Settings private constructor(
      * 代价是噪声，所以它必须由用户手动开关，且默认关闭。
      */
     var captureEnabled: Boolean
-        get() = sp.getBoolean("capture_enabled", false)
-        set(v) { sp.edit().putBoolean("capture_enabled", v).commit(); bump() }
+        get() = recordingActive
+        set(v) { recordingActive = v; bump() }
 
-    /** 录制目标应用；空串表示"不限应用"（录所有前台应用里的点击） */
+    // 会话只在本进程共享，空包名不录制。仅待确认候选由 Store 落盘。
     var capturePkg: String
-        get() = sp.getString("capture_pkg", "") ?: ""
-        set(v) { sp.edit().putString("capture_pkg", v).commit(); bump() }
+        get() = recordingPackage
+        set(v) { recordingPackage = v; bump() }
 
-    /** 录制开始时刻，用于超时保护（用户忘了关不会一直录下去） */
     var captureSince: Long
-        get() = sp.getLong("capture_since", 0L)
-        set(v) { sp.edit().putLong("capture_since", v).commit(); bump() }
+        get() = recordingSince
+        set(v) { recordingSince = v; bump() }
 
-    /** 本次录制已经采集到的条数（仅用于界面展示与上限判断，落盘在 Store） */
     var captureCount: Int
-        get() = sp.getInt("capture_count", 0)
-        set(v) { sp.edit().putInt("capture_count", v).commit(); bump() }
+        get() = recordingCount
+        set(v) { recordingCount = v; bump() }
 
     /**
      * 内核层开机脚本装过没有。
@@ -697,6 +724,282 @@ class Settings private constructor(
     var subEnabled: Boolean
         get() = sp.getBoolean("sub_enabled", true)
         set(v) { sp.edit().putBoolean("sub_enabled", v).commit(); bump() }
+
+    /*
+     * ---- 辅助订阅源配置（多 GKD 订阅源接入，2026-12-14）----
+     *
+     * 与上面的主订阅 sub_* 完全隔离：整表存一个 JSON 数组 aux_sources_v1，
+     * 状态与配置同表，避免两处写导致错位。播种标记 aux_sources_seeded_v1 保证
+     * 「用户显式删空后重启仍空」——表里存在（含 []）就绝不重新播种。
+     * 运行时不在这里联网；配置增删改只写偏好，改配置 bump()、改状态不 bump()。
+     */
+    private fun encodeAuxSources(sources: List<AuxSource>): String {
+        fun stateJson(s: AuxSourceState) = JsonObject(
+            mapOf(
+                "status" to JsonPrimitive(s.status),
+                "lastSuccessAt" to JsonPrimitive(s.lastSuccessAt),
+                "lastAttemptAt" to JsonPrimitive(s.lastAttemptAt),
+                "version" to JsonPrimitive(s.version),
+                "message" to JsonPrimitive(s.message),
+            ),
+        )
+        val arr = JsonArray(sources.map { source ->
+            val c = source.config
+            JsonObject(
+                mapOf(
+                    "key" to JsonPrimitive(c.key),
+                    "name" to JsonPrimitive(c.name),
+                    "primaryUrl" to JsonPrimitive(c.primaryUrl),
+                    "mirrorUrls" to JsonArray(c.mirrorUrls.map { JsonPrimitive(it) }),
+                    "expectedId" to JsonPrimitive(c.expectedId),
+                    "expectedVersion" to JsonPrimitive(c.expectedVersion),
+                    "cacheFile" to JsonPrimitive(c.cacheFile),
+                    "license" to JsonPrimitive(c.license),
+                    "attribution" to JsonPrimitive(c.attribution),
+                    "builtin" to JsonPrimitive(c.builtin),
+                    "enabled" to JsonPrimitive(c.enabled),
+                    "detachedUrlHash" to JsonPrimitive(c.detachedUrlHash),
+                    "addressChanged" to JsonPrimitive(c.addressChanged),
+                    "migratedEndpoint" to JsonPrimitive(c.migratedEndpoint),
+                    "state" to stateJson(source.state),
+                ),
+            )
+        })
+        return arr.toString()
+    }
+
+    private fun decodeAuxSources(raw: String): List<AuxSource> = runCatching {
+        val arr = Json.parseToJsonElement(raw) as? JsonArray ?: return@runCatching emptyList()
+        arr.mapNotNull { element ->
+            val o = element as? JsonObject ?: return@mapNotNull null
+            fun str(k: String): String = (o[k] as? JsonPrimitive)?.content ?: ""
+            fun lng(k: String): Long = (o[k] as? JsonPrimitive)?.long ?: 0L
+            fun intg(k: String): Int = (o[k] as? JsonPrimitive)?.int ?: 0
+            fun bool(k: String, default: Boolean): Boolean =
+                (o[k] as? JsonPrimitive)?.boolean ?: default
+            val key = str("key")
+            if (key.isEmpty()) return@mapNotNull null
+            val mirrors = (o["mirrorUrls"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.content }
+                .orEmpty()
+            val so = o["state"] as? JsonObject
+            val state = if (so == null) {
+                AuxSourceState()
+            } else {
+                AuxSourceState(
+                    status = (so["status"] as? JsonPrimitive)?.content ?: "unknown",
+                    lastSuccessAt = (so["lastSuccessAt"] as? JsonPrimitive)?.long ?: 0L,
+                    lastAttemptAt = (so["lastAttemptAt"] as? JsonPrimitive)?.long ?: 0L,
+                    version = (so["version"] as? JsonPrimitive)?.int ?: 0,
+                    message = (so["message"] as? JsonPrimitive)?.content ?: "",
+                )
+            }
+            // 覆盖升级时只从当前安装包取展示信息，不重建来源表或覆盖用户地址、开关和同步记录。
+            val id = lng("expectedId")
+            val builtin = bool("builtin", false)
+            // 撤下 5506 的订阅管理入口；固定离线补充由仓库保留，同 ID 的自建来源仍独立。
+            if (builtin && key == "seed-5506") return@mapNotNull null
+            val seed = AuxSourceModels.builtinConfig(key, id, builtin)
+            AuxSource(
+                AuxSourceConfig(
+                    key = key,
+                    name = str("name"),
+                    primaryUrl = str("primaryUrl"),
+                    mirrorUrls = mirrors,
+                    expectedId = id,
+                    expectedVersion = seed?.expectedVersion ?: intg("expectedVersion"),
+                    cacheFile = str("cacheFile"),
+                    license = seed?.license ?: str("license"),
+                    attribution = seed?.attribution ?: str("attribution"),
+                    builtin = builtin,
+                    enabled = bool("enabled", true),
+                    detachedUrlHash = str("detachedUrlHash"),
+                    addressChanged = bool("addressChanged", false),
+                    migratedEndpoint = (o["migratedEndpoint"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
+                ),
+                state,
+            )
+        }
+    }.getOrDefault(emptyList())
+
+    /** 首次运行（无播种标记且整表不存在）写入内置 6 源；表已存在（含 []）绝不重播。 */
+    private fun ensureAuxSourcesSeeded() {
+        if (sp.getBoolean("aux_sources_seeded_v1", false)) return
+        if (sp.contains("aux_sources_v1")) {
+            // 建表早于标记的非正常态：只补标记，绝不覆盖已有表（可能是用户显式清空的 []）
+            sp.edit().putBoolean("aux_sources_seeded_v1", true).commit()
+            return
+        }
+        sp.edit()
+            .putString("aux_sources_v1", encodeAuxSources(AuxSourceModels.BUILTIN_SOURCES))
+            .putBoolean("aux_sources_seeded_v1", true)
+            .commit()
+        bump()
+    }
+
+    private fun allAuxSources(): List<AuxSource> = synchronized(sp) {
+        ensureAuxSourcesSeeded()
+        (sp.getString("aux_sources_v1", null)?.let(::decodeAuxSources) ?: emptyList())
+            .sortedBy { it.config.key }
+    }
+
+    fun auxSources(): List<AuxSource> = allAuxSources().filter { it.config.detachedUrlHash.isEmpty() }
+
+    fun auxSource(key: String): AuxSource? = auxSources().firstOrNull { it.config.key == key }
+
+    /** 运行层仍按原 key 排序、去重；退订只影响管理列表和同步入口。 */
+    fun runtimeAuxSources(): List<AuxSource> = AuxSourceModels.runtimeSources(allAuxSources())
+
+    private fun sourceUrlHash(url: String): String = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(url.trim().toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    fun auxSourcesSeeded(): Boolean = sp.getBoolean("aux_sources_seeded_v1", false)
+
+    fun setAuxSources(sources: List<AuxSource>) = synchronized(sp) {
+        sp.edit().putString("aux_sources_v1", encodeAuxSources(sources)).commit()
+        bump()
+    }
+
+    /** 分配稳定递增 key user-<seq>（从 1000 起，删除不回收）；调用方不联网。 */
+    fun addAuxSource(config: AuxSourceConfig): AuxSource = synchronized(sp) {
+        val current = allAuxSources()
+        val normalizedUrl = config.primaryUrl.trim()
+        val active = current.firstOrNull {
+            normalizedUrl.isNotEmpty() && it.config.detachedUrlHash.isEmpty() &&
+                it.config.primaryUrl.trim() == normalizedUrl
+        }
+        if (active != null) return@synchronized active
+        val urlHash = sourceUrlHash(normalizedUrl)
+        val detached = current.firstOrNull {
+            config.primaryUrl.isNotBlank() && it.config.detachedUrlHash == urlHash
+        }
+        if (detached != null) {
+            val restored = detached.copy(config = detached.config.copy(
+                name = config.name.ifBlank { detached.config.name },
+                primaryUrl = config.primaryUrl.trim(),
+                mirrorUrls = config.mirrorUrls,
+                detachedUrlHash = "",
+            ))
+            setAuxSources(current.map { if (it.config.key == detached.config.key) restored else it })
+            restored
+        } else {
+            val seq = sp.getInt("aux_user_seq", 1000)
+            val source = AuxSource(config.copy(key = "user-$seq"), AuxSourceState())
+            val next = current.toMutableList().apply { add(source) }
+            sp.edit()
+                .putInt("aux_user_seq", seq + 1)
+                .putString("aux_sources_v1", encodeAuxSources(next))
+                .commit()
+            bump()
+            source
+        }
+    }
+
+    /** Detach the update entry but keep its identity, local snapshot and runtime rules. */
+    fun removeAuxSource(key: String): Boolean = synchronized(sp) {
+        val current = allAuxSources()
+        val index = current.indexOfFirst { it.config.key == key }
+        if (index < 0 || current[index].config.detachedUrlHash.isNotEmpty()) return@synchronized false
+        val next = current.toMutableList()
+        val source = next[index]
+        next[index] = source.copy(config = source.config.copy(
+            primaryUrl = "",
+            mirrorUrls = emptyList(),
+            detachedUrlHash = sourceUrlHash(source.config.primaryUrl),
+            addressChanged = source.config.addressChanged || source.config.migratedEndpoint != null,
+            migratedEndpoint = null,
+        ))
+        setAuxSources(next)
+        true
+    }
+
+    /** 原位迁移辅助来源地址，不更换来源 key、身份、规则文件或分组开关。 */
+    fun updateAuxSourceAddress(key: String, name: String, url: String): Boolean = synchronized(sp) {
+        val current = allAuxSources()
+        val index = current.indexOfFirst { it.config.key == key && it.config.detachedUrlHash.isEmpty() }
+        if (index < 0) return@synchronized false
+        val source = current[index]
+        val normalizedUrl = url.trim()
+        val uri = runCatching { java.net.URI(normalizedUrl) }.getOrNull()
+        if (!AuxSourceModels.canSync(source.config) || uri == null || uri.host.isNullOrBlank() ||
+            uri.scheme !in setOf("http", "https")) return@synchronized false
+        if (current.any { it.config.key != key && it.config.detachedUrlHash.isEmpty() && it.config.primaryUrl.trim() == normalizedUrl }) {
+            return@synchronized false
+        }
+        if (source.config.primaryUrl.trim() == normalizedUrl && source.config.name == name) return@synchronized true
+        val next = current.toMutableList()
+        next[index] = source.copy(config = source.config.copy(
+            name = name.ifBlank { source.config.name },
+            primaryUrl = normalizedUrl,
+            mirrorUrls = if (source.config.primaryUrl.trim() != normalizedUrl) emptyList() else source.config.mirrorUrls,
+            addressChanged = source.config.primaryUrl.trim() != normalizedUrl || source.config.addressChanged,
+            migratedEndpoint = source.config.migratedEndpoint.takeIf { source.config.primaryUrl.trim() == normalizedUrl },
+        ))
+        setAuxSources(next)
+        true
+    }
+
+    fun acknowledgeAuxAddress(key: String, usedUrl: String, endpoint: String?) = synchronized(sp) {
+        val current = allAuxSources()
+        val index = current.indexOfFirst { it.config.key == key && it.config.primaryUrl == usedUrl && usedUrl.isNotBlank() }
+        if (index < 0) return@synchronized
+        val config = current[index].config
+        if (!config.addressChanged && config.migratedEndpoint == endpoint) return@synchronized
+        val next = current.toMutableList()
+        next[index] = current[index].copy(config = config.copy(addressChanged = false, migratedEndpoint = endpoint))
+        setAuxSources(next)
+    }
+
+    /** 自建源首次同步成功时固定身份，缓存丢失后仍校验同一订阅。 */
+    fun pinAuxSourceId(key: String, id: Long) = synchronized(sp) {
+        if (key.isBlank() || id <= 0L || !sp.contains("aux_sources_v1")) return@synchronized
+        val current = allAuxSources()
+        val index = current.indexOfFirst { it.config.key == key }
+        if (index < 0) return@synchronized
+        val source = current[index]
+        if (source.config.builtin || source.config.expectedId != 0L) return@synchronized
+        val next = current.toMutableList()
+        next[index] = source.copy(config = source.config.copy(expectedId = id))
+        setAuxSources(next)
+    }
+
+    /** 状态刷新只提交不 bump()，避免刷新状态触发 UI 全量重算。 */
+    fun updateAuxSourceState(key: String, state: AuxSourceState) = synchronized(sp) {
+        val current = allAuxSources()
+        val index = current.indexOfFirst { it.config.key == key }
+        if (index < 0) return@synchronized
+        val next = current.toMutableList()
+        next[index] = current[index].copy(state = state)
+        sp.edit().putString("aux_sources_v1", encodeAuxSources(next)).commit()
+    }
+
+    // 分组开关命名空间：aux_disabled_groups_<pkg> / aux_enabled_groups_<pkg>，元素 "<sourceKey>|<groupName>"
+    fun auxGroupEnabledOverride(pkg: String, sourceKey: String, groupName: String): Boolean? {
+        if (pkg.isEmpty() || sourceKey.isEmpty() || groupName.isEmpty()) return null
+        val token = "$sourceKey|$groupName"
+        if (token in (sp.getStringSet("aux_disabled_groups_$pkg", emptySet()) ?: emptySet())) return false
+        return if (token in (sp.getStringSet("aux_enabled_groups_$pkg", emptySet()) ?: emptySet())) true else null
+    }
+
+    fun setAuxGroupEnabled(pkg: String, sourceKey: String, groupName: String, enabled: Boolean) {
+        if (pkg.isEmpty() || sourceKey.isEmpty() || groupName.isEmpty()) return
+        val token = "$sourceKey|$groupName"
+        val off = (sp.getStringSet("aux_disabled_groups_$pkg", emptySet()) ?: emptySet()).toMutableSet()
+        val on = (sp.getStringSet("aux_enabled_groups_$pkg", emptySet()) ?: emptySet()).toMutableSet()
+        if (enabled) {
+            off.remove(token)
+            on.add(token)
+        } else {
+            off.add(token)
+            on.remove(token)
+        }
+        sp.edit()
+            .putStringSet("aux_disabled_groups_$pkg", off)
+            .putStringSet("aux_enabled_groups_$pkg", on)
+            .commit()
+        bump()
+    }
 
     /*
      * 毛玻璃效果（2026-11-22 起默认开启）。
@@ -791,11 +1094,13 @@ class Settings private constructor(
 
     /** 独立于底部提示；关闭时同时撤回当前实时通知。 */
     var fluidCloudEnabled: Boolean
-        get() = sp.getBoolean("fluid_cloud_enabled", false)
+        get() = sp.getBoolean("fluid_cloud_enabled", false) &&
+            (context == null || FluidCloudNotification.unsupportedSystemHint() == null)
         set(v) {
-            sp.edit().putBoolean("fluid_cloud_enabled", v).commit()
+            val enabled = v && (context == null || FluidCloudNotification.unsupportedSystemHint() == null)
+            sp.edit().putBoolean("fluid_cloud_enabled", enabled).commit()
             bump()
-            if (!v && context != null) FluidCloudNotification.cancel(context)
+            if (!enabled && context != null) FluidCloudNotification.cancel(context)
         }
 
     /** 提示语文案 (默认「🌱翻篇吧！🌱」) */
@@ -1072,16 +1377,6 @@ class Settings private constructor(
         get() = sp.getBoolean("run_log_enabled", false)
         set(v) { sp.edit().putBoolean("run_log_enabled", v).commit(); bump() }
 
-    /**
-     * ADB（无线调试）通道开关：**默认关**，开了才连。
-     *
-     * 这条通道要在设备上维持一条到 adbd 的长连接，不该常驻；
-     * 只有用户自己打开这个开关时才连，关掉立刻断开。
-     */
-    var adbChannelEnabled: Boolean
-        get() = sp.getBoolean("adb_channel_enabled", false)
-        set(v) { sp.edit().putBoolean("adb_channel_enabled", v).commit(); bump() }
-
     // ---- 每应用 x 每类型 的开关 (禁用集合) ----
     /*
      * 必须复制成新的 HashSet 再交给调用方。
@@ -1136,9 +1431,14 @@ class Settings private constructor(
 
     private fun isDefaultOff(type: String): Boolean = SkipType.normalize(type) in DEFAULT_OFF_TYPES
 
-    /** 这个应用的这一类是否「默认就该跑」——全局默认 + 应用白名单 + 订阅分类默认，之一即可 */
+    private fun hasDefaultFeatureGroup(pkg: String): Boolean = DEFAULT_ON_FEATURE_GROUPS[pkg]?.let {
+        groupEnabledOverride(pkg, it.second) != false
+    } == true
+
+    /** 类别展示包含逐组默认；执行仍在 ruleGroupEnabled 中核对具体组，不能带开兄弟功能。 */
     fun isTypeDefaultOn(pkg: String, type: String): Boolean {
         val n = SkipType.normalize(type)
+        if (n == SkipType.FEATURE.key && hasDefaultFeatureGroup(pkg)) return true
         if (n in DEFAULT_ON_TYPES) return true
         if (DEFAULT_ON_BY_APP[n]?.contains(pkg) == true) return true
         // F-114（2026-11-18）：订阅 categories[].enable 是订阅作者标注的默认值（GKD 语义），
@@ -1163,6 +1463,32 @@ class Settings private constructor(
         if (type.isEmpty()) return true
         val key = SkipType.normalize(type)
         return typeEnabledOverride(pkg, key) ?: (key in globalOnTypeKeys() || isTypeDefaultOn(pkg, key))
+    }
+
+    /** 新建确认只授权本条；打开父类别前固定兄弟组当前选择，避免订阅默认关闭被带开。 */
+    internal fun enableConfirmedRule(rule: Rule, siblings: List<Rule>) {
+        val pkg = rule.pkg
+        val type = SkipType.normalize(rule.skipType)
+        require(pkg.isNotBlank() && type.isNotBlank())
+        val sameType = siblings.filter { it.pkg == pkg && (SkipType.normalize(it.skipType) == type ||
+            it.nativeSubscriptionId == com.sheepskip.app.engine.GkdRuleDocument.LOCAL_ID && it.groupName == rule.groupName) }
+        for (group in sameType.groupBy { Triple(it.nativeSourceKey, it.nativeSubscriptionId, it.groupName) }.values) {
+            val first = group.first()
+            val local = first.nativeSubscriptionId == com.sheepskip.app.engine.GkdRuleDocument.LOCAL_ID
+            if (local) {
+                group.filter { it.id != rule.id && !ruleGroupEnabled(pkg, it, true) }
+                    .forEach { setRuleDisabled(pkg, it.id, true) }
+            } else if (group.none { ruleGroupEnabled(pkg, it, true) }) {
+                if (first.nativeSourceKey == null) setGroupEnabled(pkg, first.groupName, false)
+                else setAuxGroupEnabled(pkg, first.nativeSourceKey, first.groupName, false)
+            }
+        }
+        if (rule.nativeSourceKey == null) setGroupEnabled(pkg, rule.groupName, true)
+        else setAuxGroupEnabled(pkg, rule.nativeSourceKey, rule.groupName, true)
+        setTypeEnabled(pkg, type, true)
+        setAppEnabled(pkg, true) // 用户确认自定义规则同时授权开启此应用；白名单仍独立。
+        setRuleDisabled(pkg, rule.id, false)
+        markGroupTypeInited(pkg, type)
     }
 
     /** 这一类只是内置默认关闭，用户还没有做过显式选择；用于详情页提示。 */
@@ -1550,23 +1876,52 @@ class Settings private constructor(
         isAppEnabled(pkg) && (groupEnabledOverride(pkg, groupName) ?: defaultEnabled)
 
     /** 分组界面与候选准入共用；全局开屏不借应用的其它类别扩大权限。 */
-    internal fun isRuleGroupEnabled(pkg: String, rule: Rule): Boolean {
+    internal fun isRuleGroupEnabled(pkg: String, rule: Rule): Boolean = ruleGroupEnabled(pkg, rule, false)
+
+    internal fun isRuleConfiguredEnabled(rule: Rule): Boolean =
+        !isRuleDisabled(rule.pkg, rule.id) && ruleGroupEnabled(rule.pkg, rule, true)
+
+    private fun ruleGroupEnabled(pkg: String, rule: Rule, ignoreApplication: Boolean): Boolean {
+        // 辅助源按来源命名空间读取组开关，绝不与主订阅同名组共用覆盖集合（多订阅接入 R4）。
+        val auxKey = rule.nativeSourceKey
         if (rule.isUnifiedGlobalSplash) {
+            val groupOverride = if (auxKey != null)
+                auxGroupEnabledOverride(pkg, auxKey, rule.groupName)
+            else groupEnabledOverride(pkg, rule.groupName)
             return canUseBrandFallback(pkg) &&
-                (groupEnabledOverride(pkg, rule.groupName) ?: rule.defaultEnabled ?: true)
+                (groupOverride ?: rule.defaultEnabled ?: true)
         }
-        if (!isAppEnabled(pkg)) return false
+        if (!ignoreApplication && !isAppEnabled(pkg)) return false
         val type = SkipType.normalize(rule.skipType)
         val typeOverride = typeEnabledOverride(pkg, rule.skipType)
         if (typeOverride == false) return false
-        groupEnabledOverride(pkg, rule.groupName)?.let { return it }
+        val groupOverride = if (auxKey != null)
+            auxGroupEnabledOverride(pkg, auxKey, rule.groupName)
+        else groupEnabledOverride(pkg, rule.groupName)
+        // Older versions also wrote enabled_groups when a whole category was turned on.
+        if (rule.requiresDanmuConsent) return groupOverride == true && sp.getBoolean("danmu_opt_in_667_$pkg", false)
+        groupOverride?.let { return it }
+        // 订阅明确默认关闭的组，只有用户逐组开启才能放行，类别开关不能覆盖。
+        if (rule.defaultEnabled == false) return false
+        // 已确认的本机规则不继承订阅分类默认关闭；显式类别/分组关闭仍在上方生效。
+        if (rule.nativeSubscriptionId == com.sheepskip.app.engine.GkdRuleDocument.LOCAL_ID &&
+            rule.source in setOf(com.sheepskip.app.engine.RuleSource.USER, com.sheepskip.app.engine.RuleSource.LEARNED)) return true
+        // 辅助源非开屏类必须逐组授权；开启主源原图等功能不能带起未展示、未选择的辅助功能。
+        // 开屏类（SPLASH）沿用主订阅的默认开口径。
+        if (auxKey != null && type != SkipType.SPLASH.key) return false
         if (rule.skipType.isEmpty()) return rule.defaultEnabled ?: true
+        if (typeOverride == null && type !in globalOnTypeKeys() && type == SkipType.FEATURE.key &&
+            DEFAULT_ON_FEATURE_GROUPS.containsKey(pkg) && rule.defaultEnabled == null) {
+            val target = DEFAULT_ON_FEATURE_GROUPS.getValue(pkg)
+            return rule.nativeSubscriptionId == 667L && auxKey == null &&
+                rule.groupKey == target.first && rule.groupName == target.second
+        }
         return typeOverride
             ?: if (type in globalOnTypeKeys()) true else rule.defaultEnabled ?: isTypeDefaultOn(pkg, type)
     }
 
     /** 显式开关分组，保留旧组名黑名单，并记录覆盖订阅默认关闭的开启选择。 */
-    fun setGroupEnabled(pkg: String, name: String, enabled: Boolean) {
+    fun setGroupEnabled(pkg: String, name: String, enabled: Boolean, individualDanmu: Boolean = false) {
         if (pkg.isEmpty() || name.isEmpty()) return
         val off = disabledGroups(pkg)
         val on = HashSet(sp.getStringSet("enabled_groups_$pkg", emptySet()) ?: emptySet())
@@ -1580,6 +1935,9 @@ class Settings private constructor(
         sp.edit()
             .putStringSet("disabled_groups_$pkg", off)
             .putStringSet("enabled_groups_$pkg", on)
+            .apply {
+                if (name == "功能类-自动[关闭]弹幕") putBoolean("danmu_opt_in_667_$pkg", enabled && individualDanmu)
+            }
             .commit()
         bump()
     }
@@ -1678,6 +2036,11 @@ class Settings private constructor(
         set(v) { sp.edit().putInt("month_count", v).commit(); bump() }
 
     companion object {
+        // Explicit recording consent never survives process death.
+        @Volatile private var recordingActive = false
+        @Volatile private var recordingPackage = ""
+        @Volatile private var recordingSince = 0L
+        @Volatile private var recordingCount = 0
         const val GLOBAL_SPLASH_TYPE = "global_splash"
 
         /**
@@ -1783,6 +2146,17 @@ class Settings private constructor(
             "com.heytap.cloud|global_splash",            // 云服务
             "com.android.stk|global_splash",             // SIM 卡工具包
             "com.oplus.camera|global_splash",            // 相机
+            // 2026-12-15 用户点名：各厂商系统相机、谷歌相机、各厂商相册与谷歌相册默认不跑全局开屏。
+            // 这些界面通常没有开屏广告；取景框/全屏看图节点极少，容易被「自绘开屏」判据误点并弹「翻篇吧」。
+            // 只含系统相机/相册，不含第三方摄像机/水印/监控类；不影响这些应用的专属规则。
+            "com.android.camera|global_splash",          // AOSP / 部分厂商系统相机
+            "com.google.android.camera|global_splash",   // 谷歌相机
+            "com.google.android.GoogleCamera|global_splash", // 谷歌相机（旧包名）
+            "com.sec.android.app.camera|global_splash",  // 三星相机
+            "com.hihonor.camera|global_splash",          // 荣耀相机
+            "com.android.gallery3d|global_splash",       // AOSP 相册
+            "com.miui.gallery|global_splash",            // 小米相册
+            "com.google.android.apps.photos|global_splash", // 谷歌相册
             "com.oplus.aipaper|global_splash",
             "com.oplus.consumerIRApp|global_splash",
             "com.oplus.melody|global_splash",
@@ -1816,7 +2190,12 @@ class Settings private constructor(
             "com.zte.smarthome|global_splash",
             "com.zz.douyin|global_splash",
             "io.github.nuke.oss|global_splash",
-            "me.app.xad|global_splash",
+            "me.app.xad|global_splash",                  // 一指禅
+            "sf.tiaotiaohu.app|global_splash",            // 跳跳虎
+            "com.microfield.dingskip|global_splash",      // 叮小跳
+            "hello.litiaotiao.app|global_splash",         // 李跳跳
+            "li.songe.gkdx|global_splash",                // 同类工具
+            "com.sheepskip.platformprobe|global_splash", // 本机验证工具
             "net.evecom.android.mztapp|global_splash",
             "org.gushiwen.gushiwen|global_splash",
             // 非全局开屏：用户同时关掉的专属开屏/局部广告/分段广告/更新提示
@@ -1902,6 +2281,12 @@ class Settings private constructor(
          * 升 TYPE_DEFAULT_VERSION 到 4：老用户此前全屏广告是默认开，没有记录 = 关；
          * 但有用户显式开过（enabled_types 里有）的仍然生效 —— 尊重用户选择。
          */
+        // 2026-12-19：只默认开启主订阅这两个推广视频组，不开启整个功能类或跳直播/游戏组。
+        private val DEFAULT_ON_FEATURE_GROUPS = mapOf(
+            "com.ss.android.ugc.aweme" to (24 to "功能类-刷到推广视频时[上滑]"),
+            "com.ss.android.ugc.aweme.lite" to (13 to "功能类-刷到推广视频时[上滑]")
+        )
+
         val DEFAULT_ON_TYPES = setOf(
             SkipType.SPLASH.key,
             SkipType.TEEN.key

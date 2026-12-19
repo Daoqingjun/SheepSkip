@@ -197,10 +197,8 @@ object AutomationRuntime {
                     recoveryExhausted = false
                     status.value = Status(connected = true, matching = candidate.canMatch(), message = "自动化已连接")
                     AppState.serviceRunning.value = true
-                    AppState.ruleHits.value = candidate.store.loadRuleHits()
-                    AppState.records.value = candidate.store.loadRecords()
-                    AppState.ruleCount.value = repo.effectiveCount(true, true, true, true, repo.localLearned(), repo.localUser())
-                    AppState.coveredApps.value = repo.coveredApps(repo.localLearned(), repo.localUser())
+                    candidate.store.publishRuleHits()
+                    candidate.store.publishRecords()
                     KeepAliveRuntime.syncGuard()
                     KeepAliveService.restoreConfigured(context)
                     PureCompanionController.reconcileNow(context)
@@ -307,6 +305,10 @@ object AutomationRuntime {
         if (selected) reloadRules() else SkipService.instance?.reloadRules()
     }
 
+    fun refreshManualDelivery() {
+        session?.let { current -> current.refreshManualDelivery() }
+    }
+
     fun reloadRules() {
         session?.let { current -> scope.launch {
             current.repo.reloadLocal()
@@ -325,7 +327,6 @@ object AutomationRuntime {
         @Volatile private var quiet = true
         @Volatile private var maskReady = false
         @Volatile private var screenResetPending = false
-        @Volatile private var launch: Pair<String, Int>? = null
         private var paymentOwner: String? = null
         private var paymentWindow = -1
         @Volatile private var selectedIme = ""
@@ -369,9 +370,9 @@ object AutomationRuntime {
             back = { input { connection.back() } })
         val host = GkdExecutionHost(context, settings, repo,
             allowed = ::canMatch, selectedInputMethod = { selectedIme },
-            actionAllowed = { rule, node ->
-                canMatch() && (!SkipService.isFinancialHost(node.packageName?.toString()) ||
-                    rule.category == RuleCategory.SPLASH && launch == (node.packageName?.toString() to node.windowId))
+            operationAllowed = ::canObserve,
+            actionAllowed = { _, _ ->
+                canMatch() // 支付页由 quiet 统一休眠，其他金融页面与普通应用一致。
             }, completed = { rule, top, result, route, recordSession ->
                 if (result.result && result.action != "none") {
                     val record = SkipRecord(pkg = top.appId, appName = AppNames.get(context, top.appId),
@@ -389,17 +390,16 @@ object AutomationRuntime {
         private val queue = GkdServiceEventQueue<AccessibilityEvent>(64, {
             li.gkd.app.matching.input.MatchEventKey(
                 if (it.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) li.gkd.app.matching.input.MatchEventKind.Content
-                else li.gkd.app.matching.input.MatchEventKind.WindowState, it.packageName?.toString().orEmpty(), it.className?.toString().orEmpty())
+                else li.gkd.app.matching.input.MatchEventKind.WindowState, it.packageName?.toString().orEmpty(), "${it.eventType}:${it.className?.toString().orEmpty()}")
         }, { @Suppress("DEPRECATION") it.recycle() }, post = { handler.post(it) }, consume = { event, current ->
             if (current() && effective && interactive && !settings.silentMode) {
                 val pkg = event.packageName?.toString()
                 val cls = event.className?.toString()
-                if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg != selectedIme) {
+                if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                    (pkg != selectedIme || SkipService.paymentPage(pkg, cls, context.packageName) == SkipService.PaymentPage.SENSITIVE)) {
                     val page = SkipService.paymentPage(pkg, cls, context.packageName)
                     val protect = SkipService.keepPaymentProtection(page, paymentOwner, paymentWindow, pkg, cls,
                         event.windowId, event.isFullScreen, quiet)
-                    launch = if (!protect && page == SkipService.PaymentPage.LAUNCH && pkg != null && event.windowId >= 0)
-                        pkg to event.windowId else null
                     if (page == SkipService.PaymentPage.SENSITIVE) { paymentOwner = pkg; paymentWindow = event.windowId }
                     else if (!protect) { paymentOwner = null; paymentWindow = -1 }
                     val changed = quiet != protect
@@ -411,9 +411,15 @@ object AutomationRuntime {
                             message = if (protect) "支付保护中" else "自动化已连接")
                     }
                 }
-                if (canMatch()) host.event(event, cls?.takeIf { pkg != null && isActivity(pkg, it) })
+                if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED && canObserve()) host.operation(event)
+                else if (canMatch()) host.event(event, cls?.takeIf { pkg != null && isActivity(pkg, it) })
             }
         }, onFailure = { RunLog.w("AUTOMATION ingress: ${it.message}") })
+
+        private fun manualLogging() = settings.runLogEnabled || com.sheepskip.app.data.LogArchives.status.value.active
+        private fun canObserve() = effective && session === this && interactive && maskReady &&
+            !settings.silentMode && (!quiet || manualLogging())
+        fun refreshManualDelivery() { handler.post { if (effective && session === this) updateMask() } }
 
         fun canMatch() = effective && session === this && interactive && maskReady && !quiet && !settings.silentMode &&
             !ScopedServiceController.blocks(context)
@@ -450,7 +456,7 @@ object AutomationRuntime {
             else context.registerReceiver(receiver, filter)
             receiverRegistered = true
             screenChanged("session_start")
-            // A one-shot task metadata read may release ordinary pages; unknown/payment pages stay blocked.
+            // A one-shot task metadata read initializes the payment-page gate without polling.
         }
         fun screenChanged(reason: String) {
             val ticket = screenRevision.incrementAndGet()
@@ -470,7 +476,7 @@ object AutomationRuntime {
                     PureCompanionController.onForegroundChanged(context, null)
                 }
                 handler.removeCallbacks(companionForegroundCheck)
-                launch = null; quiet = true; host.pause(); queue.invalidate()
+                quiet = true; host.pause(); queue.invalidate()
             }
             handler.post {
                 if (!effective || session !== this || ticket != screenRevision.get()) return@post
@@ -484,9 +490,8 @@ object AutomationRuntime {
                         if (revision == companionRevision.get())
                             PureCompanionController.onForegroundChanged(context, top?.packageName)
                     }
-                    // Financial/unknown pages stay protected; native host still confirms root/window identity.
-                    if (top != null && SkipService.paymentPage(top.packageName, top.className, context.packageName) == SkipService.PaymentPage.ORDINARY)
-                        quiet = false
+                    // Only an identified payment page sleeps; native host still confirms root/window identity.
+                    if (top != null) quiet = SkipService.paymentPage(top.packageName, top.className, context.packageName) == SkipService.PaymentPage.SENSITIVE
                     interactive = true
                 }
                 if (ticket != screenRevision.get()) return@post
@@ -504,9 +509,10 @@ object AutomationRuntime {
         private fun updateMask() {
             val mask = when {
                 !interactive || !effective -> 0
-                quiet -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                quiet && !manualLogging() -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 else -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOWS_CHANGED or
-                    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+                    AccessibilityEvent.TYPE_VIEW_CLICKED
             }
             maskReady = false
             runCatching { connection.setEventMask(mask); maskReady = true }.onFailure {
@@ -527,11 +533,10 @@ object AutomationRuntime {
                 handler.post(companionForegroundCheck)
             }
             // Close the physical-action gate on reception, before a queued query can dispatch.
-            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && event.packageName?.toString() != selectedIme) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 val page = SkipService.paymentPage(event.packageName?.toString(), event.className?.toString(), context.packageName)
-                if (page == SkipService.PaymentPage.SENSITIVE || page == SkipService.PaymentPage.UNKNOWN_FINANCIAL) {
+                if (page == SkipService.PaymentPage.SENSITIVE) {
                     quiet = true
-                    launch = null
                     host.pause()
                 }
             }

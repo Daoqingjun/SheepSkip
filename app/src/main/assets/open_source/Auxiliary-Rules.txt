@@ -1,0 +1,119 @@
+辅助订阅规则来源与许可
+
+规则数据由各自的权利人授权。应用及 GKD 引擎的许可证不自动适用于订阅规则。
+
+CKy 固定补充规则 · CKylinMC · ISC（package.json 声明）
+https://github.com/CKylinMC/gkd-rule-extras
+5506 的已有规则保留为固定离线补充，不再提供订阅更新入口。尚需核实声明对规则数据的适用范围。
+
+ISC 标准范本（版权信息待核实）：
+Copyright <year> <owner>
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+梦念逍遥 · MengNianxiaoyao · MIT
+https://github.com/MengNianxiaoyao/gkd-subscription
+
+梦念逍遥仓库在 package.json 中标注了许可类型，未附独立 LICENSE。下方附 SPDX 标准范本供查阅，版权年份和权利人均保留为占位符。分发前请核实版权信息和条款对具体规则数据的适用范围。
+
+甘霖 · ganlinte · MIT
+https://github.com/ganlinte/GKD-subscription
+
+Adpro · Adpro-Team · SATA 2.0
+https://github.com/Adpro-Team/GKD_subscription
+感谢 Adpro 提供订阅规则。请依照下方 SATA 2.0 条款先为项目点 Star、+1 或点赞，再向作者致谢。
+
+甘霖和 Adpro 的 LICENSE 原文附后。
+
+以下来源尚未核实再分发许可，部分上游对传播有限制。仅列出来源不代表已获授权。未取得许可前请勿随安装包或以其他方式分发其规则。
+
+火山虾 · https://github.com/VolcanoSAhrimp/gkd-rule
+少年阿鲲 · https://github.com/Lin-arm/gkd-Rules
+AIsouler · https://github.com/AIsouler/GKD_subscription
+
+—— 梦念逍遥 · MIT 标准范本 ——
+https://spdx.org/licenses/MIT.html
+
+MIT License
+
+Copyright (c) <year> <copyright holders>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+—— 甘霖 · LICENSE ——
+
+MIT License
+
+Copyright (c) 2024 ganlinte
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+—— Adpro · LICENSE ——
+
+            The Star And Thank Author License (SATA)
+                    Version 2.0, April 2021
+
+Copyright © 2024 Adpro(adpro_qwq@qq.com)
+
+Project Url: https://github.com/Adpro-Team/GKD_subscription
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+And wait, the most important, you should star/+1/like the project(s) in project url
+section above first, and then thank the author(s) in Copyright section.
+
+Here are some suggested ways:
+
+ - Email the authors a thank-you letter, and make friends with him/her/them.
+ - Report bugs or issues.
+ - Tell friends what a wonderful project this is.
+ - And, sure, you can just express thanks in your mind without telling the world.
+
+Contributors of this project by forking have the option to add his/her name and
+forked project url at copyright and project url sections, but shall not delete
+or modify anything else in these two sections.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

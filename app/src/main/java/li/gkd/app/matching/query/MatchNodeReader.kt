@@ -37,7 +37,10 @@ class MatchNodeReadUnavailable(val reason: MatchNodeReadFailure, cause: Throwabl
 }
 
 /** Only platform reads outlive cancellation, never selector evaluation or cache updates. */
-class MatchNodeReader(private val diagnostics: MatchDiagnostics? = null) : AutoCloseable {
+class MatchNodeReader(
+    private val diagnostics: MatchDiagnostics? = null,
+    private val observedThread: Thread? = null,
+) : AutoCloseable {
     // Keep identities even when workers were created before diagnostic recording began.
     private val threads = CopyOnWriteArrayList<Thread>()
     // Queued and running reads share the same admission limit.
@@ -238,7 +241,9 @@ class MatchNodeReader(private val diagnostics: MatchDiagnostics? = null) : AutoC
             terminating = executor.isTerminating,
             terminated = executor.isTerminated,
             threads =
-                threads.map { thread ->
+                // The existing failure-only sampler also observes the host callback thread.
+                // Never query nodes, acquire host locks or start a watchdog here.
+                (threads.toList() + listOfNotNull(observedThread)).distinct().map { thread ->
                     MatchNodeThreadSnapshot(
                         // Keep getId() for Android versions without Thread.threadId().
                         id = @Suppress("DEPRECATION") thread.id,

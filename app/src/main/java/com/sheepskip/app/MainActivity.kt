@@ -21,8 +21,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.History
@@ -54,6 +52,9 @@ import com.sheepskip.app.engine.RuleSource
 import com.sheepskip.app.engine.ActionKind
 import com.sheepskip.app.ui.LsAlertDialog
 import com.sheepskip.app.ui.FloatingNavBar
+import com.sheepskip.app.ui.theme.LocalNavHeight
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import com.sheepskip.app.ui.LSGradientBackdrop
 import com.sheepskip.app.ui.LocalHazeState
 import com.sheepskip.app.ui.NavTab
@@ -76,27 +77,24 @@ import com.sheepskip.app.ui.pages.AiRuleAssistantPage
 import com.sheepskip.app.ui.pages.ReleaseNotesPage
 import com.sheepskip.app.ui.theme.SheepSkipTheme
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.height
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import dev.chrisbanes.haze.HazeInput
-import dev.chrisbanes.haze.blur.HazeBlurStyle
-import dev.chrisbanes.haze.blur.hazeBlur
-import androidx.compose.ui.graphics.Brush
 import dev.chrisbanes.haze.hazeSource
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.foundation.rememberScrollState
+import com.sheepskip.app.ui.CollapsingTitle
 import androidx.compose.foundation.shape.RoundedCornerShape
 
 private val keepAliveDispatcher = Dispatchers.IO.limitedParallelism(1)
 
 class MainActivity : ComponentActivity() {
+    private var foregroundUpdateJob: kotlinx.coroutines.Job? = null
     private fun syncKeepAlive() {
         val context = applicationContext
         // Re-read the preference on the serial worker so an older resume cannot win over a toggle.
@@ -168,9 +166,11 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             kotlinx.coroutines.delay(80)
             withContext(Dispatchers.IO) {
-                if (AppsListHolder.base.isNotEmpty()) return@withContext
-                AppsListHolder.scanning = true
+                if (!AppsListHolder.scanLock.tryLock()) return@withContext
                 try {
+                    if (AppsListHolder.base.isNotEmpty()) return@withContext
+                    val packageRevision = AppsListHolder.packageRevision
+                    AppsListHolder.scanning = true
                     val base = scanAppBases(applicationContext) { quick ->
                         /*
                          * 扫描过程中的中间结果：可能是「上回的缓存」（已带图标），
@@ -179,9 +179,8 @@ class MainActivity : ComponentActivity() {
                          * 回调在 IO 线程，这里只写状态，不碰 UI。
                          */
                         if (AppsListHolder.data.isEmpty()) {
-                            AppsListHolder.base = quick
+                            // 预览不是已核验的扫描结果；预热取消时下一个页面仍须完成扫描。
                             AppsListHolder.data = toAppEntries(quick, settings, repo)
-                            AppsListHolder.stamp = appListStamp()
                         }
                     }
                     AppsListHolder.base = base
@@ -193,6 +192,7 @@ class MainActivity : ComponentActivity() {
                     val (stamp, list) = buildAppEntries(applicationContext, settings, repo, base)
                     AppsListHolder.data = list
                     AppsListHolder.stamp = stamp
+                    AppsListHolder.scannedRevision = packageRevision
                     /*
                      * 把全部图标预热进内存 LRU（详见 AppIconCache.prewarmAll）。
                      *
@@ -207,6 +207,7 @@ class MainActivity : ComponentActivity() {
                     AppIconCache.prewarmAll(applicationContext)
                 } finally {
                     AppsListHolder.scanning = false
+                    AppsListHolder.scanLock.unlock()
                 }
             }
         }
@@ -230,7 +231,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        AppState.mainActivityVisibility.started(this)
+    }
+
+    override fun onStop() {
+        AppState.mainActivityVisibility.stopped(this)
+        super.onStop()
+    }
+
     override fun onPause() {
+        foregroundUpdateJob?.cancel()
+        foregroundUpdateJob = null
         (application as? SkipApp)?.uiForeground = false
         /*
          * 这里原来会调 setSelfExcluded(false)，把监听范围从「除自己外全部应用」
@@ -261,6 +274,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun readDirectMarkDestination(intent: Intent?) {
+        intent?.getLongExtra("open_learning_snapshot", 0L)?.takeIf { it > 0 }?.let { savedAt ->
+            com.sheepskip.app.engine.LearningSnapshotStore.openSnapshot.value = savedAt
+            intent.removeExtra("open_learning_snapshot")
+        }
         val app = intent?.getStringExtra("direct_mark_app") ?: return
         val draft = intent.getStringExtra("direct_mark_draft") ?: return
         if (runCatching { com.sheepskip.app.ai.AiRecording(app).validate() }.isSuccess &&
@@ -272,6 +289,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        foregroundUpdateJob?.cancel()
+        foregroundUpdateJob = lifecycleScope.launch {
+            try {
+                (application as SkipApp).settingsReady.await()
+                // settingsReady 可能已完成；onResume 返回后才会分发 RESUMED。
+                lifecycle.currentStateFlow.first { it == androidx.lifecycle.Lifecycle.State.RESUMED }
+                com.sheepskip.app.engine.ForegroundUpdateChecks.onForeground(applicationContext)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                com.sheepskip.app.data.RunLog.i("UPDATE foreground probe failed ${error.javaClass.simpleName}")
+            }
+        }
         KeepAliveRuntime.check("activity_resume")
         val t0 = android.os.SystemClock.elapsedRealtime()
         (application as? SkipApp)?.uiForeground = true
@@ -321,6 +351,24 @@ private fun MainScreen(
     }
 }
 
+internal fun subpageTransition(forward: Boolean): androidx.compose.animation.ContentTransform =
+    if (forward) {
+        ((slideInHorizontally { it } + fadeIn()) togetherWith
+            (fadeOut() + slideOutHorizontally { -it / 10 })).apply { targetContentZIndex = 1f }
+    } else {
+        (fadeIn() + slideInHorizontally { -it / 10 }) togetherWith
+            (slideOutHorizontally { it } + fadeOut())
+    }
+
+// 同一 Activity 可连续收到不同快照。进出动画各自持有自己的副本编号。
+internal data class MainDestination(
+    val detail: AppEntry?,
+    val splashLabels: Boolean,
+    val extraPage: Int,
+    val snapshotAt: Long?,
+    val manualPkg: String? = null
+)
+
 /**
  * 主界面内容。
  *
@@ -345,16 +393,11 @@ private fun MainScreenContent(
      * 单独注册一份：内容 → contentHaze，只有顶部玻璃条读它。
      */
     val contentHaze = rememberHazeState()
-    /*
-     * 顶部玻璃的可见度（2026-11-20 第四版）。
-     *
-     * 静态玻璃条即使只做模糊，静止时也会因为「模糊到透明区域」比背景略深，
-     * 上沿/下沿各留一道淡淡的色差 —— 用户仍然说「割裂」。
-     * 所以让它**跟着滚动淡入**：停在顶部时 alpha=0（完全看不见，绝对无缝），
-     * 往下滑 120px 内渐显到 1（内容滑到玻璃下被糊掉）。
-     * 用嵌套滚动累计位移，不新增定时器、静止零开销。
-     */
-    var glassProgress by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    // 与页面共用真实滚动状态，切回标签、返回二级页或程序定位时不丢失玻璃进度。
+    val homeScroll = rememberScrollState()
+    val settingsScroll = rememberScrollState()
+    val rulesList = rememberLazyListState()
+    val recordsList = rememberLazyListState()
     /*
      * 模糊总闸（2026-11-20，修「从其他应用切回卡 2 秒」）。
      *
@@ -395,19 +438,41 @@ private fun MainScreenContent(
     val blurOn = settings.glassBlur
 
     var tab by rememberSaveable { mutableStateOf(0) }
+    var showCustom by rememberSaveable { mutableStateOf(false) }
+    var showLearning by rememberSaveable { mutableStateOf(false) }
+    var snapshotAt by rememberSaveable { mutableStateOf<Long?>(null) }
+    val learningList = rememberLazyListState()
+    val snapshotList = remember { com.sheepskip.app.ui.pages.SnapshotListState() }
+    var showSources by rememberSaveable { mutableStateOf(false) }
     var showSplashLabels by rememberSaveable { mutableStateOf(false) }
     var showCompanionScope by rememberSaveable { mutableStateOf(false) }
     var showScopedService by rememberSaveable { mutableStateOf(false) }
+    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
+    var showHomeFaq by rememberSaveable { mutableStateOf(false) }
     var statementKind by rememberSaveable { mutableStateOf<String?>(null) }
     var settingsNestedPage by remember { mutableStateOf(false) }
     var showAiAssistant by rememberSaveable { mutableStateOf(false) }
     val directMarkDestination by com.sheepskip.app.ai.DirectMarkNavigation.destination.collectAsState()
     LaunchedEffect(directMarkDestination) { if (directMarkDestination != null) showAiAssistant = true }
     var showReleaseNotes by rememberSaveable { mutableStateOf(false) }
-    // 页面切换时重置顶部玻璃进度，避免把旧页面的滚动状态带到新页面。
-    LaunchedEffect(tab, showSplashLabels, showReleaseNotes, showAiAssistant, showCompanionScope, showScopedService, statementKind) { glassProgress = 0f }
     var detailApp by remember { mutableStateOf<AppEntry?>(null) }
     var addRulePkg by remember { mutableStateOf<String?>(null) }
+    val reviewLearning = LearningControlOverlay.reviewBatch
+    val openSnapshot by com.sheepskip.app.engine.LearningSnapshotStore.openSnapshot.collectAsState()
+    LaunchedEffect(reviewLearning, openSnapshot) {
+        if (reviewLearning != null || openSnapshot != null) {
+            addRulePkg = null; detailApp = null; statementKind = null
+            showScopedService = false; showDiagnostics = false; showHomeFaq = false
+            showCompanionScope = false; showAiAssistant = false; showSplashLabels = false; showSources = false; showCustom = false
+            showReleaseNotes = false; settingsNestedPage = false
+            tab = 2
+            showLearning = true
+            if (openSnapshot != null) {
+                snapshotAt = openSnapshot
+                com.sheepskip.app.engine.LearningSnapshotStore.openSnapshot.value = null
+            } else snapshotAt = null
+        }
+    }
     /*
      * 应用列表的滚动位置与搜索词, 放在这一层存。
      *
@@ -445,15 +510,21 @@ private fun MainScreenContent(
      * 这里按层补上返回栈：对话框 → 二级页 → 首页 tab → 交给系统退出。
      */
     androidx.activity.compose.BackHandler(
-        enabled = addRulePkg != null || detailApp != null || showSplashLabels || showReleaseNotes || showAiAssistant || showCompanionScope || showScopedService || statementKind != null || tab != 0
+        enabled = showLearning || addRulePkg != null || detailApp != null || showCustom || showSources || showSplashLabels || showReleaseNotes || showAiAssistant || showCompanionScope || showScopedService || showDiagnostics || showHomeFaq || statementKind != null || tab != 0
     ) {
         when {
+            snapshotAt != null -> snapshotAt = null
             addRulePkg != null -> addRulePkg = null
             detailApp != null -> detailApp = null
             statementKind != null -> statementKind = null
             showScopedService -> showScopedService = false
+            showDiagnostics -> showDiagnostics = false
+            showHomeFaq -> showHomeFaq = false
             showCompanionScope -> showCompanionScope = false
             showAiAssistant -> showAiAssistant = false
+            showLearning -> showLearning = false
+            showCustom -> showCustom = false
+            showSources -> showSources = false
             showSplashLabels -> showSplashLabels = false
             showReleaseNotes -> showReleaseNotes = false
             else -> tab = 0
@@ -461,30 +532,17 @@ private fun MainScreenContent(
     }
     val rulesLoaded by AppState.rulesLoaded.collectAsState()
 
-    fun refreshCounts() {
-        val learned = store.loadLearnedRules()
-        val user = store.loadUserRules()
-        AppState.learnedRules.value = learned
-        AppState.userRules.value = user
-        AppState.ruleCount.value = repo.effectiveCount(
-            settings.gkdSplash, settings.gkdPopup, settings.gkdInapp, settings.lttEnabled,
-            learned, user
-        )
-        AppState.coveredApps.value = repo.coveredApps(learned, user)
-    }
+    fun refreshCounts() = store.publishLocalRules()
 
     LaunchedEffect(rulesLoaded) {
         if (rulesLoaded) {
             // 初始加载全是磁盘 IO（规则文件 + 记录 JSON），一次性挪 IO 线程（2026-11-22）
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 refreshCounts()
-                AppState.ruleHits.value = store.loadRuleHits()
-                AppState.records.value = store.loadRecords()
-                AppState.pendingLearns.value = store.loadPending()
+                store.publishRuleHits()
+                store.publishRecords()
+                store.publishPending()
             }
-            AppState.todayCount.value = settings.todayCount
-            AppState.monthCount.value = settings.monthCount
-            AppState.totalCount.value = settings.totalCount
         }
     }
 
@@ -496,11 +554,13 @@ private fun MainScreenContent(
      * 这里只处理「规则库晚于扫描就绪」的情况 —— 那时列表已经有名字和图标，
      * 但类型角标是空的，补一遍就完整了。纯 HashMap 查询，一两帧的事。
      */
-    LaunchedEffect(rulesLoaded, AppsListHolder.base.size) {
-        if (!rulesLoaded) return@LaunchedEffect
+    LaunchedEffect(rulesLoaded, AppsListHolder.base, AppsListHolder.scanning) {
+        if (!rulesLoaded || AppsListHolder.scanning) return@LaunchedEffect
         val base = AppsListHolder.base
-        if (base.isEmpty()) return@LaunchedEffect
+        if (base.isEmpty() || (AppsListHolder.data.isNotEmpty() &&
+                AppsListHolder.stamp == appListStamp(repo.typeRevision.value))) return@LaunchedEffect
         val (stamp, list) = buildAppEntries(preloadCtx, settings, repo, base)
+        if (base !== AppsListHolder.base || stamp != appListStamp(repo.typeRevision.value)) return@LaunchedEffect
         /*
          * 只有类型角标真的变了才替换列表。
          * 145 个新 AppEntry 实例会让 LazyColumn 把可见行全部重组一遍，
@@ -514,37 +574,42 @@ private fun MainScreenContent(
         AppsListHolder.stamp = stamp
     }
 
-    /*
-     * 回到前台时刷新统计。
-     *
-     * 这里原来每 2 秒无条件跑一次 refreshCounts(): 读两个规则文件并解析 JSON、
-     * 再遍历全部规则算条数、建一张应用集合。全在主线程, 每 2 秒一次,
-     * 正好撞在列表滚动上 —— 这就是「滑动发涩、偶尔一顿」的直接来源。
-     * 现在轮询只读两个整数, 规则真有增删时才重算。
-     */
-    LaunchedEffect(Unit) {
-        while (true) {
-            kotlinx.coroutines.delay(2000)
-            AppState.todayCount.value = settings.todayCount
-            AppState.monthCount.value = settings.monthCount
-            AppState.totalCount.value = settings.totalCount
-            /*
-             * 记录列表**不在这里重载**（2026-11-22 黑屏定案）。
-             *
-             * 原来这里每 2 秒跑一次 store.loadRecords() + 整表替换 AppState.records：
-             * 磁盘 IO + JSON 解析 + 整个列表 StateFlow 换引用 → 首页最近跳过整块重组，
-             * 毛玻璃层跟着重建 RenderEffect → GPU 打满 → 首帧画不出（黑屏复现）。
-             * 而服务侧 handleSkip 早就做了增量推送：保存记录后直接
-             * `AppState.records.value = list`（新记录在头部），根本不需要轮询重载。
-             * 这里只同步三个计数字段就够了 —— 它们是纯整数赋值，不触发列表重组。
-             * 记录页自己进入时会 loadRecords()，也不依赖这里的整表刷新。
-             */
-            if (AppState.ruleDirty.value) {
-                AppState.ruleDirty.value = false
-                // refreshCounts 读规则文件并遍历全规则（磁盘 + CPU），也挪 IO 线程
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    refreshCounts()
+    // 服务已推送跳过事件；前台仅在恢复、计数重置或日期切换时校准，不定时重读列表。
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(owner, settings, store) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            fun syncCounts() {
+                val period = settings.periodCounts(System.currentTimeMillis())
+                AppState.todayCount.value = period.today
+                AppState.monthCount.value = period.month
+                AppState.totalCount.value = settings.totalCount
+            }
+            val prefs = preloadCtx.getSharedPreferences("sheepskip_settings", 0)
+            val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                when (key) {
+                    null, "today_count", "month_count", "total_count", "stat_date", "stat_month" -> syncCounts()
                 }
+            }
+            val clock = object : android.content.BroadcastReceiver() {
+                override fun onReceive(c: android.content.Context, intent: Intent) = syncCounts()
+            }
+            val filter = android.content.IntentFilter(Intent.ACTION_DATE_CHANGED).apply {
+                addAction(Intent.ACTION_TIME_CHANGED)
+                addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            }
+            androidx.core.content.ContextCompat.registerReceiver(preloadCtx, clock, filter,
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+            prefs.registerOnSharedPreferenceChangeListener(listener)
+            try {
+                syncCounts()
+                AppState.ruleDirty.collect { dirty ->
+                    if (dirty) withContext(Dispatchers.IO) {
+                        if (AppState.ruleDirty.compareAndSet(true, false)) refreshCounts()
+                    }
+                }
+            } finally {
+                prefs.unregisterOnSharedPreferenceChangeListener(listener)
+                preloadCtx.unregisterReceiver(clock)
             }
         }
     }
@@ -560,7 +625,11 @@ private fun MainScreenContent(
      * 2.0：这一层现在是**渐变背景**（而不是纯色），底部导航也换成毛玻璃 ——
      * 胶囊能透出背景的光斑，层次比实色胶囊好得多。
      */
+    val navDensity = LocalDensity.current
+    var navHeightPx by remember { mutableIntStateOf(0) }
+    val navHeight = if (navHeightPx == 0) 96.dp else with(navDensity) { navHeightPx.toDp() }
     androidx.compose.runtime.CompositionLocalProvider(
+        LocalNavHeight provides navHeight,
         com.sheepskip.app.ui.LocalBlurEnabled provides blurOn
     ) {
     Box(
@@ -574,52 +643,40 @@ private fun MainScreenContent(
          * 这一层是 2.0 所有玻璃效果的底 —— 没有它，毛玻璃抓到的
          * 只是一块纯色，模糊出来还是纯色，看不出玻璃感。
          */
+        // 应用页在搜索框下方注册同一个正文源，避免把输入框本身采样进顶栏。
+        val appsTab = tab == 1
         Box(
             /*
              * 不再 .statusBarsPadding()：内容要能滚进状态栏区域
              * （2026-11-20 用户反馈「顶部和状态栏截断很割裂」）。
              * 各页面自己用 WindowInsets.statusBars 把标题让下来，
              * 顶部的玻璃条负责模糊穿过去的内容。
-             *
-             * nestedScroll 只旁听滚动位移，用来驱动玻璃条的淡入淡出 ——
-             * 返回 Offset.Zero，不消费任何滚动，各页面的滚动行为不受影响。
              */
             Modifier
                 .fillMaxSize()
-                .hazeSource(contentHaze)
-                .background(MaterialTheme.colorScheme.background)
-                .nestedScroll(object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
-                    override fun onPreScroll(
-                        available: androidx.compose.ui.geometry.Offset,
-                        source: androidx.compose.ui.input.nestedscroll.NestedScrollSource
-                    ): androidx.compose.ui.geometry.Offset {
-                        // available.y < 0 = 内容上滑（往下浏览）→ 进度增加
-                        glassProgress = (glassProgress - available.y / 380f).coerceIn(0f, 1f)
-                        return androidx.compose.ui.geometry.Offset.Zero
-                    }
-                }),
+                .then(if (appsTab) Modifier else Modifier.hazeSource(contentHaze))
+                .background(MaterialTheme.colorScheme.background),
             contentAlignment = Alignment.TopCenter
         ) {
             // 内容采样必须包含不透明的渐变底：搜索结果短时不能让导航模糊透明空白。
-            LSGradientBackdrop(hazeState = hazeState)
+            if (!appsTab) LSGradientBackdrop(hazeState = hazeState)
             // 与设置 → 常见问题一致：子页从右侧进出，母页向左退 1/10；不单独移动图标。
             val tabStateHolder = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
             AnimatedContent(
-                targetState = Triple(detailApp, showSplashLabels, if (statementKind == "privacy") 5 else if (statementKind == "testing") 6 else if (statementKind != null) 7 else if (showScopedService) 4 else if (showCompanionScope) 3 else if (showAiAssistant) 2 else if (showReleaseNotes) 1 else 0),
+                targetState = MainDestination(detailApp, showSplashLabels,
+                    extraPage = if (showHomeFaq) 9 else if (showDiagnostics) 8 else if (statementKind == "privacy") 5 else if (statementKind == "testing") 6 else if (statementKind != null) 7 else if (showScopedService) 4 else if (showCompanionScope) 3 else if (showAiAssistant) 2 else if (showReleaseNotes) 1 else if (showSources) 10 else if (showCustom) 11 else if (snapshotAt != null) 13 else if (showLearning) 12 else 0,
+                    snapshotAt = snapshotAt, manualPkg = addRulePkg),
                 transitionSpec = {
-                    if (targetState.first != null || targetState.second || targetState.third != 0) {
-                        ((slideInHorizontally { it } + fadeIn()) togetherWith
-                            (fadeOut() + slideOutHorizontally { -it / 10 })).apply {
-                            targetContentZIndex = 1f
-                        }
-                    } else {
-                        (fadeIn() + slideInHorizontally { -it / 10 }) togetherWith
-                            (slideOutHorizontally { it } + fadeOut())
-                    }
+                    subpageTransition((targetState.manualPkg != null || targetState.detail != null || targetState.splashLabels || targetState.extraPage != 0) &&
+                        !(initialState.manualPkg != null && targetState.manualPkg == null) &&
+                        !(initialState.extraPage == 13 && targetState.extraPage == 12))
                 },
                 modifier = Modifier.fillMaxSize()
-            ) { (detail, splashLabels, extraPage) ->
-                if (detail != null) {
+            ) { (detail, splashLabels, extraPage, savedAt, manualPkg) ->
+                if (manualPkg != null) {
+                    com.sheepskip.app.ui.pages.AddRulePage(manualPkg, detail?.name ?: manualPkg, settings, store, repo,
+                        isCurrent = addRulePkg == manualPkg, onBack = { addRulePkg = null })
+                } else if (detail != null) {
                     AppDetailPage(
                         pkg = detail.pkg,
                         appName = detail.name,
@@ -628,12 +685,35 @@ private fun MainScreenContent(
                         onBack = { detailApp = null },
                         onAddRule = { addRulePkg = it }
                     )
+                } else if (extraPage == 13) {
+                    if (savedAt != null) com.sheepskip.app.ui.pages.SnapshotLearningPage(
+                        settings, store, savedAt, isCurrent = snapshotAt == savedAt,
+                        onBack = { if (snapshotAt == savedAt) snapshotAt = null }, onSaved = saved@{
+                            if (snapshotAt != savedAt) return@saved
+                            snapshotAt = null
+                            LearningControlOverlay.reviewBatch = null
+                            showLearning = false
+                            showCustom = true
+                        })
+                } else if (extraPage == 12) {
+                    RulesPage(settings, repo, store, learningList,
+                        onOpenSplashLabels = {}, onOpenSources = {}, onOpenCustom = {}, onOpenAiAssistant = {},
+                        onOpenSnapshot = { snapshotAt = it }, snapshotList = snapshotList,
+                        learningPage = true, onBack = { showLearning = false; LearningControlOverlay.reviewBatch = null })
+                } else if (extraPage == 11) {
+                    com.sheepskip.app.ui.pages.CustomRulesPage(settings, repo, store, showCustom) { showCustom = false }
+                } else if (extraPage == 10) {
+                    com.sheepskip.app.ui.pages.SourcesPage(settings) { showSources = false }
                 } else if (splashLabels) {
                     SplashLabelsPage(
                         settings = settings,
                         isCurrent = showSplashLabels,
                         onBack = { showSplashLabels = false }
                     )
+                } else if (extraPage == 9) {
+                    com.sheepskip.app.ui.pages.FaqPage(onBack = { showHomeFaq = false })
+                } else if (extraPage == 8) {
+                    com.sheepskip.app.ui.pages.DiagnosticsPage(settings, showDiagnostics, onBack = { showDiagnostics = false })
                 } else if (extraPage in 5..7) {
                     com.sheepskip.app.ui.pages.StatementPage(when (extraPage) { 5 -> "privacy"; 6 -> "testing"; else -> "open_source" }, statementKind != null,
                         onBack = { statementKind = null })
@@ -651,43 +731,50 @@ private fun MainScreenContent(
                             AppState.learnedRules.value = learned
                             AppState.userRules.value = user
                             com.sheepskip.app.priv.AutomationRuntime.reloadCurrentRules()
-                            AppState.ruleCount.value = repo.effectiveCount(settings.gkdSplash, settings.gkdPopup,
-                                settings.gkdInapp, settings.lttEnabled, learned, user)
-                            AppState.coveredApps.value = repo.coveredApps(learned, user)
                         }, onBack = { showAiAssistant = false })
                 } else if (extraPage == 1) {
                     ReleaseNotesPage(onBack = { showReleaseNotes = false })
                 } else {
                     tabStateHolder.SaveableStateProvider("tab$tab") {
                         when (tab) {
-                            0 -> HomePage(settings, hazeState)
+                            0 -> HomePage(settings, hazeState, homeScroll, onOpenFaq = { showHomeFaq = true })
                             1 -> AppsPage(
                                 settings, repo,
                                 onOpenDetail = { detailApp = it },
                                 listState = appsListState,
                                 query = appsQuery,
                                 onQueryChange = { appsQuery = it },
-                                holder = appsHolder
+                                holder = appsHolder,
+                                title = tabs[tab].label,
+                                contentHaze = contentHaze,
+                                backdropHaze = hazeState
                             )
                             2 -> RulesPage(
-                                settings, repo, store,
+                                settings, repo, store, rulesList,
+                                onOpenCustom = { showCustom = true },
+                                onOpenSources = { showSources = true },
                                 onOpenSplashLabels = { showSplashLabels = true },
-                                onOpenAiAssistant = { showAiAssistant = true }
+                                onOpenAiAssistant = { showAiAssistant = true },
+                                onOpenLearning = { showLearning = true }
                             )
-                            3 -> RecordsPage(settings, store)
-                            else -> AboutPage(settings, onForegroundServiceChange = onForegroundServiceChange,
+                            3 -> RecordsPage(settings, store, recordsList)
+                            else -> AboutPage(settings, settingsScroll, onForegroundServiceChange = onForegroundServiceChange,
                                 onOpenReleaseNotes = { showReleaseNotes = true },
                                 onOpenCompanionScope = { showCompanionScope = true },
                                 onOpenScopedService = { showScopedService = true },
                                 onOpenStatement = { statementKind = it },
-                                onNestedPageChange = { settingsNestedPage = it })
+                                onNestedPageChange = { settingsNestedPage = it },
+                                onOpenDiagnostics = { showDiagnostics = true })
                         }
                     }
                 }
             }
         }
 
-        if (detailApp == null && !showSplashLabels && !showReleaseNotes && !showAiAssistant && !showCompanionScope && !showScopedService && statementKind == null && !settingsNestedPage) {
+        val mainPage = addRulePkg == null && !showLearning && detailApp == null && !showCustom && !showSources && !showSplashLabels && !showReleaseNotes && !showAiAssistant &&
+            !showCompanionScope && !showScopedService && !showDiagnostics && !showHomeFaq &&
+            statementKind == null && !settingsNestedPage
+        if (mainPage) {
             FloatingNavBar(
                 tabs = tabs,
                 current = tab,
@@ -700,190 +787,21 @@ private fun MainScreenContent(
                 hazeState = contentHaze,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .onSizeChanged { navHeightPx = it.height }
                     .navigationBarsPadding()
             )
         }
 
-        /*
-         * 顶部状态栏玻璃层（2026-11-20 用户反馈「顶部直接和状态栏截断，比较割裂」）。
-         *
-         * 起因：内容是 statusBarsPadding 的 —— 从状态栏下沿才开始，滚动到顶部就「被裁掉」，
-         * 上沿是一条硬边。C17 的做法是状态栏那一带本身是一层玻璃：
-         * 底色半透 + 背景模糊，内容从它下面滑过，边界是渐隐的。
-         *
-         * 这里补一层与之等高的玻璃条（抓整屏背景做模糊），并在下沿加一道极淡的亮线，
-         * 视觉上「页面从玻璃顶下展开」，而不是「内容撞到状态栏被剪断」。
-         * 状态栏图标由系统绘制在这层之上，不受影响。
-         */
-        val statusInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-        if (statusInset > 0.dp) {
-            /*
-             * 顶部玻璃条（2026-11-22 重做，对齐「顶部和悬浮岛同一种材质」）。
-             *
-             * 三个问题一起修：
-             *  1) 半径原来是 20dp、浮岛 16dp → 颗粒感不同，并排看是两种玻璃。统一 16dp。
-             *  2) 原来是「纯模糊 + 矩形区域」，下缘是**一条硬切线**（模糊到这里突然没有）。
-             *     现在用 Haze 的 mask 做垂直遮罩：上 72% 全强度，最后 28% 渐隐到透明，
-             *     模糊自然淡出，不再有切边。
-             *  3) 填充也用同一套垂直渐变（glassFill → 透明），否则填充自身又会形成一条边。
-             *     再加一条上缘亮线（0.95 → 0.05）当作玻璃边缘的反光。
-             *
-             * 注意：这条不能像浮岛那样用 blurEnabled 关模糊 —— 它的 alpha 就是由
-             * glassProgress 驱动的，关掉等于让它在唯一可见的时候没有模糊。
-             */
-            val cs = com.sheepskip.app.ui.theme.ls
-            val barStyle = remember {
-                HazeBlurStyle {
-                    blurRadius(16.dp)
-                    noiseFactor(0f)
-                    mask(
-                        Brush.verticalGradient(
-                            0.00f to Color.Black,
-                            0.72f to Color.Black,
-                            1.00f to Color.Transparent
-                        )
-                    )
-                }
+        if (mainPage && !appsTab) {
+            val scroll = when (tab) {
+                0 -> homeScroll
+                2 -> rulesList
+                3 -> recordsList
+                else -> settingsScroll
             }
-            /*
-             * 玻璃区高度 = 状态栏 + 44dp（2026-11-20 用户要求「模糊可以超出状态栏、
-             * 够到标题栏，沉浸感更好」）。44dp 在 560dpi 上约 154px，正好盖住
-             * 页头标题那一行 —— 内容下滑时标题也会被糊掉，顶部是一整片毛玻璃，
-             * 而不是「状态栏一小条 + 下面清晰」。
-             *
-             * 同时**去掉白色遮罩**：之前那层 10% 白让状态栏一带比标题区更白，
-             * 下沿就是一条横向色带 —— 用户看到的「割裂」正是它。纯模糊时，
-             * 初始态模糊的是同色背景（等于没变），滚动时糊开的是内容本身，
-             * 上下天然同色，无边界。
-             */
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(statusInset + com.sheepskip.app.ui.theme.LsSpace.statusGlass)
-                    .graphicsLayer { alpha = glassProgress }
-                    .then(
-                        if (blurOn) Modifier
-                            .hazeBlur(input = HazeInput.Sources(contentHaze), style = barStyle)
-                            /*
-                             * 只保留模糊 + 渐变填充，**不加描边/高光**（2026-11-22 用户：
-                             * 「顶部不需要特地加上下缘高光，夜间模式时会显眼，不和谐」）。
-                             *
-                             * 玻璃边缘的亮线在浅色下好看，但深色主题里 1.5dp 白色描边
-                             * 会成为屏幕上最亮的一条线，比内容还抢眼。顶部这段本来就靠
-                             * mask 渐隐收口，不需要额外用描边去"框"它。
-                             */
-                            .background(
-                                Brush.verticalGradient(
-                                    0.00f to cs.glassFill.copy(alpha = cs.glassFill.alpha * 0.96f),
-                                    0.72f to cs.glassFill.copy(alpha = cs.glassFill.alpha * 0.58f),
-                                    /* 末档必须归零：留 0.14 会在下缘留一层薄色，看起来就是一条分割线 */
-                                    1.00f to cs.glassFill.copy(alpha = 0.00f)
-                                )
-                            )
-                        else Modifier
-                    )
-            )
+            CollapsingTitle(if (tab == 0) "羊跳跳" else tabs[tab].label, scroll, contentHaze)
         }
     }
     }  // CompositionLocalProvider(LocalBlurEnabled)
 
-    // 为指定应用添加自定义规则
-    val pkg = addRulePkg
-    if (pkg != null) {
-        var trigger by remember { mutableStateOf("") }
-        var action by remember { mutableStateOf("") }
-        LsAlertDialog(
-            onDismissRequest = { addRulePkg = null },
-            title = { Text("为该应用添加规则", fontSize = 18.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                Column {
-                    Text("触发文案 (出现什么时动手)", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.padding(4.dp))
-                    OutlinedTextField(
-                        shape = RoundedCornerShape(14.dp),
-                        /*
-                         * 描边用品牌绿（2026-11-21 用户要求「描边是发光的，而不是灰色」）：
-                         * 未聚焦时淡绿，聚焦时实绿；底色仍是卡片白。
-                         */
-                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = com.sheepskip.app.ui.theme.ls.accent,
-                            unfocusedBorderColor = com.sheepskip.app.ui.theme.ls.accent.copy(alpha = 0.35f),
-                            focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            cursorColor = com.sheepskip.app.ui.theme.ls.accent
-                        ),
-                        value = trigger,
-                        onValueChange = { trigger = it },
-                        placeholder = { Text("如：青少年模式", fontSize = 13.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.padding(6.dp))
-                    Text("点击什么 (留空则点触发文案本身)", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.padding(4.dp))
-                    OutlinedTextField(
-                        shape = RoundedCornerShape(14.dp),
-                        /*
-                         * 描边用品牌绿（2026-11-21 用户要求「描边是发光的，而不是灰色」）：
-                         * 未聚焦时淡绿，聚焦时实绿；底色仍是卡片白。
-                         */
-                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = com.sheepskip.app.ui.theme.ls.accent,
-                            unfocusedBorderColor = com.sheepskip.app.ui.theme.ls.accent.copy(alpha = 0.35f),
-                            focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            cursorColor = com.sheepskip.app.ui.theme.ls.accent
-                        ),
-                        value = action,
-                        onValueChange = { action = it },
-                        placeholder = { Text("如：我知道了", fontSize = 13.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp),
-                    onClick = save@{
-                        if (trigger.isNotBlank()) {
-                            val rule = Rule(
-                                id = "user:$pkg:${System.currentTimeMillis()}",
-                                source = RuleSource.USER,
-                                category = RuleCategory.POPUP,
-                                pkg = pkg,
-                                matchSelector = "[text*=\"${trigger.replace("\"", "\\\"")}\"]",
-                                actionKind = ActionKind.CLICK,
-                                actionSelector = if (action.isNotBlank() && action != trigger)
-                                    "[text*=\"${action.replace("\"", "\\\"")}\"]" else null,
-                                appName = detailApp?.name ?: pkg,
-                                note = "手动添加"
-                            )
-                            rule.compile()
-                            if (!rule.valid) {
-                                android.widget.Toast.makeText(preloadCtx, "规则无效，未保存", android.widget.Toast.LENGTH_SHORT).show()
-                                return@save
-                            }
-                            try {
-                                store.upsertUserRule(rule)
-                            } catch (e: Exception) {
-                                com.sheepskip.app.data.RunLog.w("MANUAL_RULE save failed pkg=$pkg", e)
-                                android.widget.Toast.makeText(preloadCtx, "保存规则失败，请重试", android.widget.Toast.LENGTH_SHORT).show()
-                                return@save
-                            }
-                            repo.reloadLocal()
-                            refreshCounts()
-                            com.sheepskip.app.priv.AutomationRuntime.reloadCurrentRules()
-                        }
-                        addRulePkg = null
-                    },
-                    enabled = trigger.isNotBlank()
-                ) { Text("保存", color = MaterialTheme.colorScheme.primary) }
-            },
-            dismissButton = {
-                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = { addRulePkg = null }) {
-                    Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-        )
-    }
 }

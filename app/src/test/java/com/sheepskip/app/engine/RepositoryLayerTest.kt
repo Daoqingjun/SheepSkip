@@ -9,6 +9,53 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RepositoryLayerTest {
+    @Test fun inventoryCountsDefinitionsNotBranchesAndKeepsSourceBoundaries() {
+        val raw = """{id:12,name:'source',version:1,apps:[{id:'app.a',groups:{key:3,name:'group',rules:[
+            {key:5,anyMatches:['[text="a"]','[text="b"]']},
+            {matches:'[text="a"]',action:'clickNode'}, {matches:'[text="a"]',action:'clickCenter'}
+        ]}}],globalGroups:[{key:3,name:'global',rules:[{key:5,anyMatches:['[text="a"]','[text="b"]']}]}]}"""
+        val loaded = GkdNativeLoader.load(raw)
+        assertEquals(6, loaded.ruleCount)
+        assertEquals(4, loaded.logicalCount())
+        val rules = loaded.byApp.getValue("app.a")
+        val first = rules.first()
+        val main = rules + loaded.global + first.copy(nativeSubscriptionId = 22L) +
+            first.copy(nativeRuleIndex = 8, groupName = "renamed") + first.copy(pkg = "ignored").also { it.valid = false }
+        val aux = listOf("aux:a", "aux:b").map { first.copy(nativeSourceKey = it) }
+        val local = listOf(RuleSource.USER, RuleSource.LEARNED).map {
+            first.copy(nativeSubscriptionId = null, nativeRuleIndex = null, source = it, pkg = "app.b")
+        }
+        val result = RuleInventory.count(main.asSequence(), aux.asSequence(), local.asSequence())
+        assertEquals(RuleInventory(5, 2, 2, 1, mapOf("app.a" to 6, "app.b" to 2)), result)
+        assertEquals(result.total, result.byApp.values.sum() + result.global)
+    }
+
+    @Test fun bundledDamaiSurvivesBrandFilteringAsItsOriginalCoordinateRule() {
+        val raw = java.io.File("src/main/assets/gkd.json5").readText()
+        val loaded = GkdNativeLoader.load(raw)
+        val brand = kotlinx.serialization.json.Json.parseToJsonElement(
+            java.io.File("src/main/assets/rules_brand.json").readText()) as kotlinx.serialization.json.JsonObject
+        val metadata = brand.getValue("_sheepskip") as kotlinx.serialization.json.JsonObject
+        val disabled = (metadata.getValue("disabledRuleIds") as kotlinx.serialization.json.JsonArray)
+            .mapTo(hashSetOf()) { (it as kotlinx.serialization.json.JsonPrimitive).content }
+        val remaining = loaded.byApp.values.flatten().filterNot { RuleRepository.isBrandDisabled(disabled, it.pkg, it) }
+        val damai = remaining.filter { it.pkg == "cn.damai" && it.groupName == "开屏广告" }.single()
+        assertEquals("gkd:cn.damai:0:0:0", damai.id)
+        assertEquals("[vid=\"homepage_advert_pb\"]", damai.matchSelector)
+        val sourceGroup = loaded.subscription.apps.single { it.id == "cn.damai" }.groups.single { it.key == 0 }
+        assertEquals("clickCenter", sourceGroup.rules.single().action)
+        assertEquals(1, sourceGroup.actionMaximum)
+        val runtime = li.gkd.app.rule.RuleRuntime(now = { 10_000L })
+        fun catalog(on: Boolean) = GkdExecutionCatalog(listOf(loaded.subscription), remaining, runtime,
+            { null }, { _, model -> on && model.id == damai.id })
+        val enabled = catalog(true)
+        val selected = enabled.summary("cn.damai").appIdToRules.getValue("cn.damai").single()
+        assertEquals(damai.id, enabled.identities[selected]?.id)
+        assertTrue(catalog(false).summary("cn.damai").appIdToRules["cn.damai"].isNullOrEmpty())
+        assertTrue("Unrelated subscription deny must remain", "gkd:com.xunmeng.pinduoduo:2:0:0" in disabled)
+        assertFalse(remaining.any { it.id == "gkd:com.xunmeng.pinduoduo:2:0:0" })
+    }
+
     @Test fun systemDefaultWhitelistUsesCachedPackageFlagsAndTheSameGlobalScopeAsCandidates() {
         val source = java.io.File("src/main/java/com/sheepskip/app/engine/RuleRepository.kt").readText()
         val policy = source.substringAfter("fun isDefaultWhitelistedSystemApp(")
@@ -157,6 +204,123 @@ class RepositoryLayerTest {
         assertTrue(GkdNativeLoader.parseCategoriesHeader("").isEmpty())
     }
 
+    @Test fun renamedGroupIsReplacedOnceInCacheModelsAndExecutionWhileSameNameOtherKeySurvives() {
+        val old = GkdNativeLoader.load(subscription(667, 1, """
+            {key:17,name:'旧名',rules:'[text="old"]'},
+            {key:18,name:'新名',rules:'[text="other"]'}"""))
+        val fresh = GkdNativeLoader.load(subscription(667, 2,
+            """{key:17,name:'新名',rules:'[text="new"]'}"""))
+        val base = old.byApp.getValue("test.app")
+        for (models in listOf(base.toMutableList(), cacheRoundTrip(base))) {
+            repeat(2) { RuleRepository.mergeSubscriptionRules(models, fresh.byApp.getValue("test.app"), emptySet()) }
+            assertEquals(listOf(18, 17), models.map { it.groupKey })
+            val graph = GkdExecutionCatalog(listOf(old.subscription, fresh.subscription), models,
+                li.gkd.app.rule.RuleRuntime(now = { 10000L }), { null }, { _, _ -> true })
+            val summary = graph.summary("test.app")
+            assertEquals(2, summary.appIdToGroups.getValue("test.app").size)
+            assertEquals(setOf(17, 18), summary.appIdToRules.getValue("test.app").map { graph.identities.getValue(it).groupKey }.toSet())
+            assertFalse(models.any { it.matchSelector.contains("old") })
+        }
+    }
+
+    @Test fun replacedGroupDoesNotHideAnAuxiliaryTargetOrResurrectAnEmptyGroup() {
+        val old = GkdNativeLoader.load(subscription(667, 1, """{key:3,name:'old',rules:'[text="old"]'}"""))
+        val fresh = GkdNativeLoader.load(subscription(667, 2, """{key:3,name:'new',rules:[]}"""))
+        val aux = GkdNativeLoader.load(subscription(11, 1, """{key:8,name:'extra',rules:'[text="old"]'}"""))
+        val inputs = listOf(old, fresh).map { RuleRepository.SourceSubscription("main", it.subscription) }
+        val resolved = RuleRepository.resolvedSources(inputs).single().subscription
+        assertEquals("new", resolved.apps.single().groups.single().name)
+        val coverage = AuxCoverage().apply { add(resolved) }
+        assertEquals(1, coverage.differences(aux.subscription).apps.size)
+        val models = old.byApp.getValue("test.app")
+        RuleRepository.mergeSubscriptionRules(models, emptyList(), emptySet(), 667L, fresh.subscription.apps.single().groups)
+        assertTrue(models.isEmpty())
+    }
+
+    @Test fun ignoredDuplicateKeysCannotHideAuxiliaryRules() {
+        val raw = GkdNativeLoader.load(subscription(667, 1, """
+            {key:3,name:'primary',rules:[{key:2,matches:'[text="a"]'},{key:2,matches:'[text="b"]'}]},
+            {key:3,name:'shadow',rules:'[text="c"]'}"""))
+        val aux = GkdNativeLoader.load(subscription(1, 1, """
+            {key:8,name:'extra',rules:[{matches:'[text="a"]'},{matches:'[text="b"]'},{matches:'[text="c"]'}]}"""))
+        val sources = RuleRepository.resolvedSources(listOf(RuleRepository.SourceSubscription("main", raw.subscription)))
+        assertEquals("primary", sources.single().subscription.apps.single().groups.single().name)
+        val result = AuxCoverage().apply { add(sources.single().subscription) }.differences(aux.subscription)
+        assertEquals(listOf("[text=\"b\"]", "[text=\"c\"]"), result.apps.single().groups.single().rules.map { it.matches!!.last() })
+    }
+
+    @Test fun filteringFirstAuxiliaryRuleDoesNotPromoteADuplicateKey() {
+        val main = GkdNativeLoader.load(subscription(667, 1, """{key:3,name:'main',rules:'[text="a"]'}"""))
+        val aux = GkdNativeLoader.load(subscription(12, 1, """
+            {key:1,name:'extra',rules:[{key:9,matches:'[text="a"]'},{key:9,matches:'[text="b"]'}]},
+            {key:1,name:'shadow',rules:'[text="c"]'}"""))
+        val filtered = AuxCoverage().apply { add(main.subscription) }.differences(aux.subscription)
+        assertTrue(filtered.apps.isEmpty())
+    }
+
+    @Test fun globalExclusionsPreserveAlternativeQuotaAndGlobalFlags() {
+        val globals = GkdNativeLoader.load("""{id:1,name:'G',version:1,globalGroups:[
+            {key:3,name:'开屏广告',rules:[{anyMatches:['[text="a"]','[text="b"]']}]}]}""").global
+        val changed = globals.map { it.withGlobalExclusions(setOf("app.a")) }
+        assertEquals(2, changed.size)
+        assertTrue(changed.all { it.isGlobal && it.nativeGlobalExcludedApps == setOf("app.a") })
+        assertEquals(globals.first().isGlobalSplash, changed.first().isGlobalSplash)
+        changed.first().actionCount = 1
+        assertEquals(1, changed.last().actionCount)
+        assertSame(changed.first(), changed.first().withGlobalExclusions(setOf("app.a")))
+    }
+
+    @Test fun incrementalUpdatesUseFirstNonemptyAppAndFirstGroupLikeNativeParser() {
+        val old = subscription(667, 1, """{key:2,name:'retained',rules:'[text="r"]'}""")
+        val fresh = """{id:667,name:'next',version:2,apps:[{id:'test.app',groups:[]},
+            {id:'test.app',groups:[{key:1,name:'first',rules:'[text="a"]'},{key:1,name:'shadow',rules:'[text="b"]'}]},
+            {id:'test.app',groups:{key:3,name:'ignored',rules:'[text="c"]'}}]}"""
+        val merged = SubscriptionClient.mergeAuxIncremental(old, fresh, 667)
+        val actual = GkdNativeLoader.load(merged.text).byApp.getValue("test.app")
+        assertEquals(listOf("first", "retained"), actual.map { it.groupName })
+        assertEquals(merged.text, SubscriptionClient.mergeAuxIncremental(merged.text, fresh, 667).text)
+    }
+
+    @Test fun numericKeysNeverReplaceUnrelatedSourcesOrBrandModels() {
+        val base = rule("old", "原组", 7).copy(nativeSubscriptionId = 667L)
+        val brand = rule("brand", "新组", 7).copy(nativeSubscriptionId = GkdRuleDocument.BUILTIN_ID)
+        val next = rule("new", "新组", 7).copy(nativeSubscriptionId = 668L)
+        val models = mutableListOf(base, brand)
+        RuleRepository.mergeSubscriptionRules(models, listOf(next), setOf(brand.id))
+        assertEquals(listOf(base, brand, next), models)
+    }
+
+    @Test fun omittedAppsAndSingletonGroupsSurviveRepeatedMainAndAuxUpdates() {
+        val old = """{id:1,name:'old',version:1,apps:[
+            {id:'a',groups:{key:1,name:'A',rules:'[text="a"]'}},
+            {id:'b',groups:[{key:1,name:'B',rules:'[text="b"]'}]}]}"""
+        val fresh = """{id:1,name:'new',version:2,apps:[
+            {id:'a',groups:{key:2,name:'C',rules:'[text="c"]'}}]}"""
+        withSubscriptionFile { file ->
+            file.writeText(old)
+            repeat(2) {
+                val result = SubscriptionClient.mergeIncremental(file, fresh)
+                val parsed = GkdNativeLoader.load(result.text)
+                assertEquals(setOf("a", "b"), parsed.byApp.keys)
+                assertEquals(listOf(2, 1), parsed.byApp.getValue("a").map { it.groupKey })
+                assertEquals(3, parsed.ruleCount)
+                assertEquals(result.text, SubscriptionClient.mergeAuxIncremental(file.readText(), fresh, 1).text)
+                file.writeText(result.text)
+            }
+        }
+    }
+
+    @Test fun globalOnlyUpdateRetainsAppsButUsesNewGlobalDefinitions() {
+        withSubscriptionFile { file ->
+            file.writeText(subscription(1, 1, """{key:1,name:'app',rules:'[text="a"]'}"""))
+            val fresh = """{id:1,name:'new',version:2,globalGroups:[{key:2,name:'G',rules:[{matches:'[text="g"]'}]}]}"""
+            val merged = GkdNativeLoader.load(SubscriptionClient.mergeIncremental(file, fresh).text)
+            assertEquals(1, merged.byApp.size)
+            assertEquals("G", merged.global.single().groupName)
+            assertEquals(2, merged.version)
+        }
+    }
+
     @Test fun sameSubscriptionKeepsExistingGroupKeyIncrementalPolicy() {
         withSubscriptionFile { file ->
             file.writeText(subscription(1, 1, """
@@ -253,15 +417,191 @@ class RepositoryLayerTest {
         val cold = source.substringAfter("val tBrand =").substringBefore("private fun loadDynamicLayers")
         assertTrue(cold.indexOf("RuleCache.write(") in 0 until cold.indexOf("loadDynamicLayers()"))
         val dynamic = source.substringAfter("private fun loadDynamicLayers()").substringBefore("/** 优先读本地")
-        assertTrue(dynamic.indexOf("loadSubscriptionLayer()") < dynamic.indexOf("applyDisabledRuleIds()"))
+        assertTrue(dynamic.indexOf("loadSubscriptionLayer(") in 0 until dynamic.indexOf("applyDisabledRuleIds()"))
         assertTrue(dynamic.indexOf("applyDisabledRuleIds()") < dynamic.indexOf("loadLocalLayer()"))
         val brandFilter = source.substringAfter("private fun applyDisabledRuleIds()").substringBefore("private fun readLocalRules()")
         assertFalse(brandFilter.contains("userDisabled"))
         assertFalse(brandFilter.contains("isDisabledFor("))
         val client = java.io.File("src/main/java/com/sheepskip/app/engine/SubscriptionClient.kt").readText()
-        assertTrue(client.contains("val merged = if (old != null"))
-        val update = client.substringAfter("val merged = if (old != null").substringBefore("settings.subUpdatedAt")
-        assertTrue(update.indexOf("writeAtomically(") in 0 until update.indexOf("settings.subId"))
+        val update = client.substringAfter("fun refreshOne(").substringBefore("settings.subUpdatedAt")
+        assertTrue(update.indexOf("commitMain(") in 0 until update.indexOf("settings.subId"))
+    }
+
+    @Test fun historyRestoresBundledUpgradeOnceAfterSwitchInExecutionCatalog() {
+        val base = GkdNativeLoader.load(subscription(667, 665, """
+            {key:1,name:'同名',rules:'[text="obsolete"]'},
+            {key:2,name:'随包',rules:'[text="baseline"]'}""")).subscription
+        val file = directory.root.resolve("gkd_subscription.json5")
+        val bundled = SubscriptionClient.Identity(667, 665)
+        SubscriptionClient.commitMain(file, subscription(667, 670, """
+            {key:1,name:'同名',rules:{anyMatches:['[text="shared"]','[text="update"]']}}"""), bundled)
+        SubscriptionClient.commitMain(file, subscription(900, 10,
+            """{key:1,name:'同名',rules:'[text="shared"]'}"""), bundled)
+        val current = GkdNativeLoader.load(file.readText())
+        val archived = GkdNativeLoader.load(SubscriptionClient.historyFile(file, 667).readText()).subscription
+        val coverage = AuxCoverage().apply { add(current.subscription) }
+        val history = RuleRepository.bundledHistory(base, archived, coverage)
+        assertEquals(670, history.version)
+        assertEquals("gkd:test.app:1:0:1", history.byApp.getValue("test.app").single { it.groupKey == 1 }.legacyDisableId)
+        val sources = listOf(RuleRepository.SourceSubscription("main", current.subscription),
+            RuleRepository.SourceSubscription("main", history.subscription, true))
+        val models = current.byApp.getValue("test.app") + history.byApp.getValue("test.app")
+        val graph = GkdExecutionCatalog(RuleRepository.resolvedSources(sources), models,
+            li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null }, { _, _ -> true })
+        val executed = graph.summary("test.app").appIdToRules.getValue("test.app").map { graph.identities.getValue(it) }
+        assertEquals(listOf("[text=\"shared\"]", "[text=\"baseline\"]", "[text=\"update\"]"), executed.map { it.matchSelector })
+        assertEquals(3, executed.toSet().size)
+        coverage.add(history.subscription)
+        assertEquals(0, RuleRepository.bundledHistory(base, archived, coverage).ruleCount)
+    }
+
+    @Test fun historyRetainsOriginalNegativeGroupAliasAndRepeatedBranchPositions() {
+        val current = GkdNativeLoader.load(subscription(901, 1, """{key:1,name:'new',rules:'A'}"""))
+        val old = GkdNativeLoader.load(subscription(900, 1, """
+            {key:-1,name:'fallback',rules:{anyMatches:['A','B','B']}},
+            {key:0,name:'explicit',rules:'A'}"""))
+        val rules = AuxCoverage().apply { add(current.subscription) }.history(old.subscription).byApp.getValue("test.app")
+        assertEquals(listOf("history:900:gkd:test.app:-1:0:1", "history:900:gkd:test.app:-1:0:2"), rules.map { it.id })
+        assertTrue(RuleRepository.isBrandDisabled(setOf("gkd:test.app:0:0:1"), "test.app", rules.first()))
+        assertFalse(RuleRepository.isBrandDisabled(setOf("gkd:test.app:0:0:1"), "test.app", rules.last()))
+        rules.first().actionCount = 1
+        assertEquals(1, rules.last().actionCount)
+    }
+
+    @Test fun historyKeepsDistinctTargetsAndOriginalBranchIdsInExecutionCatalog() {
+        val current = GkdNativeLoader.load(subscription(901, 1,
+            """{key:1,name:'同名',rules:[{matches:'[text="a"]'}]}"""))
+        val old = GkdNativeLoader.load(subscription(900, 2, """
+            {key:1,name:'同名',rules:[{matches:'[text="a"]'},
+                {anyMatches:['[text="a"]','[text="b"]'],activityIds:['.One']},
+                {anyMatches:['[text="a"]','[text="b"]'],activityIds:['.Two']}]},
+            {key:3,name:'另一个名字',rules:'[text="a"]'}"""))
+        val coverage = AuxCoverage().apply { add(current.subscription) }
+        val history = coverage.history(old.subscription)
+        val rules = history.byApp.getValue("test.app")
+        assertEquals(listOf("gkd:test.app:1:1:1", "gkd:test.app:1:2:1"), rules.map { it.legacyDisableId })
+        assertEquals(listOf(0, 1), rules.map { it.nativeRuleIndex })
+        assertEquals(2, rules.toSet().size)
+        val sources = listOf(RuleRepository.SourceSubscription("main", current.subscription),
+            RuleRepository.SourceSubscription("main", history.subscription, historical = true))
+        val models = current.byApp.getValue("test.app") + rules
+        fun selected(deny: Set<String>): List<String> {
+            val catalog = GkdExecutionCatalog(RuleRepository.resolvedSources(sources), models,
+                li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null },
+                { pkg, model -> !RuleRepository.isBrandDisabled(deny, pkg, model) })
+            return catalog.summary("test.app").appIdToRules.getValue("test.app").map { catalog.identities.getValue(it).id }
+        }
+        assertEquals(models.map { it.id }, selected(emptySet()))
+        assertEquals(listOf(models.first().id, rules.last().id), selected(setOf("test.app|gkd:test.app:1:1:*")))
+        coverage.add(history.subscription)
+        assertEquals(0, coverage.history(old.subscription).ruleCount)
+    }
+
+    @Test fun historyDoesNotDropDisjointGlobalScopesOrBroadenAnExcludedApp() {
+        fun source(id: Int, pkg: String) = GkdNativeLoader.load("""{id:$id,name:'g',version:1,globalGroups:[
+            {key:1,name:'全局',matchAnyApp:false,apps:[{id:'$pkg',activityIds:['.Home']}],rules:[{matches:'[text="x"]'}]}]}""")
+        val active = source(901, "one.app")
+        val index = AuxCoverage().apply { add(active.subscription) }
+        assertEquals(0, index.history(source(900, "one.app").subscription).ruleCount)
+        val other = index.history(source(900, "two.app").subscription)
+        assertEquals(1, other.global.size)
+        val old = GkdNativeLoader.load("""{id:902,name:'old',version:1,
+            apps:[{id:'test.app',groups:{key:2,name:'专属',rules:'[text="a"]'}}],globalGroups:[
+            {key:9,name:'开屏广告',disableIfAppGroupMatch:'专属',apps:[{id:'test.app',activityIds:['.Home']}],
+             rules:[{matches:'[text="close"]'}]}]}""")
+        index.add(GkdNativeLoader.load(subscription(901, 2, """{key:2,name:'新',rules:'[text="a"]'}""")).subscription)
+        val diff = index.history(old.subscription)
+        assertTrue(diff.byApp.isEmpty())
+        assertEquals(setOf("test.app"), diff.global.single().nativeGlobalExcludedApps)
+        assertEquals(old.subscription.globalGroups.single().apps, diff.subscription.globalGroups.single().apps)
+        val graph = GkdExecutionCatalog(listOf(RuleRepository.SourceSubscription("main", diff.subscription, true)),
+            diff.global, li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null }, { _, _ -> true })
+        assertFalse(graph.summary("test.app").globalRules.single().matchActivity("test.app", "test.app.Home"))
+    }
+
+    @Test fun historyWithdrawsBrokenGlobalChainsWithoutRemovingUnrelatedBranches() {
+        fun raw(id: Int, groups: String) = GkdNativeLoader.load("""{id:$id,name:'g',version:1,globalGroups:[$groups]}""").subscription
+        val index = AuxCoverage().apply { add(raw(901, """{key:1,name:'A',rules:[{matches:'A'}]}""")) }
+        val old = raw(900, """{key:1,name:'B',rules:[{key:1,matches:'A'},{key:2,matches:'B',preKeys:[1]},
+            {key:3,matches:'C',actionCdKey:2},{key:4,matches:'D',actionMaximumKey:3}]},
+            {key:2,name:'C',scopeKeys:[1],rules:[{preKeys:[4],matches:'E'}]},
+            {key:3,name:'D',rules:[{anyMatches:['A','F']}]}""")
+        val kept = index.history(old).global.single()
+        assertEquals("F", kept.matchSelector)
+        assertEquals("gkd:global:3:0:1", kept.legacyDisableId)
+        assertTrue(kept.isGlobal)
+    }
+
+    @Test fun sameSourceGlobalGroupsMergeByKeyAndStayIdempotent() {
+        val old = """{id:900,name:'g',version:1,globalGroups:[{key:1,name:'old',rules:[{matches:'A'}]},
+            {key:2,name:'retained',apps:[{id:'test.app',enable:false}],rules:[{matches:'B'}]}]}"""
+        val next = """{id:900,name:'g',version:2,globalGroups:[{key:1,name:'new',rules:[{matches:'C'}]}]}"""
+        val merged = SubscriptionClient.mergeAuxIncremental(old, next, 900)
+        val models = GkdNativeLoader.load(merged.text).global
+        assertEquals(listOf("C", "B"), models.map { it.matchSelector })
+        assertTrue("test.app" in models.last().disabledApps)
+        assertEquals(merged.text, SubscriptionClient.mergeAuxIncremental(merged.text, next, 900).text)
+    }
+
+    @get:org.junit.Rule val directory = org.junit.rules.TemporaryFolder()
+
+    @Test fun switchesRestoreOwnBaseWithoutDowngradeAndCanReturnToBundle() {
+        val file = directory.root.resolve("gkd_subscription.json5")
+        val bundled = SubscriptionClient.Identity(667, 665)
+        fun commit(id: Int, version: Int, key: Int) = SubscriptionClient.commitMain(file, subscription(id, version,
+            """{key:$key,name:'group$key',rules:'[text="$id-$key"]'}"""), bundled)
+        fun keys() = GkdNativeLoader.load(file.readText()).byApp.getValue("test.app").map { it.groupKey }.sorted()
+        commit(900, 10, 1)
+        commit(901, 1, 2)
+        assertEquals(listOf(2), keys())
+        assertEquals(11, commit(900, 11, 3).version)
+        assertEquals(listOf(1, 3), keys())
+        repeat(2) {
+            commit(902, 2, 4)
+            assertEquals(1, commit(901, 1, 2).version)
+            assertEquals(listOf(2), keys())
+            assertEquals(11, commit(900, 9, 5).version)
+            assertEquals(listOf(1, 3), keys())
+        }
+        val result = commit(667, 664, 6)
+        assertTrue(result.updated)
+        assertEquals(665, result.version)
+        assertFalse(file.exists())
+        directory.root.resolve("gkd_subscription_900.json5.tmp").writeText("interrupted")
+        assertEquals(listOf(900L, 901L, 902L), SubscriptionClient.historyFiles(file).map { it.first }.sorted())
+        assertFalse(commit(667, 665, 6).updated)
+        assertEquals(11, commit(900, 10, 1).version)
+        assertEquals(listOf(1, 3), keys())
+    }
+
+    @Test fun badHistoryOrFailedCommitNeverReplacesActiveFile() {
+        val file = directory.root.resolve("gkd_subscription.json5")
+        val group = """{key:1,name:'popup',rules:'[text="close"]'}"""
+        val original = subscription(900, 2, group)
+        file.writeText(original)
+        val wrong = SubscriptionClient.historyFile(file, 901)
+        wrong.writeText(original)
+        fun reject(id: Int) {
+            assertTrue(runCatching { SubscriptionClient.commitMain(file, subscription(id, 1, group), null) }.isFailure)
+            assertEquals(original, file.readText())
+        }
+        reject(901)
+        wrong.writeText("{")
+        reject(901)
+        val blocked = directory.newFolder("gkd_subscription_900.json5.tmp")
+        blocked.resolve("keep").writeText("blocked")
+        reject(902)
+    }
+
+    @Test fun interruptionAfterArchiveLeavesOneUsableActiveCopy() {
+        val file = directory.root.resolve("gkd_subscription.json5")
+        val group = """{key:1,name:'popup',rules:'[text="close"]'}"""
+        val original = subscription(900, 2, group)
+        file.writeText(original)
+        directory.newFolder("${file.name}.tmp").resolve("keep").writeText("blocked")
+        assertTrue(runCatching { SubscriptionClient.commitMain(file, subscription(901, 1, group), null) }.isFailure)
+        assertEquals(original, file.readText())
+        assertEquals(original, SubscriptionClient.historyFile(file, 900).readText())
     }
 
     private fun subscription(id: Int, version: Int, groups: String) =

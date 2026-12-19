@@ -105,6 +105,54 @@ class LiveQueryCompatibilityTest {
         excludeSelector = targetExcluded, actionSelector = action, matchRoot = matchRoot,
     )
 
+    @Test fun recordedPlainAndroidResourceIdUsesExactIdNotUnresolvableVid() {
+        val pkg = "com.tencent.mm"
+        val candidate = com.sheepskip.app.data.LearnCandidate(pkg, "微信",
+            "$pkg.plugin.brandservice.ui.timeline.preload.ui.TmplWebViewMMUI", null,
+            "feedbackHotClick", "feedbackHotClick", null, "android.widget.TextView",
+            intArrayOf(37,663,188,748), null, 0, 1797590687950L,
+            strategy = LearnStrategy.AUTO, skipType = SkipType.SEGMENT_AD.key, step = 1, batch = 1797590672672L)
+        val learned = LearnedRuleFactory.create(candidate)
+        assertTrue(learned.matchSelector.startsWith("[id=\"feedbackHotClick\"]"))
+        val root = Node("root", pkg = pkg, clickable = false)
+        val menu = root.add(Node("feedback-menu", id = "feedbackHotClick", pkg = pkg, cls = "android.widget.TextView"))
+        root.add(Node("qualified-sibling", id = "$pkg:id/feedbackHotClick", pkg = pkg, cls = "android.widget.TextView"))
+        val result = queryLiveRuleTargets(learned, OwnedLiveNodeAdapter(root, Backend(), pkg, 7))
+        assertEquals(listOf(menu), result.targets.map { it.source })
+        assertFalse(learned.matchSelector.contains("[vid=\"feedbackHotClick\"]"))
+    }
+
+    @Test fun maimaiSplashOnlyTargetsVisibleSkipButtonByExactId() {
+        val pkg = "com.taou.maimai"
+        val loaded = GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
+        val rule = loaded.byApp.getValue(pkg).single { it.groupKey == 1001 }
+        assertEquals(RuleCategory.SPLASH, rule.category)
+        assertEquals(listOf("$pkg.MainActivity"), rule.activityIds?.toList())
+        assertTrue(rule.fastQuery)
+        assertTrue(rule.matchSelector.contains("[visibleToUser=true]"))
+        val root = Node("root", pkg = pkg, clickable = false)
+        root.add(Node("other", pkg = pkg, text = "跳过", id = "$pkg:id/skipBtnNormalExtra"))
+        fun hits() = queryLiveRuleTargets(rule, OwnedLiveNodeAdapter(root, Backend(), pkg, 7)).targets.map { it.source }
+        assertTrue(hits().isEmpty())
+        val skip = root.add(Node("skip", pkg = pkg, id = "$pkg:id/skipBtnNormal"))
+        assertEquals(listOf(skip), hits())
+    }
+
+    @Test fun oneSplashMatchesOnlyRemainingCountdownText() {
+        val pkg = "com.hihanhan.one.rt45"
+        val loaded = GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
+        val rule = loaded.byApp.getValue(pkg).single { it.groupKey == 1001 }
+        assertEquals(RuleCategory.SPLASH, rule.category)
+        assertEquals(ActionKind.CLICK, rule.actionKind)
+        fun hits(label: String): Boolean {
+            val root = Node("root", pkg = pkg, clickable = false)
+            root.add(Node("timer", text = label, pkg = pkg, clickable = false))
+            return queryLiveRuleTargets(rule, OwnedLiveNodeAdapter(root, Backend(), pkg, 7)).targets.isNotEmpty()
+        }
+        for (text in listOf("剩余03s", "剩余5s", "剩余 03 S", "剩余3秒")) assertTrue(text, hits(text))
+        for (text in listOf("剩余30分钟", "剩余次数3", "剩余流量", "广告剩余3秒")) assertFalse(text, hits(text))
+    }
+
     @Test fun bundledGlobalSplashFindsCountedSkipWithoutAnAdLayerAndHonorsExclusions() {
         val pkg = "com.chinamobile.mcloud"
         val loaded = GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
@@ -239,7 +287,9 @@ class LiveQueryCompatibilityTest {
             desc = "未选中,原图,复选框"))
         bar.add(Node("label", pkg = pkg, id = "$pkg:id/km9", cls = "android.widget.TextView", text = "原图"))
         val photo = root.add(Node("photo", pkg = pkg, desc = "未选中,图片,复选框"))
-        fun hits() = rules.flatMap { queryLiveRuleTargets(it, OwnedLiveNodeAdapter(root, Backend(), pkg, 7)).targets }
+        fun hits() = rules.filter {
+            NativeRuleRuntime.appActivityEligible(pkg, "$pkg.plugin.gallery.ui.AlbumPreviewUI", it.activityIds, it.excludeActivityIds)
+        }.flatMap { queryLiveRuleTargets(it, OwnedLiveNodeAdapter(root, Backend(), pkg, 7)).targets }
         assertTrue(hits().any { it.source === toggle })
         assertTrue(hits().none { it.source === photo })
         toggle.desc = "已选中,原图,复选框"
@@ -253,6 +303,88 @@ class LiveQueryCompatibilityTest {
         assertTrue(hits().any { it.source === toggle })
         root.children.remove(send)
         assertTrue("没有发送按钮时不勾选原图", hits().none { it.source === toggle })
+    }
+
+    @Test fun wechatPreviewOriginalRunsWithoutSelectionAndRespectsManualChoiceAcrossPages() = kotlinx.coroutines.runBlocking {
+        val pkg = "com.tencent.mm"
+        val loaded = GkdNativeLoader.load(java.io.File("src/main/assets/rules_features.json5").readText())
+        var time = 10_000L
+        val runtime = li.gkd.app.rule.RuleRuntime(now = { time })
+        val catalog = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten(),
+            runtime, { null }, { _, _ -> true })
+        var snapshot = li.gkd.app.matching.ForegroundRuleSnapshot(
+            li.gkd.app.rule.TopActivity(pkg, "$pkg.plugin.gallery.ui.AlbumPreviewUI"), false, catalog.summary(pkg))
+        val foreground = GkdForegroundRuleState()
+        fun move(activity: String) {
+            val next = li.gkd.app.matching.ForegroundRuleSnapshot(
+                li.gkd.app.rule.TopActivity(pkg, "$pkg.$activity"), false, catalog.summary(pkg))
+            foreground.apply(runtime, catalog.definitions, snapshot, next, false, true, false, time)
+            snapshot = next
+        }
+        val root = Node("root", pkg = pkg, clickable = false)
+        val send = root.add(Node("send", pkg = pkg, cls = "android.widget.Button", text = "发送", enabled = false))
+        val bar = root.add(Node("bar", pkg = pkg, clickable = false))
+        val toggle = bar.add(Node("toggle", pkg = pkg, cls = "android.widget.ImageView", desc = "未选中,原图,复选框"))
+        bar.add(Node("label", pkg = pkg, text = "原图", cls = "android.widget.TextView"))
+        val clicked = mutableListOf<String>()
+        val nodes = object : li.gkd.app.matching.query.RuleQueryNodes<Node> {
+            override suspend fun root() = root
+            override fun appId(node: Node) = pkg
+            override suspend fun refresh(node: Node) = node
+            override suspend fun match(rule: li.gkd.app.rule.ResolvedRule, node: Node): Node? {
+                val live = OwnedLiveNodeAdapter(root, Backend(), pkg, 7)
+                return li.gkd.app.matching.query.matchRuleSelectors(rule, live.root, { live.root },
+                    { _, selector -> live.findAll(selector, rule.matchOptions.fastQuery).firstOrNull() })?.source
+            }
+            override suspend fun perform(rule: li.gkd.app.rule.ResolvedRule, node: Node): li.gkd.app.model.ActionResult {
+                if (rule.parameters.action != "none") {
+                    assertSame("只能勾原图，不点击照片或发送", toggle, node)
+                    clicked.add(catalog.identities.getValue(rule).id)
+                    toggle.desc = "已选中,原图,复选框"
+                }
+                return li.gkd.app.model.ActionResult(rule.parameters.action ?: "clickNode", true)
+            }
+        }
+        suspend fun query() = li.gkd.app.matching.query.queryRules(
+            li.gkd.app.matching.MatchWork(time, li.gkd.app.matching.input.MatchTimingPolicy(),
+                li.gkd.app.matching.diagnostics.MatchDiagnostics()) { true },
+            snapshot, nodes, null, false, { true }, { _, _, _ -> }, {}, { rule, _, _ -> rule.trigger() })
+        query()
+        assertTrue("相册没有选中照片时不勾原图", clicked.isEmpty())
+        move("plugin.gallery.ui.ImagePreviewUI"); time += 1500
+        root.children.remove(send); query()
+        assertTrue("没有发送工具栏时不操作", clicked.isEmpty())
+        root.children.add(send); send.text = "发送(0)"; time += 1500; query()
+        assertTrue("不把零张照片的数量按钮作为预览条件", clicked.isEmpty())
+        send.text = "发送"; time += 1500; query()
+        assertEquals("大图预览不要求先勾照片或显示发送数量", 1, clicked.size)
+        toggle.desc = "未选中,原图,复选框" // User cancels original in preview.
+        repeat(3) { time += 1500; query() }
+        assertEquals("发送无数量不能在预览页误当零选图复位", 1, clicked.size)
+        send.text = "发送(1)"; send.enabled = true
+        move("plugin.gallery.ui.AlbumPreviewUI"); time += 1500; query()
+        move("plugin.gallery.ui.ImagePreviewUI"); time += 1500; query()
+        assertEquals("同轮跨相册/预览保留手动取消", 1, clicked.size)
+        move("ui.chatting.ChattingUI"); time += 1500
+        send.text = "发送"; send.enabled = false
+        move("plugin.gallery.ui.ImagePreviewUI"); time += 1500; query()
+        assertEquals("退出选图后重新进入预览可再次勾选", 2, clicked.size)
+        move("ui.chatting.ChattingUI"); time += 1500
+        toggle.desc = "未选中,原图,复选框"
+        move("plugin.gallery.ui.AlbumPreviewUI"); time += 1500; query()
+        send.text = "发送(1)"; send.enabled = true; time += 1500; query()
+        assertEquals(3, clicked.size)
+        toggle.desc = "未选中,原图,复选框"
+        move("plugin.gallery.ui.ImagePreviewUI"); time += 1500; query()
+        assertEquals("相册已勾过后进预览不能再点", 3, clicked.size)
+        send.text = "发送"; send.enabled = false
+        move("plugin.gallery.ui.AlbumPreviewUI"); time += 1500; query()
+        move("plugin.gallery.ui.ImagePreviewUI"); time += 1500; query()
+        assertEquals("相册取消全部照片后新一轮预览可触发", 4, clicked.size)
+        move("ui.chatting.ChattingUI"); time += 1500
+        toggle.desc = "未选中,原图,复选框"
+        move("plugin.picker.preview.LocalMediaPreviewUI"); time += 1500; query()
+        assertEquals("新版预览页面沿用同一行为", 5, clicked.size)
     }
 
     @Test fun coolapkFeedbackUsesOnlyTheMatchedClickableRowAfterItsPrerequisite() {
@@ -770,5 +902,36 @@ class LiveQueryCompatibilityTest {
         val live = adapter(root)
         assertSame(live.root, live.findAll(compile("[parent=null]"), true).single())
         assertNull(live.getParent(live.root))
+    }
+
+    @Test fun qqHalfScreenAlbumOriginalCheckboxMatchesBuiltinSelectionCycle() {
+        val pkg = "com.tencent.mobileqq"
+        val rules = BuiltinFeatureRules.load(java.io.File("src/main/assets/rules_features.json5").readText())
+            .getValue(pkg).associateBy { it.key }
+        val root = Node("root", pkg = pkg, clickable = false)
+        root.add(Node("photo", pkg = pkg, cls = "android.widget.CheckBox"))
+        val bar = root.add(Node("bar", pkg = pkg, cls = "android.widget.LinearLayout", clickable = false))
+        bar.add(Node("album", text = "相册", pkg = pkg))
+        bar.add(Node("edit", text = "编辑", pkg = pkg, enabled = false))
+        val box = bar.add(Node("original", pkg = pkg, cls = "android.widget.CheckBox", checked = false))
+        bar.add(Node("label", text = "原图", pkg = pkg))
+        bar.add(Node("spacer", text = "", pkg = pkg, clickable = false))
+        val send = bar.add(Node("send", text = "发送", pkg = pkg, cls = "android.widget.Button", enabled = false))
+        fun hit(key: Int) = queryLiveRuleTargets(rules.getValue(key),
+            OwnedLiveNodeAdapter(root, Backend(), pkg, 7)).targets.map { it.source }
+        assertTrue(hit(0).isEmpty() && hit(2).isEmpty())
+        assertEquals(listOf(box), hit(1))
+        send.text = "发送(1)"; send.enabled = true
+        assertEquals(listOf(box), hit(0))
+        assertTrue(hit(1).isEmpty())
+        send.text = "发送（2）"
+        assertEquals(listOf(box), hit(2))
+        box.checked = true
+        assertTrue(hit(0).isEmpty() && hit(2).isEmpty())
+        box.checked = false; send.text = "发送(0)"
+        assertTrue(hit(0).isEmpty() && hit(2).isEmpty())
+        bar.children.removeAt(5)
+        root.add(send); send.text = "发送(1)"
+        assertTrue(hit(0).isEmpty() && hit(2).isEmpty())
     }
 }

@@ -10,6 +10,69 @@ class UpdateCheckerTest {
     @get:Rule val temp = TemporaryFolder()
     private val pkg = "com.sheepskip.app"
 
+    @Test fun officialReleaseUsesTwoMirrorsThenOriginalAndGithubDirect() {
+        val version = "2.5.261212.108"
+        val original = "https://www.daoqing.fun:2053/upload/sheepskip-$version.apk"
+        val github = "https://github.com/Daoqingjun/SheepSkip/releases/download/v$version/SheepSkip-$version.apk"
+        val result = UpdateChecker.Result(true, true, "", version, 1, original)
+        assertEquals(listOf("https://gh-proxy.com/$github", "https://ghfast.top/$github", original, github),
+            UpdateChecker.downloadSources(result).map { it.url })
+        assertEquals(listOf("https://custom.example/app.apk"), UpdateChecker.downloadSources(
+            result.copy(url = "https://custom.example/app.apk")).map { it.url })
+    }
+
+    @Test fun downloadPercentUsesBytesAndUnknownTotalDoesNotFakeCompletion() {
+        val bytes = ByteArray(150_000) { 7 }
+        val output = java.io.ByteArrayOutputStream()
+        val progress = mutableListOf<UpdateChecker.DownloadProgress>()
+        UpdateChecker.copyDownload(bytes.inputStream(), output, bytes.size.toLong(), "test", progress::add)
+        assertArrayEquals(bytes, output.toByteArray())
+        assertEquals(0, progress.first().percent)
+        assertEquals(99, progress.last().percent)
+        assertEquals(100, progress.last().copy(complete = true).percent)
+        assertNull(UpdateChecker.DownloadProgress(50, -1, "test").percent)
+        assertTrue(UpdateChecker.DownloadProgress(50, 100, "test").text().contains("50%"))
+        assertTrue(runCatching { UpdateChecker.copyDownload(bytes.inputStream(), java.io.ByteArrayOutputStream(),
+            bytes.size + 1L, "test") {} }.isFailure)
+    }
+
+    @Test fun updateUiDisplaysProgressAndRecordPageUsesRequestedSubtitle() {
+        val page = File("src/main/java/com/sheepskip/app/ui/pages/AboutPage.kt").readText()
+        assertTrue(page.contains("downloadMsg = progress.text()"))
+        assertTrue(page.contains("progress = { percent / 100f }"))
+        assertTrue(page.contains("downloadHandler.post"))
+        assertTrue(File("src/main/java/com/sheepskip/app/ui/pages/RecordsPage.kt").readText()
+            .contains("如果存在误触，长按该条记录可停用规则"))
+    }
+
+    @Test fun versionRowDefaultsToLatestAndNeverRepeatsTheVersionNumber() {
+        assertEquals("已是最新版本", UpdateChecker.versionStatus(null))
+        val latest = UpdateChecker.Result(true, false, "", "2.5.261213.112", 1)
+        assertEquals("已是最新版本", UpdateChecker.versionStatus(latest))
+        assertEquals("检测到新版本", UpdateChecker.versionStatus(latest.copy(hasUpdate = true)))
+        assertEquals("检查失败", UpdateChecker.versionStatus(latest.copy(ok = false)))
+        val page = File("src/main/java/com/sheepskip/app/ui/pages/AboutPage.kt").readText()
+        val row = page.substringAfter("title = \"版本\"").substringBefore("title = \"整合人\"")
+        assertTrue(row.contains("UpdateChecker.versionStatus(updateInfo)"))
+        assertFalse(row.contains("Text(versionName"))
+        assertTrue(row.contains("else -> \"检查更新\""))
+        assertTrue(row.contains("updateMsg = if (r.ok) \"\" else r.message"))
+    }
+
+    @Test fun versionCheckHasOnlyTheExplicitClickCallSiteAndNoScheduledLoop() {
+        val root = File("src/main/java")
+        val callers = root.walkTopDown().filter { it.isFile && it.extension == "kt" }
+            .filter { it.readText().contains("UpdateChecker.check(") }.toList()
+        assertEquals(listOf("ForegroundUpdateChecks.kt"), callers.map { it.name })
+        val page = File("src/main/java/com/sheepskip/app/ui/pages/AboutPage.kt").readText()
+        assertEquals(0, Regex(Regex.escape("UpdateChecker.check(")).findAll(page).count())
+        assertTrue(page.contains("ForegroundUpdateChecks.appResult.collectAsState()"))
+        val row = page.substringAfter("title = \"版本\"").substringBefore("title = \"整合人\"")
+        assertTrue(row.indexOf("onClick = {") < row.indexOf("ForegroundUpdateChecks.checkApp("))
+        assertFalse(row.contains("LaunchedEffect"))
+        assertFalse(row.contains("delay("))
+    }
+
     @Test fun cleanupRemovesInstalledAndOlderButRetainsUninstalledAndUnknownFiles() {
         val dir = temp.newFolder("update")
         val versions = mapOf("old" to 79L, "current" to 80L, "next" to 81L,

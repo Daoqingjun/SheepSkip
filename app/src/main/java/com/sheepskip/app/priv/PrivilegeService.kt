@@ -73,6 +73,10 @@ object PrivilegeService {
                     .edit().putBoolean("root_authorized", true).commit()
                 Privilege.autoGrantWriteSecure(context, "channel_connected")
                 log("已连接")
+                val scriptsReady = runCatching {
+                    com.sheepskip.app.A11yRestore.installBootScript(context.applicationContext)
+                }.getOrDefault(false)
+                log(if (scriptsReady) "开机自愈脚本检查完成" else "Root 已连接；开机脚本未就绪，请检查 Root 管理器和日志")
             } else {
                 running = false
                 source = null
@@ -136,10 +140,6 @@ object PrivilegeService {
             return
         }
         val app = context.applicationContext
-        if (!com.sheepskip.app.data.Settings(app).adbChannelEnabled) {
-            onDone(false, "ADB 通道已关闭")
-            return
-        }
         if (source == "ADB" && AdbConnectionClient.isConnected()) {
             Privilege.autoGrantWriteSecure(app, "channel_connected")
             onDone(true, "ADB 特权服务已启动")

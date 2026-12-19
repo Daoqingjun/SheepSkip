@@ -74,9 +74,12 @@ class GkdNativeLoaderTest {
         val raw = File("src/main/assets/gkd.json5").readText()
         val loaded = GkdNativeLoader.load(raw)
         assertEquals(667L, loaded.subscriptionId)
-        assertEquals(659, loaded.version)
-        assertEquals(1021, loaded.appCount)
-        assertTrue(loaded.ruleCount >= 4133)
+        assertEquals(667, loaded.version)
+        assertEquals(1026, loaded.appCount)
+        assertEquals(4171, loaded.ruleCount)
+        assertEquals(4089, loaded.logicalCount())
+        assertFalse(SubscriptionClient.canOverrideBundled(SubscriptionClient.Identity(667, 662),
+            SubscriptionClient.Identity(loaded.subscriptionId, loaded.version)))
         val all = loaded.byApp.values.flatten() + loaded.global
         assertEquals(all.size, all.map { it.id }.toSet().size)
 
@@ -88,15 +91,22 @@ class GkdNativeLoaderTest {
             "gkd:com.kuangxiangciweimao.novel:4:0:0", "gkd:com.sina.weibo:31:0:0",
             "gkd:com.tencent.mobileqq:25:0:0", "gkd:com.xcgl.chengla:1:0:0",
             "gkd:com.xlkj.international.sunri:1:0:0", "gkd:tv.danmaku.bili:35:0:0",
-            "gkd:cn.luowice.anxiaojia:1:8:0",
+            "gkd:cn.luowice.anxiaojia:1:8:0", "gkd:com.hihanhan.one.rt45:1001:0:0",
+            "gkd:com.taou.maimai:1001:0:0",
+            "gkd:org.breezyweather:1:0:0", "gkd:com.ss.android.ugc.lifeservices:4:0:0",
+            "gkd:com.greenpoint.android.mc10086.activity:3:0:0",
+            "gkd:com.tencent.mobileqq:1:5:0", "gkd:com.tencent.mobileqq:1:6:0",
         )
         val ids = all.mapTo(mutableSetOf()) { it.id }
         assertTrue(ids.containsAll(newIds))
         val baseIds = (ids - newIds).sorted().joinToString("\n")
         val digest = MessageDigest.getInstance("SHA-256").digest(baseIds.toByteArray(Charsets.UTF_8))
             .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-        // v659 全量身份快照；早期稳定键新增与实际规则逐项核对保留。
-        assertEquals("eca2fbdc0a4c61632ea27422faafc3de3b1ef0b471dac0610d8cca7722c7346f", digest)
+        // v667 新增五条；其他稳定 ID 不变，包含上游未下发的两个 1001 补充组。
+        assertEquals("9909b20ed102a61f05af23c3325a79e5b0f93b8458a35c876d2ecfca83077144", digest)
+        assertTrue("gkd:com.tencent.androidqqmail:-1:0:0" in ids)
+        assertTrue("gkd:com.sina.weibo:33:0:0" in ids)
+        assertFalse("gkd:com.jingdong.app.mall:2:2:0" in ids)
 
         val meta = kotlinx.serialization.json.Json.parseToJsonElement(File("src/main/assets/rules_meta.json").readText())
             as kotlinx.serialization.json.JsonObject

@@ -5,7 +5,7 @@ import li.gkd.app.subscription.RawSubscription
 import li.gkd.app.subscription.SubscriptionJson
 import li.songe.json5.Json5
 
-/** Canonical storage is a GKD subscription. _sheepskip is display/identity metadata only. */
+/** GKD owns matching and positions. Local metadata also carries learned touch transport preferences. */
 internal object GkdRuleDocument {
     const val LOCAL_ID = -2L
     const val BUILTIN_ID = -2026120401L
@@ -57,7 +57,13 @@ internal object GkdRuleDocument {
                 category = meta?.get("category")?.jsonPrimitive?.content?.let { RuleCategory.valueOf(it) } ?: model.category,
                 skipType = meta?.get("type")?.jsonPrimitive?.content ?: model.skipType,
                 note = meta?.get("note")?.jsonPrimitive?.content ?: model.note,
+                createdAt = (meta?.get("createdAt") as? JsonPrimitive)?.longOrNull?.takeIf { it > 0 },
                 appName = meta?.get("appName")?.jsonPrimitive?.content ?: byApp[model.pkg]?.get("name")?.jsonPrimitive?.content.orEmpty(),
+                learnedRegion = meta?.get("source")?.jsonPrimitive?.content == RuleSource.LEARNED.name &&
+                    meta["learnedRegion"]?.jsonPrimitive?.booleanOrNull == true,
+                learnedTap = if (meta?.get("source")?.jsonPrimitive?.content == RuleSource.LEARNED.name)
+                    meta["learnedTap"]?.let { Json.decodeFromJsonElement(LearnedTap.serializer(), it).checked() } ?: LearnedTap()
+                    else null,
                 nativeRuleJson = native.toString(), nativeGroupJson = JsonObject(group - "rules").toString())
                 .also { it.isGlobal = model.pkg.isEmpty() }
         }
@@ -115,6 +121,105 @@ internal object GkdRuleDocument {
             "globalGroups" to groups(unique.filter { it.pkg.isEmpty() }))).also { load(it) }
     }
 
+    /** A visual recording chain is one native group; indexes are stable step keys, preKeys is OR. */
+    fun recordingChain(models: List<Rule>, predecessors: List<Set<Int>>, groupKey: Int, name: String): JsonObject {
+        require(models.size in 2..20 && predecessors.size == models.size)
+        val pkg = models.first().pkg
+        require(pkg.isNotBlank() && models.all { it.pkg == pkg && it.source == RuleSource.LEARNED })
+        require(models.map { it.id }.distinct().size == models.size)
+        require(predecessors.first().isEmpty()) { "第一步不能有前置步骤" }
+        val rules = models.mapIndexed { index, model ->
+            require(predecessors[index].all { it in 0 until index }) { "前置步骤只能选择之前的步骤，不能循环或越界" }
+            require(model.preKeys.isEmpty() && model.actionMaximumKey == null && model.actionCdKey == null) { "已有依赖的规则不能重复拼接" }
+            val raw = parse(requireNotNull(model.nativeRuleJson))
+            withMetadata(JsonObject(raw + buildJsonObject {
+                put("key", index)
+                if (predecessors[index].isNotEmpty()) put("preKeys", JsonArray(predecessors[index].sorted().map(::JsonPrimitive)))
+            }), model.copy(id = "learned:$pkg:chain:$groupKey:$index", createdAt = model.creationTime))
+        }
+        return JsonObject(empty() + ("apps" to buildJsonArray { add(buildJsonObject {
+            put("id", pkg); put("name", models.first().appName)
+            put("groups", buildJsonArray { add(buildJsonObject {
+                put("key", groupKey); put("name", "多步录制-$name")
+                put("rules", JsonArray(rules))
+            }) })
+        }) })).also { load(it) }
+    }
+
+    fun visualChainSteps(rule: Rule, all: List<Rule>): List<Rule> = all.filter {
+        it.pkg == rule.pkg && it.groupKey == rule.groupKey && it.nativeSubscriptionId == LOCAL_ID &&
+            it.groupName.startsWith("多步录制-") && it.source == RuleSource.LEARNED
+    }.distinctBy { it.id }.sortedBy { it.nativeRuleIndex }
+
+    private fun visualChainModels(document: JsonObject): List<Rule> {
+        val loaded = load(document)
+        val app = loaded.subscription.apps.singleOrNull()
+        require(loaded.subscription.id == LOCAL_ID && loaded.subscription.globalGroups.isEmpty() &&
+            app != null && app.groups.size == 1) { "多步编辑仅支持本机同应用的完整规则组" }
+        val models = loaded.models.distinctBy { it.id }.sortedBy { it.nativeRuleIndex }
+        require(models.size in 1..20 && models.all { it.source == RuleSource.LEARNED && it.groupName.startsWith("多步录制-") })
+        models.forEachIndexed { index, rule ->
+            require(rule.key == index && rule.preKeys.all { it in 0 until index }) { "步骤身份或前置关系无效" }
+        }
+        return models
+    }
+
+    /** Remove an erroneous step and bridge its predecessors; never retain dangling keys. */
+    fun withoutChainStep(predecessors: List<Set<Int>>, removed: Int): List<Set<Int>> {
+        require(removed in predecessors.indices && predecessors.size > 1)
+        predecessors.forEachIndexed { index, keys -> require(keys.all { it in 0 until index }) }
+        return predecessors.mapIndexedNotNull { index, keys ->
+            if (index == removed) null else keys.flatMap { key ->
+                if (key == removed) predecessors[removed] else setOf(key)
+            }.map { if (it > removed) it - 1 else it }.toSet()
+        }
+    }
+
+    fun editVisualChain(before: JsonObject, edits: List<CustomEdit>, predecessors: List<Set<Int>>,
+        retainedIndices: List<Int>? = null): JsonObject {
+        val originals = visualChainModels(before)
+        val kept = retainedIndices ?: originals.indices.toList()
+        require(kept.isNotEmpty() && kept == kept.distinct().sorted() && kept.all { it in originals.indices })
+        val models = kept.map { originals[it] }
+        require(edits.size == models.size && predecessors.size == models.size)
+        var next = before
+        models.forEachIndexed { index, original -> next = changeCustom(next, original, edits[index]) }
+        val app = next.getValue("apps").jsonArray.single().jsonObject
+        val group = app.getValue("groups").jsonArray.single().jsonObject
+        val rawRules = kept.mapIndexed { index, oldIndex ->
+            val raw = group.getValue("rules").jsonArray[oldIndex]
+            require(predecessors[index].all { it in 0 until index }) { "前置步骤不能循环或越界" }
+            val fields = raw.jsonObject.toMutableMap()
+            fields["key"] = JsonPrimitive(index)
+            if (predecessors[index].isEmpty()) fields.remove("preKeys")
+            else fields["preKeys"] = JsonArray(predecessors[index].sorted().map(::JsonPrimitive))
+            JsonObject(fields)
+        }
+        val updatedGroup = JsonObject(group + ("rules" to JsonArray(rawRules)))
+        val updatedApp = JsonObject(app + ("groups" to JsonArray(listOf(updatedGroup))))
+        return JsonObject(next + ("apps" to JsonArray(listOf(updatedApp)))).also { load(it) }
+    }
+
+    /** Replace an inspected native group without allowing stale or cross-group changes. */
+    fun replaceVisualChain(root: JsonObject, before: JsonObject, after: JsonObject?): JsonObject {
+        val original = visualChainModels(before)
+        val current = load(root).models
+        val live = visualChainSteps(original.first(), current)
+        require(live.map { it.id } == original.map { it.id } && live.zip(original).all { (a,b) ->
+            a.nativeRuleJson == b.nativeRuleJson && a.nativeGroupJson == b.nativeGroupJson }) { "规则组已变化，请重新打开" }
+        if (after != null) {
+            val next = visualChainModels(after)
+            require(next.map { it.id } == original.filter { old -> next.any { it.id == old.id } }.map { it.id } &&
+                next.all { it.pkg == original.first().pkg && it.groupKey == original.first().groupKey }) {
+                "不能替换其他规则或改变保留步骤身份"
+            }
+            for ((index, model) in next.withIndex()) require(model.preKeys.all { it in 0 until index }) { "前置步骤不能循环或越界" }
+            return merge(root, after)
+        }
+        val ids = original.mapTo(hashSetOf()) { it.pkg to it.id }
+        return replace(root, emptyList()) { it.pkg to it.id in ids }
+    }
+
     /** Native imports replace whole matching groups, never round-trip through the UI model. */
     fun merge(root: JsonObject, incoming: JsonObject): JsonObject {
         load(root); load(incoming)
@@ -150,7 +255,231 @@ internal object GkdRuleDocument {
         (raw[META] as? JsonObject).orEmpty() + buildJsonObject {
             put("id", model.id); put("source", model.source.name); put("category", model.category.name)
             put("type", model.skipType); put("note", model.note); put("appName", model.appName)
+            model.createdAt?.let { put("createdAt", it) }
+            if (model.learnedRegion) put("learnedRegion", true)
+            model.learnedTap?.let { put("learnedTap", Json.encodeToJsonElement(LearnedTap.serializer(), it.checked())) }
         })))
+
+    /** Editable GKD fields; unexposed rule and group fields remain untouched. */
+    data class CustomEdit(
+        val targets: String,
+        val note: String,
+        val delay: String,
+        val skipType: String? = null,
+        val excludeMatches: String? = null,
+        val excludeAllMatches: String? = null,
+        val activityIds: String? = null,
+        val matchTime: String? = null,
+        val matchDelay: String? = null,
+        val actionMaximum: String? = null,
+        val actionCd: String? = null,
+        val action: String? = null,
+        val swipeDirection: String? = null,
+        val swipeDuration: String? = null,
+        val resetMatch: String? = null,
+        val learnedTap: LearnedTap? = null,
+        val contextMatches: String? = null
+    )
+
+    fun manualSelector(text: String, vid: String, desc: String, name: String): String {
+        fun esc(value: String) = value.trim().replace("\\", "\\\\").replace("\"", "\\\"")
+        return buildString {
+            if (text.isNotBlank()) append("[text*=\"${esc(text)}\"]")
+            if (vid.isNotBlank()) append("[${if ('/' in vid) "id" else "vid"}=\"${esc(vid)}\"]")
+            if (desc.isNotBlank()) append("[desc*=\"${esc(desc)}\"]")
+            if (name.isNotBlank()) append("[name=\"${esc(name)}\"]")
+        }
+    }
+
+    fun newManualRule(pkg: String, appName: String, at: Long): Rule = load(fromModels(listOf(Rule(
+        id = "user:$pkg:$at", source = RuleSource.USER, category = RuleCategory.SPLASH,
+        pkg = pkg, matchSelector = "[vid=\"__draft__\"]", skipType = SkipType.SPLASH.key,
+        appName = appName, note = "${SkipType.SPLASH.label} · 已确认", createdAt = at
+    )))).models.single()
+
+    fun changeType(edit: CustomEdit, originalType: String, type: SkipType): CustomEdit {
+        val previous = SkipType.of(edit.skipType ?: originalType)
+        val automatic = previous != null && (edit.note == "${previous.label} · 已确认" ||
+            edit.note == "演示学习 · ${previous.label} · 用户确认") || edit.note.isBlank()
+        val note = if (automatic) "${type.label} · 已确认" else edit.note
+        return edit.copy(skipType = type.key, note = note)
+    }
+
+    fun customEdit(rule: Rule): CustomEdit {
+        val raw = parse(requireNotNull(rule.nativeRuleJson))
+        val targets = list(raw["matches"]).takeLast(1).ifEmpty { list(raw["anyMatches"]) }
+        fun strings(key: String) = list(raw[key]).joinToString("\n") { it.jsonPrimitive.content }
+        return CustomEdit(
+            targets = targets.joinToString("\n") { it.jsonPrimitive.content },
+            note = rule.note,
+            delay = raw["actionDelay"]?.jsonPrimitive?.contentOrNull ?: rule.actionDelayMs.takeIf { it > 0 }?.toString().orEmpty(),
+            skipType = (raw[META] as? JsonObject)?.get("type")?.jsonPrimitive?.contentOrNull
+                ?: rule.skipType.ifBlank { SkipType.byGkdName(rule.groupName)?.key ?: SkipType.OTHER.key },
+
+            excludeMatches = strings("excludeMatches"),
+            excludeAllMatches = strings("excludeAllMatches"),
+            activityIds = raw["activityIds"]?.let { strings("activityIds") }
+                ?: rule.activityIds.orEmpty().joinToString("\n"),
+            matchTime = raw["matchTime"]?.jsonPrimitive?.contentOrNull
+                ?: rule.nativeMatchTimeMs?.toString() ?: rule.matchTimeMs.takeIf { it > 0 }?.toString().orEmpty(),
+            matchDelay = raw["matchDelay"]?.jsonPrimitive?.contentOrNull
+                ?: rule.matchDelayMs.takeIf { it > 0 }?.toString().orEmpty(),
+            actionMaximum = raw["actionMaximum"]?.jsonPrimitive?.contentOrNull
+                ?: rule.nativeActionMaximum?.toString() ?: rule.actionMax.takeIf { it > 0 }?.toString().orEmpty(),
+            actionCd = raw["actionCd"]?.jsonPrimitive?.contentOrNull
+                ?: rule.nativeActionCdMs?.toString() ?: rule.actionCdS.takeIf { it > 0 }?.let { (it * 1000L).toString() }.orEmpty(),
+
+            action = when (rule.actionKind) {
+                ActionKind.CLICK -> if (rule.position == null) "click" else "clickCenter"
+                ActionKind.CLICK_NODE -> "clickNode"
+                ActionKind.CLICK_CENTER -> "clickCenter"
+                ActionKind.LONG_CLICK -> "longClick"
+                ActionKind.LONG_CLICK_NODE -> "longClickNode"
+                ActionKind.LONG_CLICK_CENTER -> "longClickCenter"
+                ActionKind.BACK -> "back"
+                ActionKind.SWIPE_LEFT, ActionKind.SWIPE_ARG -> "swipe"
+                else -> "click"
+            },
+            swipeDirection = swipeDirection(rule.swipeStartX, rule.swipeStartY, rule.swipeEndX, rule.swipeEndY),
+            swipeDuration = rule.swipeDurationMs.toString(),
+            learnedTap = rule.learnedTap,
+            resetMatch = raw["resetMatch"]?.jsonPrimitive?.contentOrNull ?: rule.resetMatch,
+            contextMatches = list(raw["matches"]).dropLast(1).joinToString("\n") { it.jsonPrimitive.content }
+        )
+    }
+
+    private fun swipeDirection(sx: String, sy: String, ex: String, ey: String): String = when {
+        sx != ex && ((sx.contains("0.85") || sx.contains("0.8")) && (ex.contains("0.15") || ex.contains("0.2"))) -> "left"
+        sx != ex && ((ex.contains("0.85") || ex.contains("0.8")) && (sx.contains("0.15") || sx.contains("0.2"))) -> "right"
+        sy != ey && ((sy.contains("0.85") || sy.contains("0.8")) && (ey.contains("0.15") || ey.contains("0.2"))) -> "up"
+        sy != ey && ((ey.contains("0.85") || ey.contains("0.8")) && (sy.contains("0.15") || sy.contains("0.2"))) -> "down"
+        else -> "left"
+    }
+
+    private fun swipeJson(direction: String, duration: Long) = buildJsonObject {
+        val start = when (direction) {
+            "right" -> "screenWidth * 0.15" to "screenHeight / 2"
+            "up" -> "screenWidth / 2" to "screenHeight * 0.85"
+            "down" -> "screenWidth / 2" to "screenHeight * 0.15"
+            else -> "screenWidth * 0.85" to "screenHeight / 2"
+        }
+        val end = when (direction) {
+            "right" -> "screenWidth * 0.85" to "screenHeight / 2"
+            "up" -> "screenWidth / 2" to "screenHeight * 0.15"
+            "down" -> "screenWidth / 2" to "screenHeight * 0.85"
+            else -> "screenWidth * 0.15" to "screenHeight / 2"
+        }
+        put("start", buildJsonObject { put("x", start.first); put("y", start.second) })
+        put("end", buildJsonObject { put("x", end.first); put("y", end.second) })
+        put("duration", duration)
+    }
+
+    fun changeCustom(root: JsonObject, original: Rule, edit: CustomEdit?): JsonObject {
+        require(original.source == RuleSource.USER || original.source == RuleSource.LEARNED)
+        fun same(r: Rule) = r.pkg == original.pkg && r.id == original.id && r.source == original.source
+        val current = load(root).models.firstOrNull(::same)
+        require(current != null && current.nativeRuleJson == original.nativeRuleJson &&
+            current.nativeGroupJson == original.nativeGroupJson) { "规则已发生变化，请重新打开后操作" }
+        if (edit == null) return replace(root, emptyList(), ::same)
+        val before = customEdit(current)
+        if (current.learnedRegion) {
+            require(edit.targets == before.targets && (edit.activityIds ?: before.activityIds) == before.activityIds &&
+                !before.activityIds.isNullOrBlank() && current.contextSelectors.isNotEmpty()) {
+                "快照的页面、标识和目标不能分开修改，请重新选点"
+            }
+        }
+        val raw = parse(requireNotNull(current.nativeRuleJson)).toMutableMap()
+        if (edit.contextMatches != null && edit.contextMatches != before.contextMatches) {
+            require(current.groupName.startsWith("多步录制-") && !current.learnedRegion) { "页面标识请在快照中重新选点" }
+            val matches = list(raw["matches"])
+            require(matches.isNotEmpty()) { "多目标规则的共同条件请保留原生格式" }
+            val contexts = edit.contextMatches.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            raw["matches"] = JsonArray(contexts.map(::JsonPrimitive) + matches.takeLast(1))
+        }
+        if (edit.targets != before.targets) {
+            val targets = edit.targets.lines().map { it.trim() }.filter { it.isNotEmpty() }.map { JsonPrimitive(it) }
+            require(targets.isNotEmpty()) { "匹配目标不能为空" }
+            val matches = list(raw["matches"])
+            if (matches.isNotEmpty()) {
+                require(targets.size == 1) { "当前规则只能有一个最终目标" }
+                raw["matches"] = JsonArray(matches.dropLast(1) + targets)
+            } else raw["anyMatches"] = JsonArray(targets)
+        }
+        fun strings(key: String, value: String?, old: String) {
+            if (value == null || value == old) return
+            val values = value.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            if (values.isEmpty()) raw.remove(key) else raw[key] = JsonArray(values.map(::JsonPrimitive))
+        }
+        strings("excludeMatches", edit.excludeMatches, before.excludeMatches.orEmpty())
+        strings("excludeAllMatches", edit.excludeAllMatches, before.excludeAllMatches.orEmpty())
+        strings("activityIds", edit.activityIds, before.activityIds.orEmpty())
+        fun number(key: String, value: String?, old: String, maximum: Long) {
+            if (value == null || value == old) return
+            if (value.isBlank()) raw.remove(key) else {
+                val parsed = value.trim().toLongOrNull()
+                require(parsed != null && parsed in 0..maximum) { "$key 应为非负整数" }
+                raw[key] = JsonPrimitive(parsed)
+            }
+        }
+        number("actionDelay", edit.delay, before.delay.orEmpty(), Int.MAX_VALUE.toLong())
+        number("matchTime", edit.matchTime, before.matchTime.orEmpty(), Int.MAX_VALUE.toLong())
+        number("matchDelay", edit.matchDelay, before.matchDelay.orEmpty(), Int.MAX_VALUE.toLong())
+        number("actionMaximum", edit.actionMaximum, before.actionMaximum.orEmpty(), Int.MAX_VALUE.toLong())
+        number("actionCd", edit.actionCd, before.actionCd.orEmpty(), Int.MAX_VALUE.toLong())
+        val action = edit.action ?: before.action.orEmpty()
+        require(action in setOf("click", "clickNode", "clickCenter", "longClick", "longClickNode",
+            "longClickCenter", "back", "swipe")) { "不支持的动作类型" }
+        if (edit.action != null && action != before.action) raw["action"] = JsonPrimitive(action)
+        if (action == "swipe") {
+            val direction = edit.swipeDirection ?: before.swipeDirection ?: "left"
+            val durationText = edit.swipeDuration ?: before.swipeDuration ?: "300"
+            if (action != before.action || direction != before.swipeDirection || durationText != before.swipeDuration) {
+                val duration = durationText.trim().toLongOrNull()
+                require(duration != null && duration in 50..2000) { "滑动时长应为 50 至 2000 毫秒" }
+                raw["swipeArg"] = swipeJson(direction, duration)
+            }
+        } else if (before.action == "swipe") raw.remove("swipeArg")
+        edit.resetMatch?.let { reset ->
+            if (reset != before.resetMatch.orEmpty()) {
+                require(reset in setOf("activity", "app", "match")) { "重置时机无效" }
+                raw["resetMatch"] = JsonPrimitive(reset)
+            }
+        }
+        val type = edit.skipType ?: current.skipType
+        val category = when (SkipType.normalize(type)) {
+            SkipType.SPLASH.key -> RuleCategory.SPLASH
+            SkipType.LOCAL_AD.key, SkipType.SEGMENT_AD.key,
+            SkipType.FEATURE.key, SkipType.OTHER.key -> RuleCategory.INAPP
+            else -> RuleCategory.POPUP
+        }
+        val tap = if (current.source == RuleSource.LEARNED) (edit.learnedTap ?: current.learnedTap)?.checked() else null
+        require(!(current.learnedRegion || current.learnedTap != null && current.position != null) ||
+            action in setOf("clickCenter", "back")) {
+            "快照指点只能使用坐标点击或返回"
+        }
+        val updated = current.copy(learnedTap = tap, nativeRuleJson = withMetadata(JsonObject(raw), current.copy(
+            note = edit.note, skipType = type, category = category, learnedTap = tap)).toString(),
+            note = edit.note, skipType = type, category = category,
+            actionKind = when (action) {
+                "clickNode" -> ActionKind.CLICK_NODE
+                "clickCenter" -> ActionKind.CLICK_CENTER
+                "longClick" -> ActionKind.LONG_CLICK
+                "longClickNode" -> ActionKind.LONG_CLICK_NODE
+                "longClickCenter" -> ActionKind.LONG_CLICK_CENTER
+                "back" -> ActionKind.BACK
+                "swipe" -> ActionKind.SWIPE_ARG
+                else -> ActionKind.CLICK
+            })
+        return replace(root, listOf(updated), ::same)
+    }
+
+    fun upsertLocal(root: JsonObject, rule: Rule, now: Long = System.currentTimeMillis()): JsonObject {
+        require(rule.source == RuleSource.USER || rule.source == RuleSource.LEARNED)
+        fun same(old: Rule) = old.pkg == rule.pkg && old.id == rule.id && old.source == rule.source
+        val old = load(root).models.firstOrNull(::same)
+        val created = if (old == null) now else old.creationTime
+        return replace(root, listOf(rule.copy(createdAt = created)), ::same)
+    }
 
     /** Only addressed entries change; untouched JSON, order and unknown fields survive. */
     fun replace(root: JsonObject, incoming: List<Rule>, remove: (Rule) -> Boolean): JsonObject {

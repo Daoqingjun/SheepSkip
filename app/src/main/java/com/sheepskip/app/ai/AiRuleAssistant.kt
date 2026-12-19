@@ -103,17 +103,27 @@ fun admitAiCandidate(text: String, appId: String): RawSubscription.RawApp {
 }
 
 /** 上游选择器评估。 */
-fun reviewAiCandidate(snapshot: AiSnapshot, selected: Set<Int>, candidate: String): List<AiRuleEvidence> {
+fun reviewAiCandidate(snapshot: AiSnapshot, selected: Set<Int>, candidate: String,
+    requireUniqueLearningTarget: Boolean = false): List<AiRuleEvidence> {
     snapshot.validate()
     require(selected.isNotEmpty() && selected.all { id -> snapshot.nodes.any { it.id == id } }) { "请先选择目标节点" }
     val app = admitAiCandidate(candidate, snapshot.appId)
     val adapter = AiSnapshotAdapter(snapshot)
     return app.groups.flatMap { group -> group.rules.mapIndexed { index, rule ->
         val options = MatchOptions(rule.fastQuery ?: group.fastQuery ?: false)
+        val matches = rule.matches.orEmpty().map(group.compilation::selector)
+        if (requireUniqueLearningTarget) {
+            // An edited selector can reach the same action target from several start nodes.
+            // Count distinct returned nodes after native matching, including countdown expansion.
+            val actionTarget = matches.last()
+            val targets = snapshot.nodes.mapNotNullTo(mutableSetOf()) { actionTarget.match(it, adapter, options)?.id }
+            require(targets.size <= 1) { "匹配目标同时命中 ${targets.size} 个控件，请收紧目标条件或在快照上重新选点" }
+            require(targets.singleOrNull() in selected) { "规则未命中所选控件，请检查匹配目标或重新选点" }
+        }
         val target = matchRuleSelectorsUsing(
             rule.matchRoot ?: group.matchRoot ?: false,
             rule.anyMatches.orEmpty().map(group.compilation::selector),
-            rule.matches.orEmpty().map(group.compilation::selector),
+            matches,
             rule.excludeMatches.orEmpty().map(group.compilation::selector),
             rule.excludeAllMatches.orEmpty().map(group.compilation::selector),
             adapter.root, { adapter.root },
@@ -123,7 +133,7 @@ fun reviewAiCandidate(snapshot: AiSnapshot, selected: Set<Int>, candidate: Strin
     } }
 }
 
-private class AiSnapshotAdapter(snapshot: AiSnapshot) : NodeAdapter<AiSnapshotNode>() {
+internal class AiSnapshotAdapter(snapshot: AiSnapshot) : NodeAdapter<AiSnapshotNode>() {
     private val nodes = snapshot.nodes.associateBy { it.id }
     private val children = snapshot.nodes.groupBy { it.pid }
     val root = snapshot.nodes.single { it.pid !in nodes }

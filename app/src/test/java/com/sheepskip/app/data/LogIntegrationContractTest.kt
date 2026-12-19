@@ -1,0 +1,97 @@
+package com.sheepskip.app.data
+
+import java.io.File
+import org.junit.Assert.*
+import org.junit.Test
+
+class LogIntegrationContractTest {
+    private fun source(path: String) = File("src/main/java/$path.kt").readText()
+
+    @Test fun explicitDiagnosticsReusesNativeCaptureAndDoesNotCreateAnotherEngine() {
+        val archive = source("com/sheepskip/app/data/LogArchives")
+        val host = source("com/sheepskip/app/engine/GkdExecutionHost")
+        assertTrue(archive.contains("target.startDiagnostics(true, null, recordQueries = true, recordSystem = true)"))
+        assertTrue(archive.contains("prepareDiagnosticArchive(value).writeJson"))
+        assertTrue(archive.contains("RunLog.writeEntries(app, data.first, output)"))
+        assertTrue(host.contains("onDiagnosticCapture ="))
+        assertFalse(archive.contains("MatchCoordinator("))
+        assertFalse(archive.contains("rootInActiveWindow"))
+        assertFalse(archive.contains("delay("))
+    }
+
+    @Test fun loggingSwitchAndSaveLiveInsideRunGroupAndSettingsShareOneCard() {
+        val about = source("com/sheepskip/app/ui/pages/AboutPage")
+        val logs = about.substringAfter("SectionHeader(\"日志\")").substringBefore("// ---- 声明 ----")
+        assertEquals(1, Regex(Regex.escape("LSCard {")).findAll(logs).count())
+        assertTrue(logs.indexOf("title = \"诊断日志\"") < logs.indexOf("LSHorizontalDivider()"))
+        assertTrue(logs.indexOf("LSHorizontalDivider()") < logs.indexOf("title = \"更新日志\""))
+        assertTrue(logs.contains("subtitle = \"遇到使用问题或规则不生效可日志反馈。\""))
+        assertFalse(logs.contains("LSSwitch"))
+        assertFalse(about.contains("settings.runLogEnabled ="))
+        val page = source("com/sheepskip/app/ui/pages/DiagnosticsPage")
+        val run = page.substringAfter("SectionHeader(\"运行日志\"").substringBefore("SectionHeader(\"本地历史\"")
+        assertTrue(run.contains("settings.runLogEnabled = it"))
+        assertTrue(run.contains("title = \"保存日志\""))
+        assertTrue(run.contains("LogArchives.saveRun(context)"))
+    }
+
+    @Test fun diagnosticStartShowsOverlayAndTapStopsWithoutSeparateStartOrSaveControls() {
+        val archive = source("com/sheepskip/app/data/LogArchives")
+        val start = archive.substringAfter("fun start(").substringBefore("fun stop()")
+        assertTrue(start.indexOf("target.startDiagnostics(") < start.indexOf("LogControlOverlay.show(colors)"))
+        assertTrue(start.contains("target.stopDiagnostics(value.id)"))
+        val overlay = source("com/sheepskip/app/data/LogControlOverlay")
+        assertTrue(overlay.contains("else LogArchives.stop()"))
+        assertTrue(overlay.contains("LogArchives.start(colors)"))
+        assertTrue(overlay.contains("standby"))
+        assertTrue(overlay.contains("else if (control.isEnabled) control.performClick()"))
+        assertTrue(overlay.contains("scaledTouchSlop"))
+        assertTrue(overlay.contains("LogArchives.start(colors)"))
+        assertFalse(overlay.contains("LogArchives.saveRun("))
+    }
+
+    @Test fun singleToggleAndAllIndexedApps() {
+        val page = source("com/sheepskip/app/ui/pages/DiagnosticsPage")
+        val card = page.substringAfter("SectionHeader(\"详细诊断\")").substringBefore("SectionHeader(\"运行日志\"")
+        assertEquals(1, card.split("IconButton(").size - 1)
+        assertTrue(card.contains("点击开始录制") && card.contains("if (status.active) Icons.Filled.Stop else Icons.Filled.PlayArrow"))
+        assertTrue(page.contains("Icons.Outlined.Info") && page.contains("LogArchives.runSave.collectAsState()"))
+        assertTrue(page.contains("ArchiveIcons(archive.apps") && page.contains("ArchiveIcons(archive.extraApps"))
+        assertFalse(page.contains("archive.apps.firstOrNull()"))
+    }
+
+    @Test fun rollingLogHasNoTimerAndOperationReadStaysBounded() {
+        val buffer = source("com/sheepskip/app/data/RollingLogBuffer")
+        val host = source("com/sheepskip/app/engine/GkdExecutionHost")
+        assertTrue(buffer.contains("300_000L"))
+        assertFalse(buffer.contains("postDelayed"))
+        assertFalse(buffer.contains("launch"))
+        val operation = host.substringAfter("fun operation(event:").substringBefore("// GKD AndroidMatchHost.consumePendingEvents")
+        assertTrue(operation.contains("operationSlot.compareAndSet(false, true)"))
+        assertTrue(operation.contains("reader.read(timeoutMillis = 100"))
+        assertFalse(operation.contains("readRoot("))
+        val collect = source("com/sheepskip/app/data/UserOperationCapture")
+        assertTrue(collect.contains("node.isPassword || node.isEditable"))
+        assertFalse(collect.contains("event.text".let { "$it." }))
+        assertFalse(collect.contains("getChild("))
+    }
+
+    @Test fun diagnosticPageUsesSharedNavigationAndDetachedFiles() {
+        val main = source("com/sheepskip/app/MainActivity")
+        val page = source("com/sheepskip/app/ui/pages/DiagnosticsPage")
+        val files = File("src/main/res/xml/file_paths.xml").readText()
+        assertTrue(main.contains("!showDiagnostics"))
+        assertTrue(page.contains("SubpageHeader(\"诊断日志\""))
+        assertTrue(page.contains("运行日志默认留存最近5分钟的规则执行事件；诊断日志可记录更详尽的匹配过程事件，方便定位问题。"))
+        assertTrue(page.contains("TinyBadge"))
+        assertTrue(page.contains("AppIcon"))
+        assertTrue(page.contains("LogArchives.start(c)"))
+        assertTrue(source("com/sheepskip/app/data/LogArchives").contains("LogControlOverlay.show(colors)"))
+        assertFalse(page.contains("显示悬浮控制"))
+        assertTrue(files.contains("path=\"log-archives/\""))
+        val overlay = source("com/sheepskip/app/data/LogControlOverlay")
+        assertTrue(overlay.contains("TYPE_ACCESSIBILITY_OVERLAY"))
+        assertTrue(overlay.contains("ACTION_SCREEN_OFF"))
+        assertFalse(overlay.contains("startService("))
+    }
+}

@@ -1,7 +1,6 @@
 package com.sheepskip.app.ui.pages
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
@@ -87,11 +86,11 @@ internal fun SplashLabelsPage(settings: Settings, isCurrent: Boolean, onBack: ()
         if (normalized != null && inputError == null) saveChange(saved + normalized, adding = true)
     }
 
-    Column(Modifier.fillMaxSize().background(c.background)) {
-        SubpageHeader("开屏跳过文案", onBack = onBack, backEnabled = !saving)
+    val scroll = androidx.compose.foundation.lazy.rememberLazyListState()
+    SubpageHeader("开屏跳过文案", onBack, scroll, backEnabled = !saving) { top ->
         LazyColumn(
-            modifier = Modifier.fillMaxWidth().weight(1f).navigationBarsPadding().imePadding(),
-            contentPadding = PaddingValues(start = LsSpace.page, end = LsSpace.page, bottom = LsSpace.card)
+            modifier = Modifier.fillMaxSize().navigationBarsPadding().imePadding(), state = scroll,
+            contentPadding = PaddingValues(top = top, start = LsSpace.page, end = LsSpace.page, bottom = LsSpace.card)
         ) {
             item {
                 SubpageIntro("自动识别常见开屏广告，也可添加广告按钮的实际文案。")

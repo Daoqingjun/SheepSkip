@@ -78,10 +78,31 @@ class EngineSchedulingIntegrationTest {
         assertTrue(body.contains("lastUserInputAt + INPUT_QUIET_MS + 120L"))
         assertTrue(body.contains("screenWorkAllowed() && !paymentSuspended && !settings.silentMode"))
         assertTrue(body.contains("currentPkg == owner && sessionPkg == owner && sessionStart == session && lastForegroundPkg == owner"))
-        assertTrue(body.indexOf("!screenshotQuiet(") in 0 until body.indexOf("!activeWindowIsSystemUi()"))
+        assertFalse(body.contains("screenshotQuiet"))
+        assertTrue(body.contains("if (!activeWindowIsSystemUi() && current())"))
         assertTrue(body.contains("input != lastUserInputAt && completedAt - lastUserInputAt < INPUT_QUIET_MS"))
         assertTrue(source.substringAfter("private fun cancelRuleWork()").substringBefore("fun setPaymentQuiet")
             .contains("deferredScan.clear()"))
+    }
+
+    @Test fun screenshotsDoNotRegisterMediaObserverOrCreateTimedQuietWindows() {
+        val service = File("src/main/java/com/sheepskip/app/SkipService.kt").readText()
+        for (removed in listOf("registerScreenshotWatcher", "shotObserver", "MediaStore.Images", "onScreenshot(")) {
+            assertFalse(removed, service.contains(removed))
+        }
+        for (removed in listOf("SCREENSHOT_QUIET_MS", "screenshotQuiet", "blockedDuringShot", "fun onScreenshot(")) {
+            assertFalse(removed, source.contains(removed))
+        }
+        val window = source.substringAfter("private fun actionWindowReady(")
+            .substringBefore("private fun noteHold(")
+        assertTrue(window.contains("screenActionCurrent()"))
+        assertTrue(window.contains("paymentSuspended"))
+        assertTrue(window.contains("isSystemUiOverlay(pkg)"))
+        assertTrue(window.contains("financialWindowAllowsScan(pkg, windowId)"))
+        val ingress = service.substringAfter("override fun onAccessibilityEvent(")
+            .substringBefore("private fun handleEventSource(")
+        assertTrue(ingress.contains("RunLog.sampleEvent("))
+        assertTrue(ingress.contains("e.enqueueNativeEvent(event)"))
     }
 
     @Test fun unifiedSplashHasNoParallelShallowNetdiskOrTextRuntimeHandoff() {
@@ -291,13 +312,12 @@ class EngineSchedulingIntegrationTest {
     @Test fun financialLaunchMustMatchTheCurrentWindowAndDoesNotEnableOrdinaryActions() {
         val scan = source.substringAfter("val pkg = rootSnap.pkg").substringBefore("currentPkg = pkg")
         assertTrue(scan.contains("if (!financialWindowAllowsScan(pkg, root.windowId)) return"))
-        val check = source.substringAfter("private fun actionWindowReady(").substringBefore("fun onScreenshot()")
+        val check = source.substringAfter("private fun actionWindowReady(").substringBefore("private fun noteHold(")
         assertEquals(2, Regex("financialWindowAllowsScan\\(pkg, windowId\\)").findAll(check).count())
         val action = source.substringAfter("private fun doAction(").substringBefore("if (brandText || globalSplash)")
-        assertTrue(action.contains("rule.category != RuleCategory.SPLASH || !financialWindowAllowsScan(owner, windowId)"))
-        assertTrue(action.contains("looksLikePaymentScreen(snap, \"\")"))
-        assertTrue(action.contains("rule.position != null || rule.actionSelector != null || rectHit != null"))
-        assertTrue(action.contains("GlobalSplashPolicy.evidence(hit.text, hit.desc, null) != GlobalSplashPolicy.Evidence.TEXT"))
+        assertTrue(action.contains("!financialWindowAllowsScan(owner, windowId)"))
+        assertFalse(action.contains("financialActionAllowed(owner, windowId, rule) != true"))
+        assertFalse(action.contains("looksLikePaymentScreen(snap, \"\")"))
         val window = source.substringAfter("private fun doAction(").substringBefore("val remainingAge =")
         assertTrue(window.contains("if (!actionWindowReady(owner, windowId"))
         assertTrue(window.contains("|| financialHost,"))
@@ -355,7 +375,7 @@ class EngineSchedulingIntegrationTest {
 
     @Test fun windowReuseDoesNotReachActionTimeForegroundChecks() {
         val check = source.substringAfter("private fun actionWindowReady(")
-            .substringBefore("fun onScreenshot()")
+            .substringBefore("private fun noteHold(")
         assertTrue(check.contains("val windows = windowList().orEmpty()"))
         assertTrue(check.contains("foreground.all { windowPkgOf(it) == pkg }"))
         assertFalse(check.contains("rootSnap"))
@@ -478,13 +498,20 @@ class EngineSchedulingIntegrationTest {
         val groups = detail.substringAfter("val groupRows = remember(")
             .substringBefore("val groupsByType =")
         assertTrue(groups.contains("repo.gkdByApp[pkg].orEmpty()"))
+        assertTrue(groups.contains("repo.auxByApp[pkg].orEmpty()"))
+        assertTrue(groups.contains(".groupBy { it.nativeSourceKey to it.groupName }"))
+        assertTrue(groups.contains("settings.setAuxGroupEnabled(pkg, source, name, on)"))
         assertFalse(groups.contains("globalSplashRules"))
+        val category = detail.substringAfter("if (usable) {").substringBefore("AnimatedVisibility(visible = tExpanded)")
+        assertTrue(category.contains("rules.first().nativeSourceKey == null && rules.none { it.defaultEnabled == false }"))
+        assertTrue(category.contains("rules.none { it.requiresDanmuConsent }"))
+        assertFalse(category.contains("individualDanmu = true"))
         val hits = detail.substringAfter("val groupStats = remember(")
             .substringBefore("val globalSplashUsable =")
         assertTrue(hits.contains("hitStatsByGroup(pkg, allHits, repo.gkdByApp[pkg].orEmpty())"))
         assertFalse(hits.contains("globalSplashRules"))
         assertTrue(detail.contains("repo.typesFor("))
-        assertTrue(detail.contains("val count = maxOf(types[t.key] ?: 0, tGroups.sumOf { it.third.size })"))
+        assertTrue(detail.contains("val count = maxOf(types[t.key] ?: 0, tGroups.sumOf { it.third.size } + tCustom.size)"))
     }
 
     @Test fun appDetailSystemWhitelistUsesRepositoryDefaultsAndRemainsUserRemovable() {

@@ -16,9 +16,13 @@ import android.widget.Toast
 import com.sheepskip.app.data.*
 import com.sheepskip.app.engine.Rule
 import com.sheepskip.app.engine.RuleEngine
+import com.sheepskip.app.engine.RecordingTarget
 import com.sheepskip.app.engine.RuleRepository
+import com.sheepskip.app.engine.LearningSnapshot
+import com.sheepskip.app.engine.LearningSnapshotStore
 import android.util.LruCache
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -30,7 +34,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 open class SkipService : AccessibilityService() {
 
-    internal enum class PaymentPage { ORDINARY, LAUNCH, SENSITIVE, UNKNOWN_FINANCIAL }
+    internal enum class PaymentPage { ORDINARY, LAUNCH, HOME, SENSITIVE, UNKNOWN_FINANCIAL }
 
     companion object {
         /** 节点快照最多记多少个节点 / 多深。 */
@@ -50,8 +54,7 @@ open class SkipService : AccessibilityService() {
             "bank", "icbc", "ccb", "abchina", "boc.", "cmb", "cmbc", "spdb",
             "citic", "cebbank", "psbc", "pingan", "unionpay", "wallet"
         )
-        private val PAYMENT_ACT_HINTS = listOf("pay", "cashier", "wallet", "remittance", "transfer", "withdraw")
-        private val FINANCIAL_AUTH_HINTS = listOf("verify", "verification", "auth", "login", "password", "security", "pinentry")
+        private val PAYMENT_ACT_HINTS = listOf("payment", "cashier", "remittance", "withdraw", "qrpay", "paypassword", "payconfirm")
         private val LAUNCH_PAGE_NAMES = setOf("SplashActivity", "WelcomeActivity", "LaunchActivity", "LauncherActivity", "StartupActivity")
 
         internal fun isFinancialHost(pkg: String?): Boolean {
@@ -67,31 +70,56 @@ open class SkipService : AccessibilityService() {
             val cls = activity.orEmpty()
             val relative = cls.removePrefix("$p.").lowercase().replace("alipay", "")
             val financial = isFinancialHost(p)
-            if (PAYMENT_ACT_HINTS.any(relative::contains) ||
-                (financial && FINANCIAL_AUTH_HINTS.any(relative::contains))) return PaymentPage.SENSITIVE
+            val moneyTransfer = "transfer" in relative &&
+                !listOf("filetransfer", "datatransfer", "mediatransfer").any(relative::contains) &&
+                (financial || "remittance" in relative || "wallet" in relative || p == "com.tencent.mm" || "alipay" in p.lowercase())
+            val payComponent = Regex("(^|[.\\x24_])pay([.\\x24_]|activity|fragment|dialog|ui|\\z)").containsMatchIn(relative)
+            if (PAYMENT_ACT_HINTS.any(relative::contains) || moneyTransfer || payComponent ||
+                relative.contains("securekeyboard") || relative.contains("safekeyboard") ||
+                relative.contains("安全键盘")) return PaymentPage.SENSITIVE
             if (!financial) return PaymentPage.ORDINARY
+            // 已确认首页允许专属广告规则；不能只凭含有 Main/Home 的模糊类名放行。
+            if (p == "com.shengjingbank.mobile.cust" && cls == "com.csii.iap.ui.HomeActivity")
+                return PaymentPage.HOME
             // 精确组件或本包明确启动页。包名是未知页面的保守证据，不等于开屏也是支付。
             if ((p == BESTPAY_PACKAGE && cls == BESTPAY_MAIN_ACTIVITY) ||
                 (p == CMB_PACKAGE && cls == CMB_LAUNCH_ACTIVITY) ||
                 (cls.startsWith("$p.") && cls.substringAfterLast('.') in LAUNCH_PAGE_NAMES)) return PaymentPage.LAUNCH
-            return PaymentPage.UNKNOWN_FINANCIAL
+            return if (!cls.startsWith("$p.")) PaymentPage.UNKNOWN_FINANCIAL else PaymentPage.ORDINARY
+        }
+
+        internal fun learningPageAllowed(pkg: String, activity: String?, ownPackage: String): Boolean {
+            if (pkg == ownPackage || activity.isNullOrBlank()) return false
+            if (activity.startsWith("$pkg.")) return true
+            // 页面身份与支付保护分离：手动采集允许金融页，仍不把 View 类当 Activity。
+            return !activity.startsWith("android.") &&
+                !activity.startsWith("com.android.") && '.' in activity &&
+                (activity.endsWith("Activity") || activity.endsWith("Fragment"))
         }
 
         internal fun keepPaymentProtection(page: PaymentPage, owner: String?, window: Int,
             pkg: String?, activity: String?, windowId: Int, fullScreen: Boolean, alreadyQuiet: Boolean): Boolean = when (page) {
-            PaymentPage.SENSITIVE, PaymentPage.UNKNOWN_FINANCIAL -> true
-            PaymentPage.LAUNCH -> owner == pkg &&
-                (pkg == BESTPAY_PACKAGE || !fullScreen || window < 0 || windowId < 0 || window == windowId)
+            PaymentPage.SENSITIVE -> true
+            PaymentPage.LAUNCH, PaymentPage.HOME -> false
+            PaymentPage.UNKNOWN_FINANCIAL -> alreadyQuiet && owner == pkg && window == windowId
+            // A transparent tile is not evidence that the protected app underneath has gone away.
             PaymentPage.ORDINARY -> alreadyQuiet && (pkg.isNullOrEmpty() || pkg == "com.android.systemui" ||
+                (pkg == "com.sheepskip.app" && activity == LearningTileActivity::class.java.name) ||
                 activity.isNullOrEmpty() || activity.startsWith("android.") || activity.startsWith("com.android.internal.") ||
                 !(fullScreen && windowId >= 0 && activity.startsWith("$pkg.")) &&
                     !WindowPageClass.isPage(pkg, activity, declared = false))
         }
 
+        internal fun financialRuleAllowed(page: PaymentPage, rule: Rule, pkg: String): Boolean =
+            page != PaymentPage.SENSITIVE
+
         private val NEXT_CONNECTION = AtomicLong(0L)
         @Volatile
         var instance: SkipService? = null
-            private set
+            private set(value) {
+                field = value
+                AppState.accessibilityChanged()
+            }
 
         /** 实际已绑定主服务，且系统授权仍有效。 */
         fun isEnabled(context: Context): Boolean =
@@ -173,15 +201,102 @@ open class SkipService : AccessibilityService() {
     private val directMarker by lazy { com.sheepskip.app.ai.DirectMarkOverlay(this) }
     @Volatile private var directMarkerStarted = false
     @Volatile private var directMarkPageGeneration = 0L
+    internal var snapshotPageGeneration = 0L
+        private set
     val directMarkState get() = directMarker.state
     val directMarkActive: Boolean get() = directMarkerStarted && directMarker.state.value.active
+    internal val snapshotWindow get() = if (directMarkActive) directMarker.learningWindow else null
+
+    internal val learning by lazy { LearningControlOverlay(this) }
+    private fun learningStandbyAllowed() = instance === this && engine != null && !sleeping && screenWorkAllowed &&
+        !settings.silentMode && !directMarkActive && !com.sheepskip.app.priv.AutomationRuntime.isSelected(this)
+
+    internal fun learningAllowed() = learningStandbyAllowed()
+    internal fun manualInputRequested() = directMarkActive || learning.visible || settings.captureEnabled ||
+        settings.runLogEnabled || com.sheepskip.app.data.LogArchives.status.value.active || aiCaptureRequested
+
+    internal fun resolveLearningTarget(done: (Result<RecordingTarget?>) -> Unit) {
+        val eng = engine ?: return done(Result.failure(IllegalStateException("服务未就绪")))
+        val connection = connectionGeneration
+        val generation = eventGeneration
+        eng.post {
+            val result = runCatching {
+                check(generation == eventGeneration && learningAllowed()) { "页面已切换，请重新点录制" }
+                eng.captureTarget()
+            }
+            mainHandler.post {
+                if (engine === eng && connectionGeneration == connection && learningAllowed() && generation == eventGeneration)
+                    done(result)
+                else done(Result.failure(IllegalStateException("页面已切换，请重新点录制")))
+            }
+        }
+    }
 
     fun startDirectMark(appId: String, goal: String, scene: com.sheepskip.app.ai.AiRecordingScene,
         colors: com.sheepskip.app.ui.theme.LsColors) {
         check(engine != null && instance === this && screenWorkAllowed && !sleeping && !settings.silentMode)
-        require(appId.isBlank() || (!settings.isWhitelisted(appId) && !isFinancialHost(appId))) { "白名单或金融应用不参与录制" }
+        check(!learning.visible) { "请先结束悬浮学习" }
+        require(appId.isBlank() || !settings.isWhitelisted(appId)) { "白名单应用不参与录制" }
         directMarkerStarted = true
         directMarker.start(appId, goal, scene, colors)
+    }
+
+    internal fun startSnapshotLearning(colors: com.sheepskip.app.ui.theme.LsColors, includeImage: Boolean = true) {
+        check(com.sheepskip.app.priv.AutomationRuntime.isSelected(this) == false) {
+            SnapshotLearningGate.AUTOMATION_MESSAGE
+        }
+        check(A11yRestore.isMainAuthorized(this)) { SnapshotLearningGate.ACCESSIBILITY_OFF_MESSAGE }
+        // A tile may arm the button while the app is starting. Capture still requires a safe page.
+        check(learningStandbyAllowed() && !learning.visible && !settings.captureEnabled) { "请先开启普通无障碍守护并停止其他录制" }
+        check(android.os.Build.VERSION.SDK_INT >= 30) { "冻结画面需要 Android 11，可使用连续录制" }
+        directMarkerStarted = true
+        directMarker.start("", "", com.sheepskip.app.ai.AiRecordingScene.Popup, colors,
+            learning = com.sheepskip.app.engine.SnapshotWindow(includeImage))
+        check(snapshotWindow != null) { directMarker.state.value.message }
+        engine?.pauseForSnapshot()
+        refreshLearningDelivery()
+    }
+
+    @Volatile internal var recordingStepBatch = 0L
+        private set
+
+    // 保留历史隔离测试的接口；不再开启可能触发系统拦截的冻结补选链路。
+    @Suppress("UNUSED_PARAMETER")
+    internal fun startRecordingStep(colors: com.sheepskip.app.ui.theme.LsColors, id: Long): Unit =
+        error("连续录制已改为正常点击采集，不再支持冻结补选")
+
+    internal fun recordingSelectionEnded(id: Long) {
+        if (id <= 0L) return
+        if (recordingStepBatch == id) recordingStepBatch = 0L
+        engine?.endRecordingSelection(id)
+        learning.selectionEnded(id)
+        refreshLearningDelivery()
+    }
+
+    internal fun saveRecordingSelection(candidate: LearnCandidate, identity: com.sheepskip.app.ai.AiRecordingContext,
+        id: Long, tree: com.sheepskip.app.ai.AiSnapshot, targetId: Int, done: (Result<Boolean>) -> Unit) {
+        val eng = engine ?: return done(Result.failure(IllegalStateException("服务已断开")))
+        eng.post {
+            val result = runCatching {
+                check(recordingStepBatch == id && markedEvidenceAllowed(candidate.pkg, identity)) { "本次选取已失效" }
+                com.sheepskip.app.engine.SnapshotLearning.verify(tree, targetId, candidate)
+                check(recordingStepBatch == id && markedEvidenceAllowed(candidate.pkg, identity)) { "本次选取已取消" }
+                eng.saveRecordingSelection(candidate.copy(appName = com.sheepskip.app.engine.AppNames.get(this, candidate.pkg)), id)
+            }
+            mainHandler.post { done(result) }
+        }
+    }
+
+    internal fun saveMarkedLearning(candidate: LearnCandidate, identity: com.sheepskip.app.ai.AiRecordingContext) {
+        // Saving uses only the detached snapshot and captured identity. The source window may
+        // already have disappeared, and its SnapshotWindow is not evidence ownership.
+        fun current() = markedEvidenceAllowed(candidate.pkg, identity) && !settings.captureEnabled
+        check(current()) { "录制已失效" }
+        val appName = runCatching { packageManager.getApplicationLabel(packageManager.getApplicationInfo(candidate.pkg, 0)).toString() }
+            .getOrDefault(candidate.pkg)
+        store.addSnapshotDraft(candidate.copy(appName = appName)) {
+            check(current()) { "录制已失效" }
+        }
     }
 
     fun stopDirectMark() { if (directMarkerStarted) directMarker.stop() }
@@ -191,18 +306,94 @@ open class SkipService : AccessibilityService() {
         }
     }
 
+    private class SnapshotSaveFailure(cause: Exception) : IllegalStateException(
+        if (cause is IllegalArgumentException) "控件快照未通过安全或大小检查" else "控件快照写入失败，请检查本机存储", cause)
+
+    /** One bounded, explicit capture of exposed same-app windows; no synthetic cross-window tree. */
+    @Suppress("DEPRECATION")
+    private fun snapshotWindows(pkg: String, selected: Int, tree: com.sheepskip.app.ai.AiSnapshot,
+        eng: RuleEngine, session: com.sheepskip.app.engine.SnapshotWindow,
+        current: () -> Boolean): List<com.sheepskip.app.engine.SnapshotWindowLayer> {
+        val live = windows
+        val started = android.os.SystemClock.elapsedRealtime()
+        var nodes = tree.nodes.size
+        try {
+            val candidates = live.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                (Build.VERSION.SDK_INT < 30 || it.displayId == android.view.Display.DEFAULT_DISPLAY) }.sortedByDescending { it.layer }
+            check(candidates.singleOrNull { it.id == selected && it.isActive && it.isFocused } != null) { "前台窗口已变化" }
+            require(candidates.size <= 32) { "当前窗口过多，请关闭部分窗口后重拍" }
+            session.trackWindows(candidates.mapTo(mutableSetOf()) { it.id })
+            fun bounds(window: AccessibilityWindowInfo) = android.graphics.Rect().let { rect ->
+                window.getBoundsInScreen(rect)
+                listOf(rect.left, rect.top, rect.right, rect.bottom)
+            }
+            fun signature(items: List<AccessibilityWindowInfo>) = items.filter {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    (Build.VERSION.SDK_INT < 30 || it.displayId == android.view.Display.DEFAULT_DISPLAY)
+            }.map { listOf(it.id, it.layer, if (it.isActive) 1 else 0, if (it.isFocused) 1 else 0) + bounds(it) }.sortedBy { it.first() }
+            val initialWindows = signature(live)
+            val revisions = candidates.associate { it.id to session.revision(it.id) }
+            val result = arrayListOf<com.sheepskip.app.engine.SnapshotWindowLayer>()
+            for (window in candidates) {
+                if (window.id == selected) {
+                    result.add(com.sheepskip.app.engine.SnapshotWindowLayer(selected, window.layer, true, true, tree,
+                        bounds = bounds(window)))
+                    continue
+                }
+                // Enumerate application windows on this display, including nonfocused same-app overlays.
+                // Unreadable roots are explicitly unconfirmed, never claimed as same-app content.
+                val revision = session.revision(window.id)
+                var root: AccessibilityNodeInfo? = runCatching { window.root }.getOrNull()
+                try {
+                    val owned = root
+                    if (owned == null) {
+                        result.add(com.sheepskip.app.engine.SnapshotWindowLayer(window.id, window.layer,
+                            window.isActive, window.isFocused, status = "归属未确认或系统未提供控件",
+                            bounds = bounds(window)))
+                        continue
+                    }
+                    if (owned.packageName?.toString() != pkg || owned.windowId != window.id) continue
+                    val activity = eng.snapshotActivity(pkg, window.id)
+                        ?: session.hostFor(pkg, window.id)?.activity
+                    var reason = "captured"
+                    val captured = runCatching {
+                        check(current() && android.os.SystemClock.elapsedRealtime() - started < 2000 && nodes < 1800) { "采集预算不足" }
+                        com.sheepskip.app.ai.captureAiNodes(pkg, activity,
+                            com.sheepskip.app.ai.AndroidAiCaptureNode(owned).also { root = null },
+                            { current() && session.revision(window.id) == revision &&
+                                android.os.SystemClock.elapsedRealtime() - started < 2000 },
+                            android.os.SystemClock::elapsedRealtimeNanos, maskSensitive = true)
+                    }.onFailure { reason = "未完整读取，请单独重拍" }.getOrNull()
+                    nodes += captured?.nodes?.size ?: 0
+                    result.add(com.sheepskip.app.engine.SnapshotWindowLayer(window.id, window.layer,
+                        window.isActive, window.isFocused, captured, reason, bounds(window)))
+                } finally { root?.recycle() }
+            }
+            check(current()) { "采集期间窗口已变化" }
+            val finalWindows = windows
+            try { check(signature(finalWindows) == initialWindows) { "采集期间窗口集合已变化，请重拍" } }
+            finally { finalWindows.forEach { it.recycle() } }
+            return result.map { entry ->
+                if (entry.windowId != selected && entry.tree != null &&
+                    session.revision(entry.windowId) != revisions[entry.windowId])
+                    entry.copy(tree = null, status = "读取期间已刷新，请单独重拍") else entry
+            }
+        } finally { live.forEach { it.recycle() } }
+    }
+
     /** Explicit capture shared by the service-owned marker. No live node escapes the engine lane. */
-    internal fun captureMarkedPage(appId: String,
-        done: (Result<Pair<com.sheepskip.app.ai.AiSnapshot, com.sheepskip.app.ai.AiRecordingContext>>) -> Unit) {
+    internal fun captureMarkedPage(appId: String, width: Int, height: Int, savedAt: Long = System.currentTimeMillis(),
+        onValidated: (() -> Unit)? = null, done: (Result<Pair<com.sheepskip.app.ai.AiSnapshot, com.sheepskip.app.ai.AiRecordingContext>>) -> Unit) {
         val eng = engine ?: return done(Result.failure(IllegalStateException("服务未就绪")))
         val connection = connectionGeneration
         val generation = directMarkPageGeneration
-        val activities = lastRealActivity.toMap()
+        val learningWindow = snapshotWindow
+        val activities = if (learningWindow == null) lastRealActivity.toMap() else emptyMap()
         eng.post {
             val result = runCatching {
-                fun allowed() = directMarkActive && instance === this && engine === eng &&
+                fun allowed() = directMarkActive && snapshotWindow === learningWindow && instance === this && engine === eng &&
                     connectionGeneration == connection && directMarkPageGeneration == generation && !sleeping && screenWorkAllowed &&
-                    !paymentQuiet && !paymentResumePending && !settings.silentMode && !settings.isWhitelisted(appId)
+                    !settings.silentMode && !settings.isWhitelisted(appId)
                 check(allowed()) { "录制或页面状态已变化" }
                 var owned: AccessibilityNodeInfo? = rootInActiveWindow
                 try {
@@ -210,43 +401,90 @@ open class SkipService : AccessibilityService() {
                     val targetApp = root.packageName?.toString() ?: error("无法识别当前应用")
                     require(targetApp != packageName && targetApp != "com.android.systemui" &&
                         (appId.isBlank() || targetApp == appId)) { "请切到目标应用页面" }
-                    require(!settings.isWhitelisted(targetApp) && !isFinancialHost(targetApp)) { "白名单或金融应用不参与录制" }
-                    val activity = activities[targetApp]
-                    require(paymentPage(targetApp, activity, packageName) == PaymentPage.ORDINARY) { "支付或金融页面不采集" }
+                    require(!settings.isWhitelisted(targetApp)) { "白名单应用不参与录制" }
                     val window = root.windowId
+                    val activity = if (learningWindow != null) eng.markedActivity(targetApp, window, learningWindow) else activities[targetApp]
+                    val controlsOnly = learningWindow != null && activity == null
+                    require(controlsOnly || learningPageAllowed(targetApp, activity, packageName)) { "无法确认页面所属应用" }
                     val captured = android.os.SystemClock.elapsedRealtime()
+                    learningWindow?.reading(window, targetApp)
+                    if (onValidated != null) mainHandler.post { onValidated() }
                     fun targetAllowed() = allowed() && !settings.isWhitelisted(targetApp)
                     val tree = com.sheepskip.app.ai.captureAiNodes(targetApp, activity,
                         com.sheepskip.app.ai.AndroidAiCaptureNode(root).also { owned = null }, ::targetAllowed,
-                        android.os.SystemClock::elapsedRealtimeNanos)
-                    check(allowed() && window >= 0) { "采集期间页面已变化" }
+                        android.os.SystemClock::elapsedRealtimeNanos, maskEmptySearch = learningWindow != null,
+                        maskSensitive = learningWindow != null)
+                    // captureAiNodes checks targetAllowed after the last live read. Its validation
+                    // and serialization operate on detached nodes, even if the ad ends meanwhile.
+                    if (learningWindow != null) {
+                        check(window >= 0 && !settings.isWhitelisted(targetApp) &&
+                            (!settings.captureEnabled || recordingStepBatch == settings.captureSince && settings.capturePkg == targetApp) && !settings.silentMode) {
+                            "保护状态已变化，未保存快照"
+                        }
+                        if (android.os.Build.VERSION.SDK_INT < 26) error("当前系统不支持保存控件快照")
+                        try {
+                            val windowLayers = snapshotWindows(targetApp, window, tree, eng, learningWindow, ::targetAllowed)
+                            RunLog.event("snapshot.windows", "windowId" to window,
+                                "nodeCount" to windowLayers.sumOf { it.tree?.nodes?.size ?: 0 })
+                            check(snapshotWindow === learningWindow && !sleeping &&
+                                !settings.isWhitelisted(targetApp) && !settings.silentMode) { "采集状态已变化" }
+                            LearningSnapshotStore(noBackupFilesDir).save(LearningSnapshot(tree,width,height,savedAt,
+                                windows = windowLayers, selectedWindow = window))
+                        } catch (e: Exception) {
+                            throw SnapshotSaveFailure(e)
+                        }
+                        RunLog.event("snapshot.saved", "windowId" to window, "route" to "controls",
+                            "nodeCount" to tree.nodes.size, "durationMs" to (android.os.SystemClock.elapsedRealtime() - captured))
+                    } else check(targetAllowed() && window >= 0) { "采集期间页面已变化" }
                     tree to com.sheepskip.app.ai.AiRecordingContext(connection, window, generation, captured)
                 } finally {
+                    if (onValidated == null) learningWindow?.endRead()
                     @Suppress("DEPRECATION")
                     owned?.recycle()
+                }
+            }
+            result.onFailure { failure ->
+                if (failure is SnapshotSaveFailure) {
+                    RunLog.event("snapshot.save_failure", "reason" to failure.cause?.javaClass?.simpleName)
+                } else {
+                    RunLog.event("snapshot.nodes_failure", "reason" to when {
+                        connectionGeneration != connection || engine !== eng -> "disconnected"
+                        directMarkPageGeneration != generation -> "page_changed"
+                        else -> failure.javaClass.simpleName
+                    })
                 }
             }
             mainHandler.post { done(result) }
         }
     }
 
-    /** A single user-requested image paired with the bounded node read. Never saved or uploaded. */
+    /** Layout mode ends at the detached tree. Only explicit image mode and AI marking need pixels. */
     internal fun captureMarkedFrame(appId: String, done: (Result<com.sheepskip.app.ai.DirectMarkFrame>) -> Unit) {
         if (android.os.Build.VERSION.SDK_INT < 30) {
             done(Result.failure(IllegalStateException("当前系统不支持冻结录制画面（需要 Android 11 及以上）")))
             return
         }
-        captureMarkedPage(appId) { page ->
+        val session = snapshotWindow
+        if (session != null) {
+            captureLearningFrame(appId, session, done)
+            return
+        }
+        val metrics = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        getSystemService(android.view.WindowManager::class.java).defaultDisplay.getRealMetrics(metrics)
+        RunLog.event("snapshot.request", "route" to "image")
+        captureMarkedPage(appId, metrics.widthPixels, metrics.heightPixels) { page ->
             page.fold(onSuccess = { (tree, identity) ->
+                // The separate AI marker still needs live ownership; learning uses its durable path above.
+                fun stillCurrent() = snapshotWindow == null && markedEvidenceAllowed(tree.appId, identity) &&
+                    directMarkPageGeneration == identity.pageGeneration
+                if (!stillCurrent()) return@fold done(Result.failure(IllegalStateException("录制或页面已变化，请重拍")))
                 val eng = engine ?: return@fold done(Result.failure(IllegalStateException("服务已断开")))
-                val metrics = android.util.DisplayMetrics()
-                @Suppress("DEPRECATION")
-                getSystemService(android.view.WindowManager::class.java).defaultDisplay.getRealMetrics(metrics)
                 val callback = object : android.accessibilityservice.AccessibilityService.TakeScreenshotCallback {
                     override fun onSuccess(result: android.accessibilityservice.AccessibilityService.ScreenshotResult) {
                         val image = runCatching {
                             result.hardwareBuffer.use { buffer ->
-                                check(markedEvidenceAllowed(tree.appId, identity) && directMarkPageGeneration == identity.pageGeneration) {
+                                check(stillCurrent()) {
                                     "截取期间页面已变化，请在广告出现时再点一次"
                                 }
                                 require(buffer.width == metrics.widthPixels && buffer.height == metrics.heightPixels &&
@@ -259,8 +497,9 @@ open class SkipService : AccessibilityService() {
                         }
                         mainHandler.post {
                             image.fold(onSuccess = { bitmap ->
-                                if (markedEvidenceAllowed(tree.appId, identity) && directMarkPageGeneration == identity.pageGeneration) {
-                                    done(Result.success(com.sheepskip.app.ai.DirectMarkFrame(tree, identity, bitmap)))
+                                // Buffer and tree were paired before the CPU copy. Do not discard a frozen pair on a later tick.
+                                if (stillCurrent()) {
+                                    done(Result.success(com.sheepskip.app.ai.DirectMarkFrame(tree, identity, bitmap.width, bitmap.height, bitmap)))
                                 } else {
                                     bitmap.recycle()
                                     done(Result.failure(IllegalStateException("截取期间页面已变化，请重试")))
@@ -269,6 +508,7 @@ open class SkipService : AccessibilityService() {
                         }
                     }
                     override fun onFailure(errorCode: Int) {
+                        RunLog.event("snapshot.image_failure", "reason" to "system_$errorCode")
                         mainHandler.post { done(Result.failure(IllegalStateException(when (errorCode) {
                             ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> "该页面禁止截取，不能冻结录制"
                             ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "截屏能力尚未就绪，请检查无障碍连接"
@@ -278,9 +518,164 @@ open class SkipService : AccessibilityService() {
                     }
                 }
                 try {
+                    RunLog.event("snapshot.image_request", "windowId" to identity.windowId)
                     takeScreenshot(android.view.Display.DEFAULT_DISPLAY, java.util.concurrent.Executor { task -> eng.post { task.run() } }, callback)
-                } catch (e: Exception) { done(Result.failure(e)) }
+                } catch (e: Exception) {
+                    RunLog.event("snapshot.image_failure", "reason" to e.javaClass.simpleName)
+                    done(Result.failure(e))
+                }
             }, onFailure = { done(Result.failure(it)) })
+        }
+    }
+
+    /** GKD captures nodes and pixels in parallel; neither branch controls the source application. */
+    @androidx.annotation.RequiresApi(30)
+    private fun captureLearningFrame(appId: String, session: com.sheepskip.app.engine.SnapshotWindow,
+        done: (Result<com.sheepskip.app.ai.DirectMarkFrame>) -> Unit) {
+        val metrics = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        getSystemService(WindowManager::class.java).defaultDisplay.getRealMetrics(metrics)
+        val generation = directMarkPageGeneration
+        val savedAt = System.currentTimeMillis()
+        var page: Pair<com.sheepskip.app.ai.AiSnapshot, com.sheepskip.app.ai.AiRecordingContext>? = null
+        var bitmap: android.graphics.Bitmap? = null
+        // 用户主动快照统一取当前画面；系统安全窗口仍由截图 API 拒绝。
+        var imageReady = !session.includeImage
+        var finished = false
+        var imageReason = "unavailable"
+        lateinit var watchdog: Runnable
+        fun complete() {
+            val (tree, identity) = page ?: return
+            if (!imageReady || finished) return
+            finished = true
+            session.endRead()
+            mainHandler.removeCallbacks(watchdog)
+            val owned = bitmap
+            bitmap = null
+            // Only a paired image may be shown. Detached nodes are already durable if pixels failed.
+            Thread {
+                val result = runCatching {
+                    val archive = LearningSnapshotStore(noBackupFilesDir)
+                    val saved = checkNotNull(archive.load(savedAt))
+                    check(saved.savedAt == savedAt && saved.tree == tree && saved.width == metrics.widthPixels && saved.height == metrics.heightPixels) {
+                        "快照已被替换，请重新打开"
+                    }
+                    var imageSaved = false
+                    if (owned != null && !tree.complete) imageReason = "incomplete_nodes"
+                    if (owned != null && tree.complete) {
+                        runCatching {
+                            val bytes = java.io.ByteArrayOutputStream().use { out ->
+                                check(owned.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out))
+                                out.toByteArray()
+                            }
+                            archive.attachScreenshot(saved, bytes)
+                        }.onSuccess { imageSaved = true }.onFailure {
+                            imageReason = "save_failed"
+                            RunLog.event("snapshot.image_failure", "reason" to imageReason)
+                            // A failed PNG must not turn a successfully committed node copy into a failed capture.
+                            check(archive.load(savedAt) == saved) { "快照已被替换，请重新打开" }
+                        }
+                    }
+                    val explanation = when (imageReason) {
+                        "unknown_page" -> "未确认页面名，仅保留安全控件"
+                        "page_changed" -> "取图时页面已变化"
+                        "timeout" -> "截屏超时"
+                        "invalid_dimensions" -> "截屏尺寸与节点不一致"
+                        "incomplete_nodes" -> "节点不完整，未保存图片"
+                        "capture_failed" -> "截屏数据无法读取"
+                        "save_failed" -> "图片保存失败"
+                        "system_$ERROR_TAKE_SCREENSHOT_SECURE_WINDOW" -> "该画面禁止截取"
+                        "system_$ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS" -> "截屏连接不可用"
+                        "system_$ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT" -> "截屏间隔过短"
+                        else -> "未能取得截图"
+                    }
+                    LearningSnapshotStore.notice.value = if (!imageSaved && session.includeImage)
+                        "节点已保存；$explanation，显示静态控件布局" else ""
+                    RunLog.event("snapshot.complete", "pkg" to tree.appId, "windowId" to identity.windowId,
+                        "route" to if (imageSaved) "image" else "controls", "reason" to if (imageSaved) "paired" else imageReason)
+                    val preview = if (recordingStepBatch > 0L && imageSaved) archive.load(savedAt)?.screenshotBytes()?.let {
+                        android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size)
+                    } else null
+                    com.sheepskip.app.ai.DirectMarkFrame(tree,identity,metrics.widthPixels,metrics.heightPixels, preview, savedAt)
+                }
+                owned?.recycle()
+                mainHandler.post { done(result) }
+            }.apply { name = "snapshot-local-save" }.start()
+        }
+        watchdog = Runnable {
+            if (!finished && !imageReady) {
+                imageReady = true
+                imageReason = "timeout"
+                complete()
+            }
+        }
+        RunLog.event("snapshot.request", "route" to if (session.includeImage) "image" else "controls")
+        fun requestScreenshot() {
+            if (!session.includeImage || finished) return
+            if (snapshotWindow !== session || directMarkPageGeneration != generation || instance !== this) {
+                imageReady = true
+                imageReason = "page_changed"
+                complete()
+                return
+            }
+            mainHandler.postDelayed(watchdog, 2000)
+            try {
+                RunLog.event("snapshot.image_request", "route" to "display")
+                val callback = object : TakeScreenshotCallback {
+                        override fun onSuccess(result: ScreenshotResult) {
+                            val copyResult = runCatching {
+                                result.hardwareBuffer.use { buffer ->
+                                    check(!finished && !imageReady) { "capture_finished" }
+                                    check(snapshotWindow === session && directMarkPageGeneration == generation) { "page_changed" }
+                                    require(buffer.width.toLong() * buffer.height <= 12_000_000L) { "invalid_dimensions" }
+                                    require(buffer.width == metrics.widthPixels && buffer.height == metrics.heightPixels) { "invalid_dimensions" }
+                                    val hardware = checkNotNull(android.graphics.Bitmap.wrapHardwareBuffer(buffer, result.colorSpace))
+                                    try {
+                                        checkNotNull(hardware.copy(android.graphics.Bitmap.Config.ARGB_8888, false))
+                                    } finally { hardware.recycle() }
+                                }
+                            }
+                            val copy = copyResult.getOrNull()
+                            if (finished || imageReady) { copy?.recycle(); return }
+                            bitmap = copy
+                            if (copy == null) imageReason = when (copyResult.exceptionOrNull()?.message) {
+                                "page_changed" -> "page_changed"
+                                "invalid_dimensions" -> "invalid_dimensions"
+                                else -> "capture_failed"
+                            }
+                            imageReady = true
+                            complete()
+                        }
+                        override fun onFailure(errorCode: Int) {
+                            if (finished || imageReady) return
+                            imageReason = "system_$errorCode"
+                            RunLog.event("snapshot.image_failure", "reason" to imageReason)
+                            imageReady = true
+                            complete()
+                        }
+                    }
+                takeScreenshot(android.view.Display.DEFAULT_DISPLAY, mainExecutor, callback)
+            } catch (error: Exception) {
+                imageReason = error.javaClass.simpleName
+                imageReady = true
+                RunLog.event("snapshot.image_failure", "reason" to imageReason)
+            }
+        }
+        captureMarkedPage(appId, metrics.widthPixels, metrics.heightPixels, savedAt, ::requestScreenshot) { result ->
+            result.fold(onSuccess = {
+                page = it
+                // The detached tree is already committed. A later countdown tick must not
+                // invalidate an image captured for that same page while its callback is queued.
+                complete()
+            }, onFailure = {
+                if (!finished) {
+                    finished = true
+                    session.endRead()
+                    mainHandler.removeCallbacks(watchdog)
+                    bitmap?.recycle(); bitmap = null
+                    done(Result.failure(it))
+                }
+            })
         }
     }
 
@@ -288,9 +683,10 @@ open class SkipService : AccessibilityService() {
     internal fun markedEvidenceAllowed(appId: String, identity: com.sheepskip.app.ai.AiRecordingContext): Boolean =
         directMarkActive && instance === this && connectionGeneration == identity.connectionId &&
             engine != null && !sleeping && screenWorkAllowed && !settings.silentMode &&
-            !settings.isWhitelisted(appId) && !isFinancialHost(appId)
+            !settings.isWhitelisted(appId)
 
     private val aiCaptureToken = AtomicLong()
+    @Volatile private var aiCaptureRequested = false
     val aiCaptureStatus = kotlinx.coroutines.flow.MutableStateFlow("尚未采集")
     private var aiCapturePending: Runnable? = null
 
@@ -300,6 +696,8 @@ open class SkipService : AccessibilityService() {
         val token = aiCaptureToken.get()
         val connection = connectionGeneration
         val eng = engine ?: error("无障碍服务尚未就绪")
+        aiCaptureRequested = true
+        refreshLearningDelivery()
         aiCaptureStatus.value = "5秒后采集一次，请切换到目标页面"
         val trigger = Runnable {
             aiCapturePending = null
@@ -308,9 +706,13 @@ open class SkipService : AccessibilityService() {
             eng.post {
                 fun allowed() = aiCaptureToken.get() == token && instance === this &&
                     connectionGeneration == connection && engine === eng && !sleeping && screenWorkAllowed &&
-                    !paymentQuiet && !paymentResumePending && !settings.silentMode
+                    !settings.silentMode
                 if (!allowed()) {
-                    if (aiCaptureToken.get() == token) aiCaptureStatus.value = "采集已停止：服务或保护状态变化"
+                    if (aiCaptureToken.get() == token) {
+                        aiCaptureStatus.value = "采集已停止：服务或保护状态变化"
+                        aiCaptureRequested = false
+                        refreshLearningDelivery()
+                    }
                     return@post
                 }
                 var ownedRoot: AccessibilityNodeInfo? = null
@@ -324,11 +726,12 @@ open class SkipService : AccessibilityService() {
                         "请切换到非白名单的目标应用"
                     }
                     val activity = activities[pkg]
-                    require(paymentPage(pkg, activity, packageName) == PaymentPage.ORDINARY) { "支付或金融页面不采集" }
+                    require(learningPageAllowed(pkg, activity, packageName)) { "无法确认页面身份" }
                     val window = root.windowId
                     val snapshot = com.sheepskip.app.ai.captureAiNodes(pkg, activity,
                         com.sheepskip.app.ai.AndroidAiCaptureNode(root).also { ownedRoot = null },
-                        { allowed() && eventGeneration == generation }, android.os.SystemClock::elapsedRealtimeNanos)
+                        { allowed() && eventGeneration == generation }, android.os.SystemClock::elapsedRealtimeNanos,
+                        maskSensitive = true)
                     check(allowed() && eventGeneration == generation && window >= 0)
                     com.sheepskip.app.ai.AiAssistantStore(java.io.File(noBackupFilesDir, "ai-assistant")).saveSnapshot(snapshot)
                     if (aiCaptureToken.get() == token) aiCaptureStatus.value =
@@ -338,6 +741,10 @@ open class SkipService : AccessibilityService() {
                 } finally {
                     @Suppress("DEPRECATION")
                     ownedRoot?.recycle()
+                    if (aiCaptureToken.get() == token) {
+                        aiCaptureRequested = false
+                        refreshLearningDelivery()
+                    }
                 }
             }
         }
@@ -349,6 +756,8 @@ open class SkipService : AccessibilityService() {
         aiCaptureToken.incrementAndGet()
         aiCapturePending?.let(mainHandler::removeCallbacks)
         aiCapturePending = null
+        aiCaptureRequested = false
+        refreshLearningDelivery()
         aiCaptureStatus.value = "采集已取消"
     }
 
@@ -372,6 +781,8 @@ open class SkipService : AccessibilityService() {
     }
 
     private fun retireConnection() {
+        learning.cancel("服务断连")
+        if (directMarkActive) RunLog.event("snapshot.service_interrupt", "reason" to "disconnected")
         stopDirectMark()
         startup.disconnect()
         screenWorkAllowed = false
@@ -381,7 +792,6 @@ open class SkipService : AccessibilityService() {
         engine?.dispose()
         engine = null
         unregisterScreenReceiver()
-        unregisterScreenshotWatcher()
         mainHandler.removeCallbacksAndMessages(null)
         screenCheckQueued.set(false)
         removeSkipToastOverlay()
@@ -426,6 +836,7 @@ open class SkipService : AccessibilityService() {
         store = Store(applicationContext)
         RunLog.i("A11Y main bound")
         Thread { A11yRestore.recordBind(applicationContext, connectionGeneration) }.start()
+        A11yRestore.reconcileInputService(applicationContext)
         /*
          * 全量 logcat 模式。
          *
@@ -461,7 +872,6 @@ open class SkipService : AccessibilityService() {
         ensureEngine()
         AppState.serviceRunning.value = true
         registerScreenReceiver()
-        registerScreenshotWatcher()
         // 先注册广播再读取当下实态；重连只做这一条对账路径，不按旧 sleeping 猜测。
         contentEventsOn = false
         reconcileScreenState("service-connected", forceMask = true)
@@ -514,7 +924,7 @@ open class SkipService : AccessibilityService() {
                 if (instance !== this@SkipService || sleeping || !screenWorkAllowed ||
                     eventGeneration != paymentGeneration
                 ) return@post
-                if (paymentPage(cur, null, packageName) != PaymentPage.ORDINARY) setPaymentQuiet(true)
+                if (paymentPage(cur, null, packageName) == PaymentPage.SENSITIVE) setPaymentQuiet(true)
             }
         }.apply { name = "sheepskip-service-payment" }.start()
         /*
@@ -538,20 +948,25 @@ open class SkipService : AccessibilityService() {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
             if (!isCurrentConnection(connection)) return@Thread
             val t0 = android.os.SystemClock.elapsedRealtime()
-            val counts = readCounts((application as SkipApp).repo, bindingSettings)
+            val counts = readCounts(bindingSettings)
+            val beforeHits = AppState.ruleHits.value
             val hits = bindingStore.loadRuleHits()
+            val beforeLoad = AppState.records.value
             val records = bindingStore.loadRecords()
+            val beforePending = AppState.pendingLearns.value
+            val beforeLearned = AppState.learnedRules.value
+            val beforeUserRules = AppState.userRules.value
             val pending = bindingStore.loadPending()
             val learned = bindingStore.loadLearnedRules()
             val userRules = bindingStore.loadUserRules()
             mainHandler.post {
                 if (!isCurrentConnection(connection)) return@post
                 publishCounts(counts)
-                AppState.ruleHits.value = hits
-                AppState.records.value = records
-                AppState.pendingLearns.value = pending
-                AppState.learnedRules.value = learned
-                AppState.userRules.value = userRules
+                AppState.ruleHits.compareAndSet(beforeHits, hits)
+                AppState.records.compareAndSet(beforeLoad, records)
+                AppState.pendingLearns.compareAndSet(beforePending, pending)
+                AppState.learnedRules.compareAndSet(beforeLearned, learned)
+                AppState.userRules.compareAndSet(beforeUserRules, userRules)
                 RunLog.i("STARTUP 服务数据装载完成 (${android.os.SystemClock.elapsedRealtime() - t0}ms, 后台线程)")
             }
         }.start()
@@ -567,17 +982,62 @@ open class SkipService : AccessibilityService() {
     private var engineNullAt = 0L
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        val receivedUptime = android.os.SystemClock.uptimeMillis()
+        try {
+            dispatchAccessibilityEvent(event, receivedUptime)
+        } finally {
+            val cost = android.os.SystemClock.uptimeMillis() - receivedUptime
+            if (cost >= 32L && RunLog.isEnabled()) {
+                RunLog.sampleEvent("native:callback:${event.eventType}:${event.windowId}", 2_000L,
+                    "native.callback", "pkg" to event.packageName?.toString(),
+                    "eventType" to event.eventType, "windowId" to event.windowId,
+                    "queueDelayMs" to (receivedUptime - event.eventTime).coerceAtLeast(0),
+                    "durationMs" to cost)
+            }
+        }
+    }
+
+    private fun dispatchAccessibilityEvent(event: AccessibilityEvent, receivedUptime: Long) {
+        val evPkg = event.packageName?.toString()
+        val t = event.eventType
+        // 只诊断目标应用的单击；入口闸门前不读取控件或页面文字。
+        val recordingInput = com.sheepskip.app.engine.isRecordingClick(t) &&
+            this::settings.isInitialized && settings.captureEnabled && evPkg == settings.capturePkg
+        if (recordingInput) {
+            RunLog.event("recording.input_received", "pkg" to evPkg, "eventType" to t,
+                "windowId" to event.windowId, "eventClass" to event.className?.toString(),
+                "queueDelayMs" to (android.os.SystemClock.uptimeMillis() - event.eventTime).coerceAtLeast(0),
+                "entryGate" to when {
+                    instance !== this -> "stale_instance"
+                    signatureRejected -> "signature_rejected"
+                    com.sheepskip.app.priv.AutomationRuntime.selected -> "automation_selected"
+                    else -> "passed"
+                },
+                "reason" to when {
+                    sleeping || !screenWorkAllowed -> "screen_blocked"
+                    settings.silentMode -> "silent"
+                    paymentQuiet || paymentResumePending -> "payment_manual"
+                    engine == null -> "engine_pending"
+                    else -> "received"
+                })
+        }
         if (instance !== this) return
         if (signatureRejected) return
         if (com.sheepskip.app.priv.AutomationRuntime.selected) return
-        val evPkg = event.packageName?.toString()
-        val t = event.eventType
         val windowEvent = t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || t == AccessibilityEvent.TYPE_WINDOWS_CHANGED
         val markPageEvent = t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             t == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED || t == AccessibilityEvent.TYPE_VIEW_SCROLLED
-        if (directMarkerStarted && evPkg != packageName && markPageEvent) {
-            // Used only while pairing nodes with the screenshot; detached frames stay selectable.
-            directMarkPageGeneration++
+        if (directMarkActive && evPkg != packageName && markPageEvent) {
+            // Only a known, distinct backing window may refresh without invalidating the popup.
+            // Window transitions always win, including a change back to the host Activity.
+            val backingRefresh = t != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                snapshotWindow?.backingChanged(event.windowId, evPkg) == true
+            if (!backingRefresh && (t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || t == AccessibilityEvent.TYPE_VIEW_SCROLLED))
+                snapshotPageGeneration++
+            // 手动冻结不把同窗轮播、倒计时、布局刷新当切页；真实窗口切换仍使配对失效。
+            val textRefresh = t == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+                snapshotWindow?.allowsTextRefresh(event.windowId, evPkg) == true
+            if (!textRefresh && !backingRefresh) directMarkPageGeneration++
         }
         if (com.sheepskip.app.engine.GkdExecutionHost.READY_FOR_DEVICE && evPkg != packageName &&
             RunLog.isEnabled() && (windowEvent || t == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
@@ -593,9 +1053,18 @@ open class SkipService : AccessibilityService() {
                 if (t == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) 2_000L else 250L,
                 "native.ingress", "pkg" to evPkg, "eventType" to t, "windowId" to event.windowId,
                 "eventClass" to event.className?.toString(), "reason" to gate,
+                // eventTime 与 uptimeMillis 同时钟；不与 elapsedRealtime 混减。
+                "queueDelayMs" to (receivedUptime - event.eventTime).coerceAtLeast(0),
+                "durationMs" to (android.os.SystemClock.uptimeMillis() - receivedUptime),
                 "consumed" to (t == AccessibilityEvent.TYPE_VIEW_CLICKED && settings.captureEnabled))
         }
         // 对齐 GKD：选中包 + 覆盖层事件特征，不把输入法自己的设置页整包屏蔽。
+        if (t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            paymentPage(evPkg, event.className?.toString(), packageName) == PaymentPage.SENSITIVE) {
+            confirmedPaymentOwner = evPkg
+            confirmedPaymentWindow = event.windowId
+            setPaymentQuiet(true)
+        }
         val keyboard = engine?.isKeyboardEvent(evPkg, event.recordCount, event.action, event.isFullScreen) == true
         if (keyboard && (windowEvent || t == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)) return
         if (windowEvent) eventGeneration++
@@ -637,6 +1106,8 @@ open class SkipService : AccessibilityService() {
          * 用 `engine?.` 而不是 `engine ?:` —— 静默期间没必要为了一条事件去 buildEngine。
          */
         if (settings.silentMode) {
+            if (learning.visible) learning.cancel("静默")
+            if (directMarkActive) stopDirectMark()
             financialLaunch = null
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 val p = event.packageName?.toString()
@@ -647,22 +1118,6 @@ open class SkipService : AccessibilityService() {
                         current.onWindowStateChanged(p, c)
                     }
                 } }
-            }
-            return
-        }
-        /*
-         * ColorOS 支付保护页（com.coloros.securepay）整页静默、不执行。
-         * 2026-11-13 撤掉了「延迟 1 秒读页面文案猜白名单状态」的探测：那是唯一一处
-         * 为 UI 展示而读系统设置页文字的行为，隐私承诺里不该留这种例外；
-         * 这一页也本来就没有广告可跳。现在连窗口事件都不交给引擎 ——
-         * 不读控件树、不查 Activity、不跑规则。
-         */
-        if (evPkg == COLOROS_SECUREPAY) {
-            financialLaunch = null
-            if (t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                confirmedPaymentOwner = evPkg
-                confirmedPaymentWindow = event.windowId
-                setPaymentQuiet(true)
             }
             return
         }
@@ -684,10 +1139,12 @@ open class SkipService : AccessibilityService() {
                 val scene = keepPaymentProtection(page, confirmedPaymentOwner, confirmedPaymentWindow,
                     p, c, eventWindowId, event.isFullScreen, alreadyQuiet = paymentQuiet || paymentResumePending)
                 val previousLaunch = financialLaunch
-                val launchOwner = p?.takeIf { !scene && page == PaymentPage.LAUNCH && eventWindowId >= 0 }
+                val launchOwner = p?.takeIf { !scene &&
+                    (page == PaymentPage.LAUNCH || page == PaymentPage.HOME ||
+                        page == PaymentPage.ORDINARY && isFinancialHost(p)) && eventWindowId >= 0 }
                 financialLaunch = if (launchOwner == null) null
-                    else previousLaunch?.takeIf { it.pkg == launchOwner && it.windowId == eventWindowId }
-                        ?: FinancialLaunch(launchOwner, eventWindowId)
+                    else previousLaunch?.takeIf { it.pkg == launchOwner && it.windowId == eventWindowId && it.page == page }
+                        ?: FinancialLaunch(launchOwner, eventWindowId, page)
                 if ((scene != paymentQuiet || previousLaunch != financialLaunch) && RunLog.isEnabled()) {
                     RunLog.event("payment.scene", "pkg" to p, "eventClass" to c,
                         "reason" to page.name.lowercase(), "enabled" to scene, "windowId" to eventWindowId)
@@ -703,7 +1160,7 @@ open class SkipService : AccessibilityService() {
             }
         }
         // 静默期间不处理任何事件 —— 只靠窗口状态事件判断何时离开
-        if (paymentQuiet || paymentResumePending) return
+        if ((paymentQuiet || paymentResumePending) && !manualInputRequested()) return
         val e = engine ?: run {
             val now = System.currentTimeMillis()
             if (now - engineNullAt > 30_000L) {
@@ -745,7 +1202,17 @@ open class SkipService : AccessibilityService() {
         if (com.sheepskip.app.engine.GkdExecutionHost.READY_FOR_DEVICE &&
             (t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             t == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED || t == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
-            t == AccessibilityEvent.TYPE_VIEW_CLICKED && settings.captureEnabled && !keyboard)) {
+            t == AccessibilityEvent.TYPE_VIEW_CLICKED && (settings.captureEnabled || RunLog.isEnabled() ||
+                com.sheepskip.app.data.LogArchives.status.value.active) && !keyboard)) {
+            if (e.waitingForApp != null && windowEvent && evPkg != packageName &&
+                (Build.VERSION.SDK_INT < 33 || event.displayId == android.view.Display.DEFAULT_DISPLAY) &&
+                (t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || Build.VERSION.SDK_INT < 28 ||
+                    event.windowChanges and (AccessibilityEvent.WINDOWS_CHANGE_ADDED or
+                        AccessibilityEvent.WINDOWS_CHANGE_REMOVED or AccessibilityEvent.WINDOWS_CHANGE_ACTIVE or
+                        AccessibilityEvent.WINDOWS_CHANGE_FOCUSED) != 0)) {
+                // 即使只有桌面窗口移除且包名为空，也要核对当前应用；不从事件猜包名。
+                learning.windowChanged()
+            }
             e.enqueueNativeEvent(event) { pkg, cls ->
                 // Lookup runs on the bounded engine queue, never on the service main thread.
                 cls?.takeIf { pkg != null && isDeclaredActivity(pkg, it) }
@@ -925,7 +1392,9 @@ open class SkipService : AccessibilityService() {
         }
     }
 
-    override fun onInterrupt() {}
+    override fun onInterrupt() {
+        if (directMarkActive) RunLog.event("snapshot.service_interrupt")
+    }
 
     /** pkg/类名 → 是不是真实 Activity（LruCache 256，够覆盖常用页面） */
     private val activityCache = LruCache<String, Boolean>(256)
@@ -1023,16 +1492,17 @@ open class SkipService : AccessibilityService() {
      */
     private var confirmedPaymentOwner: String? = null
     private var confirmedPaymentWindow = -1
-    private data class FinancialLaunch(val pkg: String, val windowId: Int)
+    private data class FinancialLaunch(val pkg: String, val windowId: Int, val page: PaymentPage)
     @Volatile private var financialLaunch: FinancialLaunch? = null
     @Volatile private var paymentQuiet = false
     @Volatile private var paymentResumePending = false
     @Volatile private var eventGeneration = 0L
 
     internal fun financialLaunchAllowed(pkg: String, windowId: Int?): Boolean =
-        !paymentQuiet && !paymentResumePending && financialLaunch?.let {
-            it.pkg == pkg && it.windowId == windowId
-        } == true
+        !paymentQuiet && !paymentResumePending
+
+    internal fun financialActionAllowed(pkg: String, windowId: Int?, rule: Rule): Boolean =
+        !paymentQuiet && !paymentResumePending
 
     /** 保活用的 1x1 悬浮窗（GKD 的 A11yService 也是这么做的） */
     private var keepAliveView: android.view.View? = null
@@ -1252,13 +1722,14 @@ open class SkipService : AccessibilityService() {
             // 进入支付先立即封住引擎动作，再收窄系统事件掩码。
             paymentResumePending = false
             engine?.setPaymentQuiet(true)
+            // 用户手动快照、连续录制和诊断悬浮窗保持；不替用户取消操作。
             contentEventsOn = false
         } else {
             // 恢复失败仍保持支付暂停；下一次真实事件再尝试，不自行循环重试。
             paymentResumePending = true
         }
         if (applyEventMask()) {
-            RunLog.i(if (on) "PAY quiet on 金融页面已降权 (只留窗口事件)"
+            RunLog.i(if (on) "PAY quiet on 支付页面自动规则休眠，手动采集保留"
                 else "PAY quiet off 已恢复完整订阅")
         }
     }
@@ -1316,8 +1787,8 @@ open class SkipService : AccessibilityService() {
 
     val wantInputEvents: Boolean get() = inputEventsWanted
 
-    /** 系统侧事件合并窗口，与 res/xml/accessibility_service_config.xml 保持一致 */
-    private val NOTIFICATION_TIMEOUT_MS = 150L
+    /** 对齐 GKD 的即时投递；查询合并留在后台原生事件队列，两份服务 XML 保持一致。 */
+    private val NOTIFICATION_TIMEOUT_MS = 0L
 
     fun setContentEvents(on: Boolean) {
         mainHandler.post {
@@ -1403,6 +1874,7 @@ open class SkipService : AccessibilityService() {
         if (sleeping != targetSleeping) eventGeneration++
         if (targetSleeping) financialLaunch = null
         if (!interactive) {
+            learning.cancel("息屏")
             stopDirectMark()
             screenWorkAllowed = false
             engine?.setScreenOn(false)
@@ -1419,6 +1891,15 @@ open class SkipService : AccessibilityService() {
                 engine?.setScreenOn(false)
             }
         }
+    }
+
+    // 录制中点击即切页的按钮可能在系统合并事件的 150ms 内消失；不改变平时的事件频率。
+    internal fun refreshLearningDelivery() {
+        if (android.os.Looper.myLooper() != mainHandler.looper) {
+            mainHandler.post { refreshLearningDelivery() }
+            return
+        }
+        if (instance === this && !sleeping && screenWorkAllowed) applyEventMask()
     }
 
     private fun applyEventMask(force: Boolean = false): Boolean {
@@ -1438,25 +1919,34 @@ open class SkipService : AccessibilityService() {
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
                 AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                 AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+            // 单击已在基础订阅内，录制不额外订阅长按、选中或触摸结束。
             val base = if (wantInputEvents) coreEventTypes or inputEventTypes else coreEventTypes
             val want = when {
                 sleeping -> 0
+                paymentQuiet && manualInputRequested() -> base
                 paymentQuiet -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
                     AccessibilityEvent.TYPE_WINDOWS_CHANGED
                 else -> base
             }
-            val flags = if (paymentQuiet) 0 else fullFlags
+            // 按键过滤位变化会使 Android 14 重建输入链路并丢掉进行中的上滑后续事件。
+            // 无手动请求时仅保留按键过滤；显式采集期间恢复读取能力，但自动动作仍休眠。
+            val flags = when {
+                paymentQuiet && manualInputRequested() -> fullFlags
+                paymentQuiet -> AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+                else -> fullFlags
+            }
+            val timeout = NOTIFICATION_TIMEOUT_MS
             // 比较必须早于赋值；失败可能已改动本地info，maskPending强制下次重新写入。
             if (force || maskPending || info.eventTypes != want || info.flags != flags ||
-                info.notificationTimeout != NOTIFICATION_TIMEOUT_MS
+                info.notificationTimeout != timeout
             ) {
                 val wasTypes = info.eventTypes
                 info.eventTypes = want
                 info.flags = flags
-                info.notificationTimeout = NOTIFICATION_TIMEOUT_MS
+                info.notificationTimeout = timeout
                 serviceInfo = info
                 RunLog.i("EVENT mask applied sleeping=$sleeping paymentQuiet=$paymentQuiet " +
-                    "was=$wasTypes want=$want")
+                    "was=$wasTypes want=$want timeoutMs=$timeout")
             }
             maskPending = false
             if (!paymentQuiet && paymentResumePending) {
@@ -1513,39 +2003,11 @@ open class SkipService : AccessibilityService() {
         try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
     }
 
-    /**
-     * 截屏监听。
-     *
-     * 截屏的瞬间不应该有跳过动作 —— 用户要的是眼前这一屏, 不是被点掉之后的下一屏。
-     * ColorOS 截屏后会往媒体库插一张图, 这是「刚截了一张图」最可靠的信号:
-     * 只注册观察者、不读图片内容, 因此不需要任何存储权限。
-     * 另外截屏浮窗本身是 systemui 的窗口, 引擎那边还有一道覆盖层判断, 两条路互为补充。
-     */
-    private var shotObserver: android.database.ContentObserver? = null
-
-    private fun registerScreenshotWatcher() {
-        try {
-            val ob = object : android.database.ContentObserver(mainHandler) {
-                override fun onChange(selfChange: Boolean, uri: android.net.Uri?) {
-                    engine?.onScreenshot()
-                }
-            }
-            contentResolver.registerContentObserver(
-                android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, ob
-            )
-            shotObserver = ob
-        } catch (e: Exception) {
-            RunLog.e("SHOT observer register failed: ${e.message}")
-        }
-    }
-
-    private fun unregisterScreenshotWatcher() {
-        shotObserver?.let { try { contentResolver.unregisterContentObserver(it) } catch (_: Exception) {} }
-        shotObserver = null
-    }
-
     override fun onUnbind(intent: Intent?): Boolean {
+        com.sheepskip.app.data.LogControlOverlay.disconnected(this)
         cancelAiSnapshot()
+        learning.cancel("服务断连")
+        if (directMarkActive) RunLog.event("snapshot.service_interrupt", "reason" to "disconnected")
         stopDirectMark()
         startup.disconnect()
         screenWorkAllowed = false
@@ -1553,7 +2015,6 @@ open class SkipService : AccessibilityService() {
         engine?.dispose()
         engine = null
         unregisterScreenReceiver()
-        unregisterScreenshotWatcher()
         sleeping = true
         eventGeneration++
         mainHandler.removeCallbacks(screenStateCheck)
@@ -1567,7 +2028,10 @@ open class SkipService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        com.sheepskip.app.data.LogControlOverlay.disconnected(this)
         cancelAiSnapshot()
+        learning.cancel("服务断连")
+        if (directMarkActive) RunLog.event("snapshot.service_interrupt", "reason" to "disconnected")
         stopDirectMark()
         startup.disconnect()
         screenWorkAllowed = false
@@ -1578,7 +2042,6 @@ open class SkipService : AccessibilityService() {
         screenCheckQueued.set(false)
         Thread { A11yRestore.recordDestroy(applicationContext, connectionGeneration) }.start()
         unregisterScreenReceiver()
-        unregisterScreenshotWatcher()
         toastRetry?.let(mainHandler::removeCallbacks)
         toastRetry = null
         toastDismiss?.let(mainHandler::removeCallbacks)
@@ -1597,6 +2060,12 @@ open class SkipService : AccessibilityService() {
         engine = null
         RunLog.i("A11Y main destroyed; no settings writes")
         super.onDestroy()
+    }
+
+    /** Retire the old matching owner during a standard/privileged component handoff. */
+    internal fun suspendForInputReplacement() {
+        retireConnection()
+        disableSelf()
     }
 
     /** Actual temporary shutdown; it must not change user enable/silent intent. */
@@ -1641,21 +2110,14 @@ open class SkipService : AccessibilityService() {
             e.learnedRules = repo.localLearned().onEach { it.inheritRuntimeFrom(oldLearned[it.id]) }
             e.userRules = repo.localUser().onEach { it.inheritRuntimeFrom(oldUser[it.id]) }
             e.onRulesChanged()
-            publishCounts(readCounts(repo, settings))
+            publishCounts(readCounts(settings))
             AppState.ruleDirty.value = true
         }
     }
 
-    private class Counts(val rules: Int, val apps: Int, val today: Int, val month: Int, val total: Int)
+    private class Counts(val today: Int, val month: Int, val total: Int)
 
-    private fun readCounts(repo: RuleRepository, settings: Settings): Counts {
-        val learned = repo.localLearned()
-        val user = repo.localUser()
-        val rules = repo.effectiveCount(
-            settings.gkdSplash, settings.gkdPopup, settings.gkdInapp, settings.lttEnabled,
-            learned, user
-        )
-        val apps = repo.coveredApps(learned, user)
+    private fun readCounts(settings: Settings): Counts {
         // 日期滚动
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
         if (settings.statDate() != today) {
@@ -1668,12 +2130,10 @@ open class SkipService : AccessibilityService() {
             settings.setMonthKey(month)
             settings.monthCount = 0
         }
-        return Counts(rules, apps, settings.todayCount, settings.monthCount, settings.totalCount)
+        return Counts(settings.todayCount, settings.monthCount, settings.totalCount)
     }
 
     private fun publishCounts(counts: Counts) {
-        AppState.ruleCount.value = counts.rules
-        AppState.coveredApps.value = counts.apps
         AppState.todayCount.value = counts.today
         AppState.monthCount.value = counts.month
         AppState.totalCount.value = counts.total
@@ -1700,7 +2160,7 @@ open class SkipService : AccessibilityService() {
 
     private fun handleRuleHit(record: SkipRecord) {
         if (instance !== this) return
-        AppState.ruleHits.value = store.recordRuleHit(record)
+        store.recordRuleHit(record)
     }
 
     private fun handleSkip(incoming: SkipRecord, showToast: Boolean) {
@@ -1713,15 +2173,7 @@ open class SkipService : AccessibilityService() {
         // 同次原生开屏的多步动作合并一条记录，保留最后动作和所有命中类目。
         // 会话来自执行时的前台边界；不按秒数去重，不影响规则的后继、配额和动作。
         if (!merged.isNew) {
-            if (settings.recordEnabled) {
-                val list = store.loadRecords()
-                val index = list.indexOfFirst { it.pkg == record.pkg && it.splashSession == record.splashSession }
-                if (index >= 0) {
-                    list[index] = record
-                    store.saveRecords(list)
-                    AppState.records.value = list
-                }
-            }
+            if (settings.recordEnabled) store.commitRecord(record, merge = true)
             val last = AppState.lastSkip.value
             if (last?.pkg == record.pkg && last.splashSession == record.splashSession)
                 AppState.lastSkip.value = record
@@ -1730,6 +2182,8 @@ open class SkipService : AccessibilityService() {
             return
         }
         val now = System.currentTimeMillis()
+        // 先提交本次计数，流体云构建展开卡时包含当前这一次。
+        val counts = settings.recordAdSkip(now)
         // 这里只接收后验已确认的动作；不再按启动前的手动输入重复抑制。
         val tip = settings.toastText.trim()
         if (showToast && (settings.toastEnabled || settings.fluidCloudEnabled) && tip.isNotEmpty()) {
@@ -1752,36 +2206,13 @@ open class SkipService : AccessibilityService() {
                     else -> "empty_text"
                 })
         }
-        // 统计（今日 / 本月 / 累计；跨日与跨月都在写入点滚动，无定时器）
-        val today = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
-        if (settings.statDate() != today) {
-            settings.setStatDate(today)
-            settings.todayCount = 0
-        }
-        val month = SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date())
-        if (settings.monthKey() != month) {
-            settings.setMonthKey(month)
-            settings.monthCount = 0
-        }
-        settings.todayCount = settings.todayCount + 1
-        settings.monthCount = settings.monthCount + 1
-        settings.totalCount = settings.totalCount + 1
-        AppState.todayCount.value = settings.todayCount
-        AppState.monthCount.value = settings.monthCount
+        // 统计写入不增加规则配置revision，不影响原生链式动作。
+        AppState.todayCount.value = counts.today
+        AppState.monthCount.value = counts.month
         AppState.totalCount.value = settings.totalCount
         AppState.lastSkip.value = record
-        // 记录
-        if (settings.recordEnabled) {
-            val list = store.loadRecords()
-            list.add(0, record)
-            /*
-             * 不再截断（2026-11-20 用户定板「默认保存全部，不清零」）。
-             * 原来限 300 条：日/周/月/年的统计要靠明细聚合，截断会让数字对不上；
-             * 单条约 60~80 字节，一年几千条也不过几百 KB。
-             */
-            store.saveRecords(list)
-            AppState.records.value = list
-        }
+        // 默认保存全部，不截断历史明细。
+        if (settings.recordEnabled) store.commitRecord(record, merge = false)
         RunLog.event("record.committed", "pkg" to record.pkg, "ruleId" to record.ruleId,
             "type" to record.category, "success" to true, "enabled" to settings.recordEnabled)
         // 振动 (轻: 短时长 + 低幅值; 默认关闭, 在「记录」页手动打开)
@@ -1942,29 +2373,23 @@ open class SkipService : AccessibilityService() {
 
     private fun dp(v: Int): Int = (v * density).toInt()
 
-    private fun handleLearn(candidate: LearnCandidate) {
-        val list = store.loadPending()
-        /*
-         * 去重窗口按模式分：
-         *   - 自动学习 10 秒：同一屏里连点两下是重复，隔一会儿再点就是新场景了；
-         *   - 录制模式整段会话：用户可能来回切好几次才想起来"哦这个也要录"，
-         *     同一个「关闭」按钮被记成五条候选，确认时还得分五次忽略。
-         */
-        val window = if (settings.captureEnabled) {
-            val since = settings.captureSince
-            if (since > 0L) System.currentTimeMillis() - since else 10_000L
-        } else {
-            10_000L
+    private fun handleLearn(candidate: LearnCandidate): Boolean {
+        if (!settings.captureEnabled || candidate.batch != settings.captureSince ||
+            candidate.pkg != settings.capturePkg || candidate.batch <= 0L ||
+            !(learningAllowed() || recordingStepBatch == candidate.batch && directMarkActive &&
+                instance === this && !sleeping && screenWorkAllowed && !settings.silentMode &&
+                !com.sheepskip.app.priv.AutomationRuntime.isSelected(this)) ||
+            settings.isWhitelisted(candidate.pkg) ||
+            !learningPageAllowed(candidate.pkg, candidate.activity, packageName)) return false
+        return try {
+            store.addRecordingDraft(candidate).also { added ->
+                RunLog.event("recording.draft", "reason" to if (added) "saved" else "duplicate")
+            }
+        } catch (e: Exception) {
+            RunLog.event("recording.save_failure", "reason" to e.javaClass.simpleName)
+            val message = if (AppState.pendingLearns.value.size >= 50) "草稿已满，请先处理已有草稿" else "草稿保存失败，原有草稿已保留"
+            mainHandler.post { android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show() }
+            false
         }
-        val dup = list.any {
-            it.pkg == candidate.pkg &&
-                (it.vid == candidate.vid || (it.text != null && it.text == candidate.text)) &&
-                Math.abs(it.time - candidate.time) < window
-        }
-        if (dup) return
-        list.add(0, candidate)
-        while (list.size > 50) list.removeAt(list.size - 1)
-        store.savePending(list)
-        AppState.pendingLearns.value = list
     }
 }

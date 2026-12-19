@@ -48,6 +48,7 @@ object UpdateChecker {
      */
     const val DEFAULT_UPDATE_URL = "https://www.daoqing.fun:2053/upload/sheepskip_update.json"
 
+    @kotlinx.serialization.Serializable
     data class Result(
         val ok: Boolean,
         val hasUpdate: Boolean,
@@ -57,8 +58,27 @@ object UpdateChecker {
         /** 新版安装包直链；为空表示只有版本号、没有下载地址 */
         val url: String = "",
         val sizeBytes: Long = 0L,
-        val notes: String = ""
+        val notes: String = "",
+        val githubUrl: String = "",
+        val sha256: String = "",
     )
+
+    data class DownloadProgress(val downloaded: Long, val total: Long, val source: String, val complete: Boolean = false) {
+        val percent: Int? get() = if (complete) 100 else if (total > 0)
+            (downloaded.toDouble() * 100 / total).toInt().coerceIn(0, 99) else null
+        fun text(): String {
+            fun mb(bytes: Long) = String.format(java.util.Locale.CHINA, "%.2f MB", bytes / 1_048_576.0)
+            return "$source · ${percent?.let { "$it% · " }.orEmpty()}${mb(downloaded)}" +
+                if (total > 0) " / ${mb(total)}" else "（总大小未知）"
+        }
+    }
+
+    internal fun versionStatus(result: Result?): String = when {
+        result == null -> "已是最新版本"
+        !result.ok -> "检查失败"
+        result.hasUpdate -> "检测到新版本"
+        else -> "已是最新版本"
+    }
 
     fun localVersionCode(context: Context): Long = try {
         val pm = context.packageManager
@@ -79,7 +99,7 @@ object UpdateChecker {
      *
      * 失败一律折成一句人话 —— 用户点「检查更新」最怕「点了没反应」。
      */
-    fun check(context: Context, urlOverride: String? = null): Result {
+    fun check(context: Context, urlOverride: String? = null, syncSubscriptionUrl: Boolean = true): Result {
         val settings = Settings(context)
         val u = (urlOverride ?: settings.updateUrl.ifEmpty { DEFAULT_UPDATE_URL }).trim()
         if (u.isEmpty()) {
@@ -127,7 +147,7 @@ object UpdateChecker {
              * 只在下发值与本地不同时才写，避免每次都触发一次 SharedPreferences commit。
              */
             val remoteSubUrl = root.optString("sub_url", "")
-            if (remoteSubUrl.isNotBlank() && remoteSubUrl != settings.subUrl) {
+            if (syncSubscriptionUrl && remoteSubUrl.isNotBlank() && remoteSubUrl != settings.subUrl) {
                 settings.subUrl = remoteSubUrl
                 RunLog.i("UPDATE 订阅地址已同步")
             }
@@ -136,11 +156,12 @@ object UpdateChecker {
             val notes = root.optString("notes", "")
             if (remoteCode > localCode) {
                 RunLog.i("UPDATE 发现新版 $remoteName($remoteCode) > 本机 $localCode")
-                Result(true, true, "发现新版本 $remoteName", remoteName, remoteCode, dl, size, notes)
+                Result(true, true, "检测到新版本", remoteName, remoteCode, dl, size, notes,
+                    root.optString("github_url", ""), root.optString("sha256", ""))
             } else {
                 settings.updateCheckedAt = System.currentTimeMillis()
                 RunLog.i("UPDATE 已是最新 本机 $localCode 远端 $remoteCode")
-                Result(true, false, "已是最新版", remoteName, remoteCode)
+                Result(true, false, "已是最新版本", remoteName, remoteCode)
             }
         } catch (e: Exception) {
             RunLog.i("UPDATE 检查失败 ${e.javaClass.simpleName}: ${e.message}")
@@ -176,39 +197,128 @@ object UpdateChecker {
      * 为什么下载到 filesDir 而不是缓存目录：缓存可能被系统在安装前清掉；
      * FileProvider 也已按这个目录配置好了（见 AndroidManifest）。
      */
-    @Synchronized
-    fun downloadApk(context: Context, url: String, versionName: String): File {
-        val dir = File(context.filesDir, "update").apply { mkdirs() }
-        // 文件名带版本，避免和上一次的残留混在一起
-        val safe = versionName.replace(Regex("[^0-9A-Za-z._-]"), "_")
-        val dst = File(dir, "sheepskip-$safe.apk")
-        if (dst.exists() && dst.length() > 512 * 1024) return dst
-        var conn: HttpURLConnection? = null
-        try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 60_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "SheepSkip/2.0 (Android)")
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) throw IOException("HTTP $code")
-            conn.inputStream.use { input ->
-                dst.outputStream().use { out ->
-                    input.copyTo(out, 64 * 1024)
-                }
-            }
-            if (dst.length() < 512 * 1024) {
-                dst.delete()
-                throw IOException("下载内容过小（${dst.length()} 字节），可能不是 APK")
-            }
-            return dst
-        } catch (e: Exception) {
-            try { dst.delete() } catch (_: Exception) {}
-            throw e
-        } finally {
-            try { conn?.disconnect() } catch (_: Exception) {}
+    internal data class DownloadSource(val label: String, val url: String)
+
+    internal fun downloadSources(info: Result): List<DownloadSource> {
+        val original = info.url.trim()
+        val github = info.githubUrl.takeIf {
+            it.startsWith("https://github.com/Daoqingjun/SheepSkip/releases/download/") && it.endsWith(".apk")
+        } ?: original.takeIf {
+            it.startsWith("https://github.com/Daoqingjun/SheepSkip/releases/download/") && it.endsWith(".apk")
+        } ?: original.takeIf {
+            // Only the official attachment naming contract is mapped; custom sources remain untouched.
+            it == "https://www.daoqing.fun:2053/upload/sheepskip-${info.versionName}.apk" &&
+                info.versionName.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]{6}\\.[0-9]+"))
+        }?.let {
+            "https://github.com/Daoqingjun/SheepSkip/releases/download/v${info.versionName}/SheepSkip-${info.versionName}.apk"
         }
+        return buildList {
+            if (github != null) {
+                add(DownloadSource("GitHub 加速", "https://gh-proxy.com/$github"))
+                add(DownloadSource("备用加速", "https://ghfast.top/$github"))
+            }
+            if (original.startsWith("https://") || original.startsWith("http://"))
+                add(DownloadSource("原下载源", original))
+            if (github != null) add(DownloadSource("GitHub 直连", github))
+        }.distinctBy { it.url }
+    }
+
+    internal fun copyDownload(input: java.io.InputStream, output: java.io.OutputStream,
+        total: Long, source: String, progress: (DownloadProgress) -> Unit): Long {
+        val buffer = ByteArray(64 * 1024)
+        var downloaded = 0L
+        val startedAt = System.nanoTime()
+        var reportedAt = startedAt
+        progress(DownloadProgress(0, total, source))
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            output.write(buffer, 0, n)
+            downloaded += n
+            if (total > 0 && downloaded > total) throw IOException("下载内容大小不符")
+            val now = System.nanoTime()
+            val seconds = (now - startedAt) / 1_000_000_000L
+            if (seconds > 10 && downloaded / seconds < 16 * 1024L)
+                throw IOException("当前线路过慢，切换下一线路")
+            if (now - reportedAt >= 200_000_000L) {
+                progress(DownloadProgress(downloaded, total, source)); reportedAt = now
+            }
+        }
+        if (total > 0 && downloaded != total) throw IOException("下载中断，文件不完整")
+        progress(DownloadProgress(downloaded, total, source))
+        return downloaded
+    }
+
+    /** A complete, verified file alone gets the final .apk name. Failed mirrors cannot poison cache. */
+    @Synchronized
+    fun downloadApk(context: Context, info: Result, progress: (DownloadProgress) -> Unit = {}): File {
+        val dir = File(context.filesDir, "update").apply { check(isDirectory || mkdirs()) }
+        val safe = info.versionName.replace(Regex("[^0-9A-Za-z._-]"), "_")
+        val dst = File(dir, "sheepskip-$safe.apk")
+        val partial = File(dir, "sheepskip-$safe.apk.part")
+        val sources = downloadSources(info)
+        check(sources.isNotEmpty()) { "更新源没有有效下载地址" }
+        if (dst.isFile && runCatching { validateDownloadedApk(context, dst, info) }.isSuccess) {
+            progress(DownloadProgress(dst.length(), dst.length(), "本地已下载", true)); return dst
+        }
+        for (source in sources) {
+            var conn: HttpURLConnection? = null
+            try {
+                progress(DownloadProgress(0, info.sizeBytes, "连接${source.label}"))
+                conn = (URL(source.url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8_000; readTimeout = 12_000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "SheepSkip/2.5 (Android)")
+                    setRequestProperty("Accept-Encoding", "identity")
+                }
+                if (conn.responseCode != 200) throw IOException("HTTP ${conn.responseCode}")
+                val length = conn.contentLengthLong
+                if (info.sizeBytes > 0 && length > 0 && length != info.sizeBytes)
+                    throw IOException("下载内容大小不符")
+                val total = info.sizeBytes.takeIf { it > 0 } ?: length
+                conn.inputStream.use { input -> partial.outputStream().use { out ->
+                    copyDownload(input, out, total, source.label, progress)
+                } }
+                validateDownloadedApk(context, partial, info)
+                android.system.Os.rename(partial.absolutePath, dst.absolutePath)
+                progress(DownloadProgress(dst.length(), dst.length(), source.label, true))
+                return dst
+            } catch (error: Exception) {
+                partial.delete()
+                RunLog.w("UPDATE source failed ${source.label}: ${error.javaClass.simpleName}")
+            } finally { conn?.disconnect() }
+        }
+        throw IOException("所有下载线路均失败，请稍后重试或切换网络")
+    }
+
+    @Suppress("DEPRECATION")
+    private fun validateDownloadedApk(context: Context, file: File, update: Result) {
+        require(file.length() >= 512 * 1024) { "下载内容过小，可能不是 APK" }
+        require(update.sizeBytes <= 0 || file.length() == update.sizeBytes) { "下载文件大小不符" }
+        if (update.sha256.isNotBlank()) {
+            require(update.sha256.matches(Regex("[a-fA-F0-9]{64}"))) { "更新源校验值无效" }
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val bytes = ByteArray(64 * 1024)
+                while (true) { val n = input.read(bytes); if (n < 0) break; digest.update(bytes, 0, n) }
+            }
+            require(digest.digest().joinToString("") { "%02x".format(it) }.equals(update.sha256, true)) { "下载文件校验失败" }
+        }
+        val flags = if (android.os.Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+        val archive = context.packageManager.getPackageArchiveInfo(file.absolutePath, flags)
+            ?: error("安装包无法解析")
+        val version = if (android.os.Build.VERSION.SDK_INT >= 28) archive.longVersionCode else archive.versionCode.toLong()
+        require(archive.packageName == context.packageName && version == update.versionCode) { "安装包身份或版本不符" }
+        fun hashes(values: Array<android.content.pm.Signature>?) = values.orEmpty().map {
+            java.security.MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { b -> "%02x".format(b) }
+        }.toSet()
+        val current: Set<String>
+        val history: Set<String>
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            val signing = archive.signingInfo ?: error("安装包缺少签名")
+            current = hashes(signing.apkContentsSigners); history = hashes(signing.signingCertificateHistory)
+        } else { current = hashes(archive.signatures); history = emptySet() }
+        require(com.sheepskip.app.data.SignatureCheck.certTrusted(android.os.Build.VERSION.SDK_INT, current, history)) { "安装包签名不符" }
     }
 
     /** 只清理本应用私有更新目录；系统已安装版本是安装成功的依据。后台调用。 */

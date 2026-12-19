@@ -37,7 +37,7 @@ internal class StructuredRunLog(
             "pkg", "packageName", "className", "activity", "activityClass", "eventClass",
             "processName", "source", "reason", "action", "result", "route", "method",
             "strategy", "type", "skipType", "engine", "mode", "status", "state",
-            "errorCode", "exceptionClass", "versionName", "foregroundPkg",
+            "errorCode", "exceptionClass", "versionName", "foregroundPkg", "entryGate",
         )
         private val numberFields = setOf(
             "eventType", "windowId", "freshWindowId", "displayId", "taskId", "pid", "uid", "ruleIndex",
@@ -101,27 +101,21 @@ internal class StructuredRunLog(
         }
     }
 
-    private class Buffer(val capacity: Int) {
-        val records = ArrayDeque<String>()
-        var dropped = 0L
-        fun add(record: String) {
-            if (records.size == capacity) {
-                records.removeFirst()
-                dropped++
-            }
-            records.addLast(record)
-        }
-        fun clear() {
-            records.clear()
-            dropped = 0
-        }
-        fun snapshot() = StreamSnapshot(records.toList(), dropped, capacity)
+    private inner class Buffer(val capacity: Int) {
+        private val ring = RollingLogBuffer<String>(capacity, 2_097_152, monotonicMs)
+        fun add(record: String) = ring.add(record, record.length * 2 + 96)
+        fun clear() = ring.clear()
+        fun snapshot() = StreamSnapshot(ring.values(), ring.dropped, capacity, ring.ageMs(), ring.bytes)
     }
 
-    internal data class StreamSnapshot(val records: List<String>, val dropped: Long, val capacity: Int) {
+    internal data class StreamSnapshot(val records: List<String>, val dropped: Long, val capacity: Int, val ageMs: Long = 0, val estimatedBytes: Int = 0) {
         fun jsonl(): String = if (records.isEmpty()) "" else records.joinToString("\n", postfix = "\n")
         fun metadata() = buildJsonObject {
             put("capacity", capacity)
+            put("windowMs", 300_000)
+            put("retainedAgeMs", ageMs)
+            put("byteBudget", 2_097_152)
+            put("estimatedBytes", estimatedBytes)
             put("retained", records.size)
             put("dropped", dropped)
         }

@@ -6,6 +6,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class KeepAlivePolicyTest {
+    @Test fun notificationAndTileOpenAppWithoutTogglingService() {
+        val dir = File("src/main/java/com/sheepskip/app")
+        val card = dir.resolve("KeepAliveService.kt").readText().substringAfter("private fun buildNotification(").substringBefore(".build()")
+        assertTrue(card.contains(".setContentIntent(PendingIntent.getActivity("))
+        assertTrue(card.contains("MainActivity::class.java"))
+        assertTrue(card.contains(".setOngoing(true)"))
+        val tile = dir.resolve("SkipTileService.kt").readText()
+        assertTrue(tile.contains("MainActivity::class.java"))
+        assertTrue(tile.contains("setActivityLaunchForClick(openAction())"))
+        assertTrue(tile.contains("PendingIntent.getActivity(this, 0, openIntent(), PendingIntent.FLAG_IMMUTABLE)"))
+        assertTrue(tile.contains("startActivityAndCollapse(openAction())"))
+        assertTrue(tile.contains("startActivityAndCollapse(openIntent())"))
+        assertTrue(tile.contains("打开羊跳跳"))
+        assertTrue(tile.contains("t.subtitle = null"))
+        assertTrue(tile.contains("R.drawable.ic_sheep_tile)"))
+        assertTrue(File("src/main/AndroidManifest.xml").readText().contains("@drawable/ic_sheep_tile\""))
+        assertFalse(tile.contains("打开应用\""))
+        assertFalse(tile.contains("silentMode ="))
+        assertTrue(File("src/main/AndroidManifest.xml").readText().contains("TOGGLEABLE_TILE\" android:value=\"false\""))
+        assertFalse(tile.contains("enableByUser"))
+        assertFalse(tile.contains("disableByUser"))
+    }
+
     @Test fun fastUnlockIsNotDeduplicatedWithScreenOn() {
         assertTrue(KeepAlivePolicy.allowWake(1100, 1000, "user_present", "screen_on"))
         assertTrue(KeepAlivePolicy.allowWake(1110, 1100, "user_unlocked", "user_present"))
@@ -44,12 +67,11 @@ class KeepAlivePolicyTest {
     @Test fun permissionPreparationRunsBeforeModeAndScopedRecoveryGates() {
         val source = File("src/main/java/com/sheepskip/app/priv/Privilege.kt").readText().replace("\r\n", "\n")
         val grant = source.substringAfter("fun autoGrantWriteSecure(").substringBefore("fun requestShizukuPermission(")
-        val command = grant.indexOf("pm grant")
+        assertFalse(grant.contains("pm grant"))
+        assertFalse(grant.contains("BrandSetup.SHOW_SYSTEM_OPTIMIZATION"))
+        assertFalse(grant.contains("settings put"))
         val mode = grant.indexOf("if (AutomationRuntime.isSelected(app))")
-        assertTrue(command >= 0 && command < mode)
-        assertTrue(grant.indexOf("BrandSetup.SHOW_SYSTEM_OPTIMIZATION") < command)
-        assertTrue(grant.indexOf("BrandSetup.shouldShowSystemOptimization(true, rom.output)") < command)
-        assertTrue(grant.indexOf("r.ok && SkipService.canWriteSecure(app)") > command)
+        assertTrue(mode >= 0)
         assertTrue(grant.indexOf("ScopedServiceController.blocks(app)") > mode)
         val automation = grant.substringAfter("if (AutomationRuntime.isSelected(app)) {").substringBefore("\n                }")
         assertTrue(automation.contains("return@Thread"))
@@ -129,17 +151,22 @@ class KeepAlivePolicyTest {
         assertFalse(start.contains("recordExplicitDisable"))
     }
 
-    @Test fun stoppedOrChangedIntentInvalidatesQueuedRecoveryAndRollbackPreservesOthers() {
+    @Test fun stoppedOrChangedIntentInvalidatesQueuedRecoveryAndChecksNeverRewriteAuthorization() {
         val source = File("src/main/java/com/sheepskip/app/A11yRestore.kt").readText()
         assertTrue(source.contains("worker.removeCallbacksAndMessages(recoveryToken)"))
         assertTrue(source.contains("epoch == recoveryEpoch.get()"))
-        assertTrue(source.contains("if (!acquireAutomaticRecovery(context, reason)) return false"))
-        assertTrue(source.contains("if (!stillAllowed())"))
         assertTrue(source.contains("recovery_budget_boot"))
-        val rollback = source.substringAfter("private fun restoreStripped(").substringBefore("fun enableByUser(")
-        assertTrue(rollback.contains("stopping || isExplicitOff(context)"))
-        assertTrue(rollback.contains("val next = (latest + main(context)).distinct()"))
-        assertFalse(rollback.contains("KEY_LIST, stripped)"))
+        val recovery = source.substringAfter("private fun recover(").substringBefore("fun installBootScript(")
+        assertTrue(recovery.contains("epoch != recoveryEpoch.get() || stopping || isExplicitOff(context)"))
+        assertTrue(recovery.contains("isMainAuthorized(context)"))
+        assertFalse(recovery.contains("Settings.Secure.put"))
+        assertFalse(recovery.contains("ensureExempt("))
+        assertFalse(source.contains("restoreStripped("))
+        val sync = File("src/main/java/com/sheepskip/app/priv/Privilege.kt").readText()
+            .substringAfter("fun autoGrantWriteSecure(").substringBefore("fun requestShizukuPermission(")
+        assertFalse(sync.contains("ensureExempt("))
+        assertFalse(sync.contains("deviceidle whitelist"))
+        assertFalse(sync.contains("ensureAutomatic("))
         val automation = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
         assertTrue(automation.contains("acquireAutomaticRecovery(context, \"automation_connect\")"))
         val scoped = File("src/main/java/com/sheepskip/app/priv/ScopedServiceController.kt").readText()
@@ -150,6 +177,85 @@ class KeepAlivePolicyTest {
         val script = File("src/main/assets/sheepskip_guard.sh").readText()
         assertFalse(script.contains("settings put secure"))
         assertTrue(automation.contains("KeepAliveService.causedStartFailure(error)"))
+    }
+
+    @Test fun privilegeTabsAndWirelessPageFollowSimplifiedFlow() {
+        val source = File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText()
+        assertTrue(source.contains("tabs = listOf(\"无线ADB\", \"Root\", \"Shizuku\", \"手动\")"))
+        assertTrue(source.contains("0 -> AdbTab()"))
+        assertTrue(source.contains("1 -> RootTab("))
+        assertTrue(source.contains("3 -> ManualTab()"))
+        assertTrue(source.contains("if (tab != 3)"))
+        val adb = source.substringAfter("private fun AdbTab(").substringBefore("private fun ManualTab(")
+        assertFalse(adb.contains("启用 ADB 通道"))
+        assertFalse(adb.contains("指定连接端口"))
+        assertFalse(adb.contains("发现的无线调试服务"))
+        assertFalse(adb.contains("KeyValueRow(\"执行命令\""))
+        assertTrue(adb.contains("GreenPill(\"使用说明\""))
+        assertTrue(adb.contains("PrimaryButton(\"1、配对\""))
+        assertTrue(adb.contains("\"2、启动\""))
+        assertTrue(adb.contains("Text(\"前往开发者选项\""))
+        assertFalse(adb.contains("查看配对教程"))
+        val start = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+            .substringAfter("fun startAdb(").substringBefore("fun refreshAdbState(")
+        assertFalse(start.contains("adbChannelEnabled"))
+    }
+
+    @Test fun privilegeCardShowsIntroAndCircularFilledStartStopControls() {
+        val source = File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText()
+        val intro = "若已经完全允许后台运行、允许自启动，系统还是会杀进程、重启掉无障碍，或要使用自动化模式，均可开启特权服务，一键执行内置的ADB指令，增强应用保活能力。"
+        assertTrue(source.contains("SubpageIntro(\"$intro\")"))
+        assertTrue(source.indexOf(intro) < source.indexOf("// ---- 状态卡 ----"))
+        val card = source.substringAfter("// ---- 状态卡 ----").substringBefore("SegmentedTabs(")
+        assertTrue(card.contains("shape = CircleShape"))
+        assertTrue(card.contains("Modifier.size(52.dp)"))
+        assertTrue(card.contains("if (PrivilegeService.running) Icons.Filled.Stop else Icons.Filled.PlayArrow"))
+        assertTrue(card.contains("if (PrivilegeService.running) showStopAsk = true"))
+        assertTrue(card.contains("else startSelectedChannel()"))
+        assertTrue(card.contains("PrivilegeService.running || tab != 3"))
+        assertTrue(card.contains("color = if (controlEnabled) c.actionPillBg else c.neutralPillBg"))
+        val start = source.substringAfter("fun startSelectedChannel()").substringBefore("fun runCommand(")
+        assertTrue(start.contains("val missing = adbPermissions(context, pairing = false)"))
+        assertTrue(start.contains("if (missing.isEmpty()) PrivilegeService.startAdb(context)"))
+        assertTrue(start.contains("1 -> startRoot()"))
+        assertTrue(start.contains("2 -> startShizuku()"))
+        assertFalse(start.contains("3 ->"))
+        val adb = source.substringAfter("private fun AdbTab(").substringBefore("private fun ManualTab(")
+        val status = adb.substringBefore("PrimaryButton(\"1、配对\"").substringAfterLast("Text(\"无线调试\"")
+        assertTrue(status.contains("color = c.actionPillBg"))
+        assertTrue(status.contains("color = c.accentText"))
+        assertTrue(status.contains("if (adbPaired) \"已配对\" else \"未配对\""))
+    }
+
+    @Test fun colorOsExemptionCanRunWithoutPlaceholdersAndKeepsItsPosition() {
+        val command = BrandSetup.EXEMPT_PACKAGE
+        assertFalse(command.contains("<原值>"))
+        assertTrue(command.contains("current=\$(settings --user 0 get secure"))
+        assertTrue(command.contains("\${current:+\$current:}com.sheepskip.app"))
+        assertEquals(2, Regex("settings --user 0 get secure").findAll(command).count())
+        assertEquals(1, Regex("settings --user 0 put secure").findAll(command).count())
+        val setup = File("src/main/java/com/sheepskip/app/priv/BrandSetup.kt").readText()
+        val color = setup.substringAfter("private fun colorOsCommands()").substringBefore("private fun genericCommands()")
+        assertTrue(color.indexOf("title = \"WSS 授权\"") < color.indexOf("command = EXEMPT_PACKAGE"))
+        assertFalse(setup.substringAfter("private fun genericCommands()").contains("EXEMPT_PACKAGE"))
+        assertEquals("adb shell '$command'", BrandSetup.SetupCommand("test", command).displayCommand)
+    }
+
+    @Test fun rootStartChecksActualBootScriptsAndExistingScriptsNeverRunAgain() {
+        val service = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+        val root = service.substringAfter("fun startRoot(").substringBefore("fun startShizuku(")
+        assertTrue(root.indexOf("if (ok)") < root.indexOf("A11yRestore.installBootScript("))
+        val install = File("src/main/java/com/sheepskip/app/A11yRestore.kt").readText()
+            .substringAfter("fun installBootScript(").substringBefore("fun ensureExempt(")
+        assertTrue(install.contains("MessageDigest.getInstance(\"SHA-256\")"))
+        assertTrue(install.contains("if (RootShell.exec(matches))"))
+        assertFalse(install.contains("getLong(\"boot_script_version\""))
+        val skip = install.substringAfter("if (RootShell.exec(matches))").substringBefore("val writes")
+        assertTrue(skip.contains("return true"))
+        assertTrue(install.indexOf("mkdir -p \$backup") < install.indexOf("sh \$dir/sheepskip_guard.sh once"))
+        assertTrue(install.indexOf("if (!shouldRun(context)) return true") < install.indexOf("sh \$dir/sheepskip_guard.sh once"))
+        val automatic = File("src/main/java/com/sheepskip/app/priv/Privilege.kt").readText()
+        assertFalse(automatic.contains("A11yRestore.installBootScript("))
     }
 
     @Test fun automaticShortcutPreservesOtherAssistiveTools() {

@@ -33,10 +33,10 @@ import java.nio.ByteBuffer
  * 0% 掉帧、50 分位 5ms。它用的就是 `AppIconCache.getCached()` + `LaunchedEffect`
  * 按需加载：只有可见的那十来行才持有 Bitmap，其余只留在磁盘上。
  *
- * ## 文件格式（VERSION 2）
+ * ## 文件格式（VERSION 4）
  *
  * ```
- * MAGIC(int) VERSION(int) fingerprint(int) count(int)
+ * MAGIC(int) VERSION(int) APK versionCode(int) fingerprint(int) count(int)
  * count × [ pkg(UTF) name(UTF) offset(int) len(int) ]
  * 数据区（offset 相对数据区起点）
  * ```
@@ -48,7 +48,7 @@ object AppIconCache {
 
     private const val FILE = "apps_cache.bin"
     private const val MAGIC = 0x534B4150   // "SKAP"
-    private const val VERSION = 3
+    private const val VERSION = 4
     private const val MAX_ROWS = 4000
 
     class Entry(
@@ -75,6 +75,7 @@ object AppIconCache {
     @Volatile private var snapshot: Snapshot? = null
     @Volatile private var dataStart = 0L
     @Volatile private var raf: RandomAccessFile? = null
+    val revision = kotlinx.coroutines.flow.MutableStateFlow(0L)
 
     /**
      * 内存 LRU。96 是索引加载前的起步值；[loadIndex] 读到条目数后会按
@@ -87,7 +88,7 @@ object AppIconCache {
      * 164 项 × 72×72×4 ≈ 3.4MB，全程在后台 IO 线程，不碰主线程，也不调用昂贵的
      * `getApplicationIcon`（那只发生在真正的冷扫里）。
      */
-    private val mem = object : LruCache<String, ImageBitmap>(96) {}
+    private val mem by lazy { object : LruCache<String, ImageBitmap>(96) {} }
 
     /**
      * 指纹 = 包名集合 + 每个包 APK 文件的 mtime。
@@ -99,9 +100,7 @@ object AppIconCache {
      * `ApplicationInfo` 上根本没有 lastUpdateTime 字段，而按包名再查一次
      * `getPackageInfo` 是 145 次跨进程调用；`File.lastModified()` 只是一次 stat。
      *
-     * **[selfPkg] 必须排除。** 羊跳跳自己也在应用列表里，而每装一次新版，
-     * 自己的 APK mtime 就变一次 —— 不排除的话「升级完第一次打开」永远命中不了缓存，
-     * 每次都要重新解 164 张图标（实测 2.3 秒）。
+     * [selfPkg] 不参与应用指纹。羊跳跳自身升级保留已有应用索引与图标。
      */
     fun fingerprint(infos: List<ApplicationInfo>, selfPkg: String?): Int {
         var h = 17
@@ -122,32 +121,40 @@ object AppIconCache {
     @Synchronized
     fun loadIndex(context: Context): Snapshot? {
         snapshot?.let { return it }
-        val f = File(context.filesDir, FILE)
+        val (snap, start) = readIndex(File(context.filesDir, FILE)) ?: return null
+        dataStart = start
+        snapshot = snap
+        val need = (snap.entries.size + 32).coerceAtMost(512)
+        if (need > mem.maxSize()) mem.resize(need)
+        return snap
+    }
+
+    internal fun readIndex(f: File): Pair<Snapshot, Long>? {
         if (!f.exists() || f.length() < 24L) return null
         try {
             DataInputStream(BufferedInputStream(FileInputStream(f), 64 * 1024)).use { i ->
                 if (i.readInt() != MAGIC) return null
                 if (i.readInt() != VERSION) return null
+                i.readInt() // 兼容 v4 文件头；宿主升级不使其他应用的图标失效。
                 val fp = i.readInt()
                 val n = i.readInt()
                 if (n <= 0 || n > MAX_ROWS) return null
                 val list = ArrayList<Entry>(n)
+                var bytes = 0L
                 for (k in 0 until n) {
                     val pkg = i.readUTF()
                     val name = i.readUTF()
                     val mtime = i.readLong()
                     val off = i.readInt()
                     val len = i.readInt()
+                    if (off.toLong() != bytes || len !in 0..(512 * 512 * 4 + 8) || len in 1..8) return null
+                    bytes += len
                     list.add(Entry(pkg, name, mtime, off, len))
                 }
+                if (bytes != i.available().toLong()) return null
                 val snap = Snapshot(fp, list)
-                snapshot = snap
-                // 扩容到能装下全部图标 + 一点余量，让 prewarm 后滚动时不再淘汰重读。
-                // LruCache.resize 只会淘汰多余项，不会清空已有的，滚动中调用也安全。
-                val need = (list.size + 32).coerceAtMost(512)
-                if (need > mem.maxSize()) mem.resize(need)
-                dataStart = f.length() - (list.lastOrNull()?.let { it.offset + it.len } ?: 0)
-                return snap
+                if (snap.byPkg.size != n) return null
+                return snap to (f.length() - bytes)
             }
         } catch (_: Throwable) {
             return null
@@ -161,6 +168,7 @@ object AppIconCache {
      * 从磁盘读一张并放进内存缓存。**在 IO 线程调用**。
      * 失败返回 null（调用方退回「首字占位」），不会抛。
      */
+    @Synchronized
     fun loadInto(context: Context, pkg: String): ImageBitmap? {
         mem.get(pkg)?.let { return it }
         val snap = loadIndex(context) ?: return null
@@ -195,9 +203,7 @@ object AppIconCache {
             if (snapshot !== snap) break
             if (mem.get(e.pkg) != null) continue
             try {
-                val bmp = readIcon(context, e) ?: continue
-                mem.put(e.pkg, bmp.asImageBitmap())
-                n++
+                if (loadInto(context, e.pkg) != null) n++
             } catch (_: Throwable) {
             }
         }
@@ -250,7 +256,7 @@ object AppIconCache {
     /** 从旧缓存里原样取出一行图标的字节（增量更新时搬运用）。必须在 [save] 之前调用。 */
     @Synchronized
     fun readRaw(context: Context, e: Entry): ByteArray? {
-        if (e.len <= 8) return null
+        if (e.len <= 8 || snapshot?.byPkg?.get(e.pkg) !== e) return null
         return try {
             val r = raf ?: run {
                 val f = File(context.filesDir, FILE)
@@ -267,6 +273,7 @@ object AppIconCache {
     }
 
     /** 写缓存。行里的 icon 已经是字节，不会有 Bitmap 常驻。 */
+    @Synchronized
     fun save(context: Context, fp: Int, rows: List<Row>) {
         val dst = File(context.filesDir, FILE)
         val tmp = File(context.filesDir, "$FILE.tmp")
@@ -283,6 +290,7 @@ object AppIconCache {
             DataOutputStream(BufferedOutputStream(FileOutputStream(tmp), 128 * 1024)).use { o ->
                 o.writeInt(MAGIC)
                 o.writeInt(VERSION)
+                o.writeInt(com.sheepskip.app.BuildConfig.VERSION_CODE)
                 o.writeInt(fp)
                 o.writeInt(rows.size)
                 rows.forEachIndexed { i, r ->
@@ -295,15 +303,11 @@ object AppIconCache {
                 data.writeTo(o)
                 o.flush()
             }
-            if (!tmp.renameTo(dst)) {
-                tmp.copyTo(dst, overwrite = true)
-                tmp.delete()
-            }
+            android.system.Os.rename(tmp.path, dst.path)
+            closeQuietly()
+            revision.value += 1
         } catch (_: Throwable) {
             tmp.delete()
-        } finally {
-            // 格式变了，旧的内存索引 / 文件句柄全部作废
-            closeQuietly()
         }
     }
 
@@ -319,6 +323,7 @@ object AppIconCache {
     }
 
     /** 退出列表时放开文件句柄 */
+    @Synchronized
     fun release() {
         closeQuietly()
     }

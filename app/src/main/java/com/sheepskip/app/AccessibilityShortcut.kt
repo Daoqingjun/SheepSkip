@@ -7,7 +7,7 @@ import android.provider.Settings
 object AccessibilityShortcut {
     private const val KEY_TARGET = "accessibility_shortcut_target_service"
     private const val KEY_ENABLED = "accessibility_shortcut_enabled"
-    private val mainService = com.google.android.accessibility.selecttospeak.SelectToSpeakService::class.java.name
+    private val mainService: String get() = A11yRestore.preferredServiceName()
 
     data class Status(val enabled: Boolean, val targetsMainService: Boolean)
 
@@ -22,9 +22,8 @@ object AccessibilityShortcut {
     /** 迁移 235 为本应用配置出的多目标；从未选择本应用的系统快捷键保持原状。 */
     fun migrateOwnedShortcut(context: Context): Boolean = runCatching {
         val target = ComponentName(context.packageName, mainService).flattenToString()
-        val legacy = ComponentName(context, SkipService::class.java).flattenToString()
         val entries = splitTargets(Settings.Secure.getString(context.contentResolver, KEY_TARGET))
-        if (target !in entries && legacy !in entries && "${context.packageName}/.SkipService" !in entries) return false
+        if (A11yRestorePolicy.withoutOwn(entries, context.packageName).size == entries.size) return false
         if (entries == listOf(target)) return true
         // Automatic migration must preserve the user's other shortcut targets.
         ensureAutomatic(context)
@@ -33,11 +32,12 @@ object AccessibilityShortcut {
     /** Automatic setup preserves other selected assistive tools. */
     fun ensureAutomatic(context: Context): Boolean = runCatching {
         if (!SkipService.canWriteSecure(context)) return false
+        val preferred = A11yRestore.preparePreferredService(context) ?: return false
         val cr = context.contentResolver
-        val target = ComponentName(context.packageName, mainService).flattenToString()
+        val target = ComponentName(context.packageName, preferred).flattenToString()
         val existing = splitTargets(Settings.Secure.getString(cr, KEY_TARGET))
-        val next = KeepAlivePolicy.mergeShortcut(existing, target).joinToString(":")
-        if (target !in existing && !Settings.Secure.putString(cr, KEY_TARGET, next)) return false
+        val next = KeepAlivePolicy.mergeShortcut(A11yRestorePolicy.withoutOwn(existing, context.packageName), target).joinToString(":")
+        if (next != existing.joinToString(":") && !Settings.Secure.putString(cr, KEY_TARGET, next)) return false
         if (Settings.Secure.getInt(cr, KEY_ENABLED, 0) != 1 && !Settings.Secure.putInt(cr, KEY_ENABLED, 1)) return false
         val ok = target in splitTargets(Settings.Secure.getString(cr, KEY_TARGET)) &&
             Settings.Secure.getInt(cr, KEY_ENABLED, 0) == 1
@@ -48,7 +48,8 @@ object AccessibilityShortcut {
     /** 用户恢复为单目标，不修改任何无障碍服务的启用状态。 */
     fun restore(context: Context): Boolean = runCatching {
         if (!SkipService.canWriteSecure(context)) return false
-        val target = ComponentName(context.packageName, mainService).flattenToString()
+        val preferred = A11yRestore.preparePreferredService(context) ?: return false
+        val target = ComponentName(context.packageName, preferred).flattenToString()
         val legacy = ComponentName(context, SkipService::class.java).flattenToString()
         val current = Settings.Secure.getString(context.contentResolver, KEY_TARGET)
         val next = mergeTargets(current, target, legacy)

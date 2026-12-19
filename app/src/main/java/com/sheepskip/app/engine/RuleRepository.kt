@@ -1,14 +1,91 @@
 package com.sheepskip.app.engine
 import com.sheepskip.app.data.RunLog
+import com.sheepskip.app.data.FileGeneration
+import com.sheepskip.app.data.freshModel
+import com.sheepskip.app.data.generation
+import com.sheepskip.app.data.Settings
 
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import li.gkd.app.subscription.RawSubscription
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+
+/** 仓库锁内仅复用未过滤的来源定义。覆盖顺序、禁用及运行态每次按当前来源重建。 */
+internal class ParsedSources {
+    private data class Entry(val generation: FileGeneration?, val config: AuxSourceConfig?, val raw: RawSubscription)
+    private val entries = hashMapOf<String, Entry>()
+
+    fun retainHistory(keys: Set<String>) {
+        entries.keys.removeAll { it.startsWith("main-history:") && it !in keys }
+    }
+
+    fun retainAux(keys: Set<String>) {
+        entries.keys.removeAll { it != "main" && !it.startsWith("main-history:") && it !in keys }
+    }
+
+    fun read(slot: String, config: AuxSourceConfig?, generation: () -> FileGeneration?,
+             load: () -> SubscriptionClient.AuxBase?): RawSubscription? {
+        val key = generation()
+        val old = entries[slot]
+        // 仅本地选版相关字段参与比较，编辑名称、改址或退订不改变规则原文。
+        if (old != null && old.generation == key && old.config?.key == config?.key &&
+            old.config?.expectedId == config?.expectedId && old.config?.builtin == config?.builtin &&
+            old.config?.enabled == config?.enabled) return old.raw
+        entries.remove(slot)
+        if (config == null && key == null) return null
+        val result = load() ?: return null
+        check(generation() == key) { "订阅文件已变化，请重试" }
+        if (result.readComplete) entries[slot] = Entry(key, config, result.subscription)
+        return result.subscription
+    }
+}
+
+/** 同一原生规则的备选目标共用一条身份；显式 key 优先，无 key 时使用原文位置。 */
+internal data class LogicalRuleId(val slot: String?, val subscription: Long?, val pkg: String,
+    val group: Int, val key: Int?, val index: Int?, val legacy: String?)
+
+internal fun Rule.logicalId() = LogicalRuleId(nativeSourceKey, nativeSubscriptionId, pkg, groupKey,
+    key, if (key == null) nativeRuleIndex else null,
+    if (nativeSubscriptionId == null || nativeRuleIndex == null) "${source.name}:$id" else null)
+
+/** 合并后的逻辑规则库存，不按开关、当前前台页面或已安装应用筛选。 */
+internal data class RuleInventory(
+    val main: Int = 0, val auxiliary: Int = 0, val local: Int = 0,
+    val global: Int = 0, val byApp: Map<String, Int> = emptyMap()
+) {
+    val total get() = main + auxiliary + local
+
+    companion object {
+        fun count(main: Sequence<Rule>, auxiliary: Sequence<Rule>, local: Sequence<Rule>): RuleInventory {
+            val apps = HashMap<String, Int>()
+            var global = 0
+            fun layer(rules: Sequence<Rule>): Int {
+                val seen = HashSet<LogicalRuleId>()
+                for (rule in rules) {
+                    if (!rule.valid || !seen.add(rule.logicalId())) continue
+                    val pkg = rule.pkg
+                    if (pkg.isEmpty()) global++ else apps[pkg] = (apps[pkg] ?: 0) + 1
+                }
+                return seen.size
+            }
+            return RuleInventory(layer(main), layer(auxiliary), layer(local), global, apps)
+        }
+    }
+}
+
+internal fun <T> subscriptionMergeSummary(before: Map<String, Set<T>>, after: Map<String, Set<T>>): String {
+    val rules = after.entries.sumOf { (pkg, ids) ->
+        val previous = before[pkg].orEmpty()
+        ids.count { it !in previous }
+    }
+    val apps = after.keys.count { it.isNotEmpty() && it !in before }
+    return "已合并，新增 $rules 条规则、$apps 个应用"
+}
 
 /** Only verified package metadata is memoized; a package absent before installation must be queried again. */
 internal class PackageKindCache(private val read: (String) -> Pair<Boolean, Boolean>?) {
@@ -48,27 +125,46 @@ class RuleRepository(private val context: Context) {
     private val _activeSubscription = MutableStateFlow<SubscriptionClient.Identity?>(null)
     internal val activeSubscription = _activeSubscription.asStateFlow()
     val localGlobal = mutableListOf<Rule>()
-    internal val nativeSubscriptions = mutableListOf<li.gkd.app.subscription.RawSubscription>()
+
+    /**
+     * 原生定义层的一条来源。sourceKey = "main"（内置/下载主订阅/功能规则）或 "aux:<key>"（辅助源）。
+     * 主来源共享空槽位，辅助源独占自己的槽位，避免同名组互相覆盖。
+     */
+    internal data class SourceSubscription(
+        val sourceKey: String,
+        val subscription: li.gkd.app.subscription.RawSubscription,
+        val historical: Boolean = false,
+    )
+
+    internal val nativeSources = mutableListOf<SourceSubscription>()
+    /** 辅助源模型独立成表，绝不并入 [gkdByApp]，否则 mergeSubscriptionRules 按组名替换会误伤主订阅。 */
+    val auxByApp = HashMap<String, MutableList<Rule>>()
+    /** 辅助全局组一律不进入本表，也不派生系统应用范围（见 loadAuxLayer 注释）。 */
+    val auxGlobal = mutableListOf<Rule>()
     @Volatile private var nativeLocal: GkdRuleDocument.Loaded? = null
     private var nativeBrand: GkdRuleDocument.Loaded? = null
     @Volatile var localRulesError: String? = null
         private set
 
     internal data class NativeSnapshot(
-        val subscriptions: List<li.gkd.app.subscription.RawSubscription>,
+        val sources: List<SourceSubscription>,
         val models: List<Rule>,
         val local: GkdRuleDocument.Loaded?,
         val brand: GkdRuleDocument.Loaded?,
-    )
+    ) {
+        /** 兼容仍在用旧字段名的调用点（如 debug 诊断），返回全部原生定义。 */
+        val subscriptions: List<li.gkd.app.subscription.RawSubscription>
+            get() = sources.map { it.subscription }
+    }
 
     /** 与原生执行相同的按组覆盖顺序；只展示正向文字条件，排除条件不混入关键词。 */
     @Synchronized
     internal fun globalSplashKeywordConditions(): List<Pair<String, List<String>>> {
         val groups = linkedMapOf<String, Pair<li.gkd.app.subscription.RawSubscription,
             li.gkd.app.subscription.RawSubscription.RawGlobalGroup>>()
-        for (subscription in nativeSubscriptions) for (group in subscription.globalGroups) {
+        for (source in nativeSources) for (group in source.subscription.globalGroups) {
             if (GkdJson5Converter.ruleType(group.name, "") == SkipType.SPLASH.key)
-                groups[group.name] = subscription to group
+                groups[group.name] = source.subscription to group
         }
         return groups.values.map { (subscription, group) ->
             "${group.name} · id=${subscription.id} · v${subscription.version}" to
@@ -80,8 +176,8 @@ class RuleRepository(private val context: Context) {
 
     /** Definitions and their UI identities are captured under the same repository lock. */
     @Synchronized
-    internal fun nativeSnapshot() = NativeSnapshot(nativeSubscriptions.toList(),
-        gkdByApp.values.flatten() + gkdGlobal, nativeLocal, nativeBrand)
+    internal fun nativeSnapshot() = NativeSnapshot(nativeSources.toList(),
+        gkdByApp.values.flatten() + gkdGlobal + auxByApp.values.flatten() + auxGlobal, nativeLocal, nativeBrand)
 
     /**
      * 品牌库头部声明的「要剔除的订阅规则 id」。
@@ -103,10 +199,15 @@ class RuleRepository(private val context: Context) {
      */
     private val categoryTypeDefault = HashMap<String, Boolean>()
 
-    /** 分类名 -> 类型 key 的折算与落表。缓存命中 / 全量解析两条路径都会调用 */
-    private fun applyCategoryDefaults(raw: String) {
-        categoryTypeDefault.clear()
-        mergeCategoryDefaults(GkdNativeLoader.parseCategoriesHeader(raw))
+    // APK 资源在进程内不变；仅保留原生定义，不复用带动作状态的 Rule 或动态合并结果。
+    private val baselineSignature by lazy { RuleCache.signature(context) }
+    private val brandDefinitions by lazy {
+        GkdRuleDocument.load(GkdRuleDocument.parse(readAssetOrFile("rules_brand.json", null)), RuleSource.GKD)
+    }
+    private val parsedSources = ParsedSources()
+    private val baseline by lazy {
+        li.gkd.app.subscription.RawSubscriptionParser.parse(
+            readAssetOrFile("gkd.json5", null), preservePositions = true)
     }
 
     private fun mergeCategoryDefaults(defaults: Map<String, Boolean>) {
@@ -139,18 +240,14 @@ class RuleRepository(private val context: Context) {
          * 只有规则库随新版本发版变化时才重新解析并覆盖缓存。
          */
         val tSig0 = System.currentTimeMillis()
-        val sig = RuleCache.signature(context)
+        val sig = baselineSignature
         val tSig1 = System.currentTimeMillis()
-        // 分类默认值只依赖 gkd.json5 头部，两条加载路径都要可用（缓存命中也要）
-        val nativeRawForCats = readAssetOrFile("gkd.json5", null)
-        applyCategoryDefaults(nativeRawForCats)
-        nativeSubscriptions.clear()
-        runCatching { li.gkd.app.subscription.RawSubscriptionParser.parse(nativeRawForCats, preservePositions = true) }
-            .onSuccess(nativeSubscriptions::add)
-            .onFailure { RunLog.w("Native subscription parse failed: ${it.message}") }
-        val cachedVersion = nativeSubscriptions.firstOrNull()?.version?.let { expectedVersion ->
-            RuleCache.read(context, sig, this, expectedVersion)
-        }
+        val main = baseline
+        categoryTypeDefault.clear()
+        mergeCategoryDefaults(GkdNativeLoader.categoryDefaults(main))
+        nativeSources.clear()
+        nativeSources.add(SourceSubscription("main", main))
+        val cachedVersion = RuleCache.read(context, sig, this, main.version)
         if (cachedVersion != null) {
             gkdVersion = cachedVersion
             loadDynamicLayers()
@@ -176,11 +273,10 @@ class RuleRepository(private val context: Context) {
          * 中间格式。订阅换版时只要替换 assets/gkd.json5 即可，转换脚本作废。
          * 解析失败才回退到旧的缩写 JSON，保证任何情况下都有规则可跑（零误触优先）。
          */
-        val nativeRaw = nativeRawForCats
         var nativeOk = false
-        if (nativeRaw.isNotBlank()) {
+        if (main.apps.isNotEmpty() || main.globalGroups.isNotEmpty()) {
             try {
-                val native = GkdNativeLoader.load(nativeRaw)
+                val native = GkdNativeLoader.adapt(main, "gkd")
                 if (native.ruleCount > 0) {
                     gkdByApp.putAll(native.byApp)
                     gkdGlobal.addAll(native.global)
@@ -301,18 +397,57 @@ class RuleRepository(private val context: Context) {
 
     private fun loadDynamicLayers() {
         loadBrandMetadata()
-        val subscription = loadSubscriptionLayer()
-        // 内置功能规则在订阅之后装载，走同一原生解释器，下载订阅不能覆盖本包功能。
+        val file = SubscriptionClient.subFile(context)
+        val history = SubscriptionClient.historyFiles(file).asReversed()
+        parsedSources.retainHistory(history.mapTo(hashSetOf()) { "main-history:${it.first}" })
+        val active = readMainFile(file, null)
+        // 换到其他主库后，随包库与它的存档必须一起取目标差集，不能先按组名被新库整组覆盖。
+        val switched = active != null && active.subscriptionId != baseline.id
+        if (switched) {
+            nativeSources.removeAll { it.subscription.id == baseline.id }
+            for (rules in gkdByApp.values) rules.removeAll { it.nativeSubscriptionId == baseline.id }
+            gkdGlobal.removeAll { it.nativeSubscriptionId == baseline.id }
+        } else if (active == null) {
+            history.firstOrNull { it.first == baseline.id }?.let { (id, saved) ->
+                readMainFile(saved, id)?.let { loadSubscriptionLayer(it) }
+            }
+        }
+        val subscription = active?.let { loadSubscriptionLayer(it) }
+        // 先装载内置功能，再用已解析的主库、品牌、功能定义过滤辅助差异。
         loadBuiltinFeatures()
+        val resolved = resolvedSources(nativeSources)
+        nativeSources.clear()
+        nativeSources.addAll(resolved)
+        // 未产出模型的替换组也必须使旧定义失效；全局排除范围跟随合并后的应用组。
+        val byId = resolved.associate { it.subscription.id to it.subscription }
+        val appGroups = byId.mapValues { (_, sub) -> sub.apps.associate { app -> app.id to app.groups } }
+        for ((pkg, rules) in gkdByApp) rules.removeAll { rule ->
+            val subId = rule.nativeSubscriptionId
+            subId != null && subId in byId && appGroups[subId]?.get(pkg).orEmpty()
+                .none { it.key == rule.groupKey && it.name == rule.groupName }
+        }
+        gkdGlobal.removeAll { rule -> byId[rule.nativeSubscriptionId]?.globalGroups?.none {
+            it.key == rule.groupKey && it.name == rule.groupName
+        } == true }
+        for ((i, rule) in gkdGlobal.withIndex()) {
+            val sub = byId[rule.nativeSubscriptionId] ?: continue
+            val excluded = sub.globalGroupAppGroupNameDisableMap[rule.groupKey].orEmpty()
+            gkdGlobal[i] = rule.withGlobalExclusions(excluded)
+        }
+        val coverage = mainCoverage()
+        loadHistory(history, switched, coverage)
+        loadAuxLayer(coverage)
         // 下载组也必须经过品牌安全禁用；先剔除再计算本机层的重复项。
         applyDisabledRuleIds()
         globalSplashRules = gkdGlobal.filter {
             it.isUnifiedGlobalSplash && it.actionKind != ActionKind.NONE
         }
         defaultSystemSplashApps = buildMap {
-            val subscriptions = nativeSubscriptions.associateBy { it.id }
+            // 只用主来源的全局组派生系统应用范围：辅助源全局组一律不贡献，避免扩大执行范围（AC-058）。
+            val subscriptions = nativeSources.filter { it.sourceKey == "main" }
+                .associateBy { it.subscription.id }
             for (rule in globalSplashRules.distinctBy { it.nativeSubscriptionId to it.groupKey }) {
-                val subscription = subscriptions[rule.nativeSubscriptionId] ?: continue
+                val subscription = subscriptions[rule.nativeSubscriptionId]?.subscription ?: continue
                 val group = subscription.globalGroups.firstOrNull { it.key == rule.groupKey } ?: continue
                 val disabledForGroup = subscription.globalGroupAppGroupNameDisableMap[group.key].orEmpty()
                 put(rule.nativeSubscriptionId to rule.groupKey, launchableSystemApps.filterTo(HashSet()) { pkg ->
@@ -321,33 +456,127 @@ class RuleRepository(private val context: Context) {
             }
         }
         globalAppKinds.clear()
+        updateDedicatedSets()
+        loadLocalLayer()
+        typeIndex = null
+        typeRevision.value++
+        publishInventory()
+        _activeSubscription.value = subscription
+    }
+
+    private val features by lazy {
+        val parsed = GkdNativeLoader.load(readAssetOrFile("rules_features.json5", null))
+        parsed.subscription to BuiltinFeatureRules.adapt(parsed)
+    }
+
+    private fun loadBuiltinFeatures() {
+        val (subscription, definitions) = features
+        nativeSources.add(SourceSubscription("main", subscription))
+        for ((pkg, models) in definitions) {
+            val builtin = models.map { it.freshModel() }
+            val list = gkdByApp.getOrPut(pkg) { mutableListOf() }
+            val ids = builtin.mapTo(HashSet()) { it.id }
+            list.removeAll { it.id in ids }
+            list.addAll(0, builtin)
+        }
+    }
+
+    /**
+     * 加载辅助源层：独立命名空间 gkdaux:<key>，独立模型表，绝不并入 [gkdByApp]。
+     *
+     * 顺序是「先过滤原生定义 → 再从过滤后的 RawSubscription 派生模型」：两层共用同一份对象，
+     * 规则组集合、nativeGroupIndex、nativeRuleIndex 逐条对齐（AC-043），执行层不会跑模型层删掉的规则。
+     * 单个来源失败只吞掉该来源，保留其它来源。
+     *
+     * 辅助全局组一律不装载：既不派生 defaultSystemSplashApps（避免无条件扩大系统应用执行范围），
+     * 也不写入 nativeSources.globalGroups（避免与主订阅同名全局组互相覆盖）。用户需在详情页显式开启。
+     */
+    private fun loadAuxLayer(coverage: AuxCoverage = mainCoverage()) {
+        val layerStart = System.nanoTime()
+        var loadedSources = 0
+        auxByApp.clear()
+        auxGlobal.clear()
+        val configs = try {
+            Settings(context).runtimeAuxSources()
+        } catch (e: Exception) {
+            RunLog.i("AUX layer read settings failed: ${e.message}")
+            return
+        }
+        parsedSources.retainAux(configs.mapTo(hashSetOf()) { "aux:${it.config.key}" })
+        for (config in configs) {
+            val key = config.config.key
+            val namespace = "aux:$key"
+            val sourceStart = System.nanoTime()
+            try {
+                val file = SubscriptionClient.auxFile(context, key)
+                val raw = parsedSources.read(namespace, config.config, file::generation) {
+                    SubscriptionClient.selectAuxBase(config.config, file) { path ->
+                        context.assets.open(path).bufferedReader().use { it.readText() }
+                    }
+                }
+                val selectedAt = System.nanoTime()
+                if (raw == null) {
+                    RunLog.i("AUX[$key] no valid base selectMs=${(selectedAt - sourceStart) / 1_000_000}")
+                    continue
+                }
+                val expectedId = config.config.expectedId
+                if (expectedId != 0L && raw.id != expectedId) {
+                    RunLog.i("AUX[$key] skip id=${raw.id} expected=$expectedId")
+                    continue
+                }
+                val filtered = coverage.differences(raw)
+                val filteredAt = System.nanoTime()
+                val adapted = GkdNativeLoader.adapt(filtered, namespace)
+                val adaptedAt = System.nanoTime()
+                nativeSources.add(SourceSubscription(namespace, filtered))
+                coverage.add(filtered)
+                for ((pkg, rules) in adapted.byApp) {
+                    auxByApp.getOrPut(pkg) { mutableListOf() }.addAll(rules)
+                }
+                loadedSources++
+                RunLog.i("AUX[$key] id=${raw.id} v=${raw.version} " +
+                    "rules=${adapted.ruleCount} apps=${adapted.appCount} " +
+                    "selectMs=${(selectedAt - sourceStart) / 1_000_000} " +
+                    "filterMs=${(filteredAt - selectedAt) / 1_000_000} " +
+                    "adaptMs=${(adaptedAt - filteredAt) / 1_000_000} " +
+                    "totalMs=${(System.nanoTime() - sourceStart) / 1_000_000}")
+            } catch (e: Exception) {
+                RunLog.i("AUX[$key] load failed: ${e.message} totalMs=${(System.nanoTime() - sourceStart) / 1_000_000}")
+            }
+        }
+        RunLog.i("AUX layer sources=$loadedSources/${configs.size} " +
+            "rules=${auxRuleCount()} apps=${auxAppCount()} totalMs=${(System.nanoTime() - layerStart) / 1_000_000}")
+    }
+
+    /** 只重载辅助层（改单个来源时用，省一次主订阅/品牌全量解析）。 */
+    @Synchronized
+    internal fun reloadAuxLayer() {
+        nativeSources.removeAll { it.sourceKey.startsWith("aux:") }
+        loadAuxLayer()
+        updateDedicatedSets()
+        typeIndex = null
+        typeRevision.value++
+        if (loaded) publishInventory()
+    }
+
+    internal fun auxRuleCount(): Int = auxByApp.values.sumOf { it.size } + auxGlobal.size
+    internal fun auxAppCount(): Int = auxByApp.size
+
+    private fun updateDedicatedSets() {
         dedicatedSplashApps = buildSet {
-            for (source in listOf(gkdByApp, lttByApp)) {
+            for (source in listOf(gkdByApp, lttByApp, auxByApp)) {
                 for ((pkg, rules) in source) {
                     if (rules.any { it.category == RuleCategory.SPLASH && it.actionKind != ActionKind.NONE }) add(pkg)
                 }
             }
         }
         dedicatedTeenApps = buildSet {
-            for (source in listOf(gkdByApp, lttByApp)) {
+            for (source in listOf(gkdByApp, lttByApp, auxByApp)) {
                 for ((pkg, rules) in source) {
                     if (rules.any { SkipType.normalize(it.skipType) == SkipType.TEEN.key &&
                             it.actionKind != ActionKind.NONE }) add(pkg)
                 }
             }
-        }
-        loadLocalLayer()
-        _activeSubscription.value = subscription
-    }
-
-    private fun loadBuiltinFeatures() {
-        val raw = readAssetOrFile("rules_features.json5", null)
-        nativeSubscriptions.add(li.gkd.app.subscription.RawSubscriptionParser.parse(raw, preservePositions = true))
-        for ((pkg, builtin) in BuiltinFeatureRules.load(raw)) {
-            val list = gkdByApp.getOrPut(pkg) { mutableListOf() }
-            val ids = builtin.mapTo(HashSet()) { it.id }
-            list.removeAll { it.id in ids }
-            list.addAll(0, builtin)
         }
     }
 
@@ -363,12 +592,26 @@ class RuleRepository(private val context: Context) {
         } catch (_: Exception) { "" }
     }
 
+    /** 仅手动订阅更新时比较实际加载的规则，排除本机规则及空应用。 */
+    @Synchronized
+    internal fun reloadSubscriptionSummary(): String {
+        fun snapshot() = buildMap<String, Set<LogicalRuleId>> {
+            for ((pkg, rules) in gkdByApp) {
+                val ids = rules.filter { it.valid }.mapTo(hashSetOf()) { it.logicalId() }
+                if (ids.isNotEmpty()) put(pkg, ids)
+            }
+            put("", gkdGlobal.filter { it.valid }.mapTo(hashSetOf()) { it.logicalId() })
+        }
+        val before = snapshot()
+        reload()
+        return subscriptionMergeSummary(before, snapshot())
+    }
+
     /** 重新加载规则 (规则库更新后调用) */
     @Synchronized
     fun reload() {
         loaded = false
         loadBlocking()
-        typeIndex = null
     }
 
     private fun parseGkdText(
@@ -472,7 +715,8 @@ class RuleRepository(private val context: Context) {
         disabledIds.clear()
         brandIds.clear()
         try {
-            val loaded = GkdRuleDocument.load(GkdRuleDocument.parse(readAssetOrFile("rules_brand.json", null)), RuleSource.GKD)
+            val definitions = brandDefinitions
+            val loaded = definitions.copy(models = definitions.models.map { it.freshModel() })
             nativeBrand = loaded
             val root = JSONObject(loaded.document.toString()).optJSONObject("_sheepskip") ?: JSONObject()
             root.optJSONArray("disabledRuleIds")?.let { arr ->
@@ -526,7 +770,8 @@ class RuleRepository(private val context: Context) {
     var userDisabled: ((String, String) -> Boolean)? = null
 
     fun isDisabledFor(pkg: String, rule: Rule): Boolean =
-        isDisabledFor(pkg, rule.id) || rule.legacyDisableId?.let { isDisabledFor(pkg, it) } == true
+        isDisabledFor(pkg, rule.id) || rule.legacyDisableId?.let { isDisabledFor(pkg, it) } == true ||
+            rule.historyDisableAlias?.let { isDisabledFor(pkg, it) } == true
 
     private fun isDisabledFor(pkg: String, ruleId: String): Boolean =
         userDisabled?.invoke(pkg, ruleId) == true || matchesBrandDisabledId(disabledIds, pkg, ruleId)
@@ -547,7 +792,7 @@ class RuleRepository(private val context: Context) {
         }
     }
 
-    private fun readLocalRules(): String = com.sheepskip.app.data.Store(context).nativeRulesText()
+    private fun readLocalRules() = com.sheepskip.app.data.Store(context).nativeRuleSnapshot()
 
     /**
      * 只重载**本机增量层**（用户改了自己的规则时用）。
@@ -555,7 +800,10 @@ class RuleRepository(private val context: Context) {
      * 不用重解析 4000 条订阅 —— 那要 170ms，而本机层只有几十条。
      */
     @Synchronized
-    fun reloadLocal() = loadLocalLayer()
+    fun reloadLocal() {
+        loadLocalLayer()
+        if (loaded && localRulesError == null) publishInventory()
+    }
 
     /** 读本机增量层（用户在自己手机上调好的规则）。 */
     /**
@@ -565,43 +813,89 @@ class RuleRepository(private val context: Context) {
      * 品牌，订阅文件不在 RuleCache 签名里（用户可随时换链接更新，不能靠
      * APK 签名失效），命中后仍要单独检查下载订阅。
      *
-     * 同 ID 的下载版本必须高于内置。允许叠加时，同 (appId, groupName) 的组用下载组替换，
-     * 下载里没有的组保留基线。
+     * 同 ID 的下载版本必须高于内置；同源按应用和组编号替换，跨订阅按非空组名覆盖。
+     * 下载里没有的应用组保留基线。
      */
-    private fun loadSubscriptionLayer(): SubscriptionClient.Identity? {
-        try {
-            val file = SubscriptionClient.subFile(context)
-            if (!file.isFile) return null
-            val sub = GkdNativeLoader.load(file.readText())
-            if (sub.ruleCount <= 0) return null
+    private fun readMainRaw(file: File, expected: Long?): RawSubscription? {
+        val slot = if (expected == null) "main" else "main-history:$expected"
+        return try {
+            val raw = parsedSources.read(slot, null, file::generation) {
+                val text = file.readText()
+                SubscriptionClient.AuxBase(text, li.gkd.app.subscription.RawSubscriptionParser.parse(
+                    text, preservePositions = true))
+            } ?: return null
+            check(expected == null || raw.id == expected) { "存档身份不符" }
+            if (raw.id == baseline.id && raw.version <= baseline.version) return null
+            raw
+        } catch (e: Exception) {
+            RunLog.i("SUBLAYER $slot skipped: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    private fun readMainFile(file: File, expected: Long?, coverage: AuxCoverage? = null): GkdNativeLoader.Loaded? {
+        val raw = readMainRaw(file, expected) ?: return null
+        return try {
+            val sub = coverage?.history(raw) ?: GkdNativeLoader.adapt(raw, "gkd")
+            sub.takeIf { it.ruleCount > 0 }
+        } catch (e: Exception) {
+            RunLog.i("SUBLAYER id=${raw.id} skipped: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    private fun loadSubscriptionLayer(sub: GkdNativeLoader.Loaded): SubscriptionClient.Identity {
             val id = SubscriptionClient.Identity(sub.subscriptionId, sub.version)
-            val bundled = SubscriptionClient.bundledIdentity(context)?.takeIf { it.version == gkdVersion }
-            if (!SubscriptionClient.canOverrideBundled(id, bundled)) {
-                RunLog.i("SUBLAYER skip id=${id.id} v${id.version}; using built-in v$gkdVersion")
-                return null
-            }
-            nativeSubscriptions.add(sub.subscription)
+            nativeSources.add(SourceSubscription("main", sub.subscription))
             var replacedGroups = 0
-            for ((pkg, list) in sub.byApp) {
+            for (app in sub.subscription.apps) {
+                val pkg = app.id
                 replacedGroups += mergeSubscriptionRules(
-                    gkdByApp.getOrPut(pkg) { mutableListOf() }, list, brandIds[pkg].orEmpty()
+                    gkdByApp.getOrPut(pkg) { mutableListOf() }, sub.byApp[pkg].orEmpty(), brandIds[pkg].orEmpty(),
+                    sub.subscriptionId, app.groups
                 )
             }
-            replacedGroups += mergeSubscriptionRules(gkdGlobal, sub.global, brandIds[""].orEmpty())
+            replacedGroups += mergeSubscriptionRules(gkdGlobal, sub.global, brandIds[""].orEmpty(),
+                sub.subscriptionId, sub.subscription.globalGroups)
             RunLog.i(
                 "SUBLAYER loaded id=${id.id} v${id.version} rules=${sub.ruleCount} " +
                     "apps=${sub.appCount} global=${sub.global.size} 替换组=$replacedGroups"
             )
             return id
-        } catch (e: Exception) {
-            RunLog.i("SUBLAYER parse failed: ${e.message}")
-            return null
+    }
+
+    private fun mainCoverage() = AuxCoverage().apply {
+        for (source in nativeSources) if (source.sourceKey == "main") add(source.subscription)
+        nativeBrand?.subscription?.let(::add)
+    }
+
+    private fun loadHistory(history: List<Pair<Long, File>>, switched: Boolean, coverage: AuxCoverage) {
+        val taken = nativeSources.mapTo(hashSetOf()) { it.subscription.id }
+        fun append(sub: GkdNativeLoader.Loaded) {
+            if (sub.ruleCount == 0) return
+            nativeSources.add(SourceSubscription("main", sub.subscription, historical = true))
+            coverage.add(sub.subscription)
+            for ((pkg, rules) in sub.byApp) {
+                gkdByApp.getOrPut(pkg) { mutableListOf() }.addAll(rules.filterNot { it.legacyDisableId in brandIds[pkg].orEmpty() })
+            }
+            gkdGlobal.addAll(sub.global.filterNot { it.legacyDisableId in brandIds[""].orEmpty() })
+        }
+        if (switched) {
+            val archived = history.firstOrNull { it.first == baseline.id }?.let { (id, file) ->
+                readMainRaw(file, id)
+            }
+            append(bundledHistory(baseline, archived, coverage))
+            taken.add(baseline.id)
+        }
+        for ((id, file) in history) {
+            if (!taken.add(id) || id == GkdRuleDocument.LOCAL_ID || id == GkdRuleDocument.BUILTIN_ID) continue
+            readMainFile(file, id, coverage)?.let(::append)
         }
     }
 
     private fun loadLocalLayer() {
         val next = try {
-            GkdRuleDocument.load(GkdRuleDocument.parse(readLocalRules()))
+            readLocalRules()
         } catch (e: Exception) {
             localRulesError = e.message ?: "本地规则读取失败"
             RunLog.w("LOCAL_RULES retained last valid snapshot: $localRulesError", e)
@@ -619,11 +913,11 @@ class RuleRepository(private val context: Context) {
 
     /** 本机增量里的「录化学到的」规则。 */
     fun localLearned(): List<Rule> =
-        localByApp.values.flatten().filter { it.source == RuleSource.LEARNED }
+        (localByApp.values.flatten() + localGlobal).filter { it.source == RuleSource.LEARNED }
 
     /** 本机增量里的「手工建的」规则。 */
     fun localUser(): List<Rule> =
-        localByApp.values.flatten().filter { it.source == RuleSource.USER }
+        (localByApp.values.flatten() + localGlobal).filter { it.source == RuleSource.USER }
 
     /** 某应用生效的全部规则 ( learned/user 由外部注入 ) */
     fun rulesFor(pkg: String, extraLearned: List<Rule>, extraUser: List<Rule>): List<Rule> {
@@ -632,55 +926,29 @@ class RuleRepository(private val context: Context) {
         for (r in extraUser) if (r.pkg == pkg) out.add(r)
         gkdByApp[pkg]?.let { out.addAll(it) }
         lttByApp[pkg]?.let { out.addAll(it) }
+        auxByApp[pkg]?.let { out.addAll(it) }
         return out
     }
 
     fun globalRules(extraLearned: List<Rule>, extraUser: List<Rule>): List<Rule> {
-        val out = ArrayList<Rule>(extraLearned.size + extraUser.size + gkdGlobal.size + lttGlobal.size)
+        val out = ArrayList<Rule>(extraLearned.size + extraUser.size + gkdGlobal.size + lttGlobal.size + auxGlobal.size)
         for (r in extraLearned) if (r.pkg.isEmpty()) out.add(r)
         for (r in extraUser) if (r.pkg.isEmpty()) out.add(r)
         out.addAll(gkdGlobal)
         out.addAll(lttGlobal)
+        out.addAll(auxGlobal)
         return out
     }
 
-    /** 生效规则总数 (按当前分类开关) */
-    fun effectiveCount(
-        splash: Boolean, popup: Boolean, inapp: Boolean, ltt: Boolean,
-        extraLearned: List<Rule>, extraUser: List<Rule>
-    ): Int {
-        var n = 0
-        fun count(rules: List<Rule>) {
-            for (r in rules) {
-                if (!r.valid) continue
-                n += when (r.source) {
-                    RuleSource.GKD -> when (r.category) {
-                        RuleCategory.SPLASH -> if (splash) 1 else 0
-                        RuleCategory.POPUP -> if (popup) 1 else 0
-                        RuleCategory.INAPP -> if (inapp) 1 else 0
-                    }
-                    RuleSource.LTT -> if (ltt) 1 else 0
-                    else -> 1
-                }
-            }
-        }
-        for (v in gkdByApp.values) count(v)
-        count(gkdGlobal)
-        for (v in lttByApp.values) count(v)
-        count(lttGlobal)
-        count(extraLearned)
-        count(extraUser)
-        return n
-    }
+    /** 仅在仓库锁内、各层完整装载之后发布。页面与后台服务都不再回写计数。 */
+    val typeRevision = kotlinx.coroutines.flow.MutableStateFlow(0L)
 
-    /** 覆盖规则的应用数 (GKD + LTT + learned + user) */
-    fun coveredApps(extraLearned: List<Rule>, extraUser: List<Rule>): Int {
-        val set = HashSet<String>()
-        set.addAll(gkdByApp.keys)
-        set.addAll(lttByApp.keys)
-        for (r in extraLearned) if (r.pkg.isNotEmpty()) set.add(r.pkg)
-        for (r in extraUser) if (r.pkg.isNotEmpty()) set.add(r.pkg)
-        return set.size
+    private fun publishInventory() {
+        com.sheepskip.app.data.AppState.ruleInventory.value = RuleInventory.count(
+            gkdByApp.values.asSequence().flatten() + gkdGlobal + lttByApp.values.asSequence().flatten() + lttGlobal,
+            auxByApp.values.asSequence().flatten() + auxGlobal,
+            localByApp.values.asSequence().flatten() + localGlobal
+        )
     }
 
     @Volatile
@@ -721,7 +989,9 @@ class RuleRepository(private val context: Context) {
             if (!on) return
             out[type] = (out[type] ?: 0) + 1
         }
-        val idx = typeIndex ?: buildTypeIndex().also { typeIndex = it }
+        val idx = typeIndex ?: synchronized(this) {
+            typeIndex ?: buildTypeIndex().also { typeIndex = it }
+        }
         idx[pkg]?.forEach { (type, cat, src) -> add(type, cat, src) }
         for (r in extraLearned) if (r.pkg == pkg) add(r.skipType, r.category, RuleSource.LEARNED)
         for (r in extraUser) if (r.pkg == pkg) add(r.skipType, r.category, RuleSource.USER)
@@ -731,7 +1001,7 @@ class RuleRepository(private val context: Context) {
     /** 这个应用在规则库里到底有没有任何规则 (不看分类开关, 也不看类型开关) */
     fun hasAnyRule(pkg: String, extraLearned: List<Rule>, extraUser: List<Rule>): Boolean {
         if (!gkdByApp[pkg].isNullOrEmpty() || !lttByApp[pkg].isNullOrEmpty() ||
-            !localByApp[pkg].isNullOrEmpty()) return true
+            !localByApp[pkg].isNullOrEmpty() || !auxByApp[pkg].isNullOrEmpty()) return true
         for (r in extraLearned) if (r.pkg == pkg) return true
         for (r in extraUser) if (r.pkg == pkg) return true
         return false
@@ -746,59 +1016,90 @@ class RuleRepository(private val context: Context) {
         }
         for ((pkg, rules) in gkdByApp) for (r in rules) add(pkg, r)
         for ((pkg, rules) in lttByApp) for (r in rules) add(pkg, r)
+        for ((pkg, rules) in auxByApp) for (r in rules) add(pkg, r)
         return out
     }
 
-    data class RuleStats(
-        val gkdSplash: Int, val gkdPopup: Int, val gkdInapp: Int,
-        val gkdApps: Int, val lttRules: Int, val lttApps: Int,
-        val lttNotify: Int,
-        val groupCounts: List<Pair<String, Int>>
-    )
-
-    /** 分类统计 (供 UI 展示) */
-    fun stats(): RuleStats {
-        var splash = 0; var popup = 0; var inapp = 0
-        val groups = HashMap<String, Int>()
-        for (v in gkdByApp.values) for (r in v) {
-            if (!r.valid) continue
-            when (r.category) {
-                RuleCategory.SPLASH -> splash++
-                RuleCategory.POPUP -> popup++
-                RuleCategory.INAPP -> inapp++
-            }
-            if (r.groupName.isNotEmpty()) groups[r.groupName] = (groups[r.groupName] ?: 0) + 1
-        }
-        var ltt = 0; var lttNotify = 0
-        for (v in lttByApp.values) for (r in v) {
-            if (!r.valid) continue
-            ltt++
-            if (r.matchSelector.contains("通知") || r.matchSelector.contains("接收") ||
-                r.matchSelector.contains("权限") || r.matchSelector.contains("推送")
-            ) lttNotify++
-        }
-        return RuleStats(
-            splash, popup, inapp, gkdByApp.size, ltt, lttByApp.size, lttNotify,
-            groups.entries.sortedByDescending { it.value }.take(8).map { it.key to it.value }
-        )
-    }
-
     companion object {
+        internal fun bundledHistory(base: RawSubscription, archived: RawSubscription?,
+                                    coverage: AuxCoverage): GkdNativeLoader.Loaded {
+            if (archived == null || archived.id != base.id || archived.version <= base.version)
+                return coverage.history(base)
+            val merged = resolvedSources(listOf(SourceSubscription("main", base),
+                SourceSubscription("main", archived))).single().subscription
+            return coverage.history(merged)
+        }
+
+        /** 先折叠同源的不同版本，再按既有优先级处理跨订阅同名组。供执行目录和辅助差异层共用。 */
+        internal fun resolvedSources(sources: List<SourceSubscription>): List<SourceSubscription> {
+            val result = mutableListOf<SourceSubscription>()
+            for (source in sources) {
+                val raw = source.subscription
+                // 原文保留位置时允许重复编号。被适配器忽略的后续组也不能压制辅助来源。
+                val next = if (raw.apps.any { app -> app.groups.distinctBy { it.key }.size != app.groups.size } ||
+                    raw.globalGroups.distinctBy { it.key }.size != raw.globalGroups.size) {
+                    raw.copy(apps = raw.apps.map { it.copy(groups = it.groups.distinctBy { g -> g.key }) },
+                        globalGroups = raw.globalGroups.distinctBy { it.key })
+                } else raw
+                val incoming = next.apps.associateBy { it.id }
+                var combined = next
+                for (i in result.indices.reversed()) {
+                    val previous = result[i]
+                    // 历史来源已按目标和依赖取差集，再按组名覆盖会误删其他来源的独有目标。
+                    if (previous.sourceKey != source.sourceKey || previous.historical || source.historical) continue
+                    val old = previous.subscription
+                    val same = old.id == next.id
+                    fun retained(group: RawSubscription.RawGroupProps, newer: List<RawSubscription.RawGroupProps>) =
+                        newer.none { if (same) group.key == it.key else group.name.isNotEmpty() && group.name == it.name }
+                    val apps = old.apps.mapNotNull { app ->
+                        val newer = incoming[app.id] ?: return@mapNotNull app
+                        val kept = app.groups.filter { retained(it, newer.groups) }
+                        if (same) newer.copy(groups = kept + newer.groups)
+                        else if (kept.isEmpty()) null else app.copy(groups = kept)
+                    }
+                    val globals = old.globalGroups.filter { retained(it, next.globalGroups) }
+                    if (same) {
+                        val existing = old.apps.mapTo(hashSetOf()) { it.id }
+                        combined = next.copy(apps = apps + next.apps.filterNot { it.id in existing },
+                            globalGroups = globals + next.globalGroups)
+                        result.removeAt(i)
+                    } else {
+                        result[i] = previous.copy(subscription = old.copy(apps = apps, globalGroups = globals))
+                    }
+                }
+                result.add(source.copy(subscription = combined))
+            }
+            return result
+        }
+
         internal fun mergeSubscriptionRules(
             baseline: MutableList<Rule>, downloaded: List<Rule>, brandRuleIds: Set<String>,
+            subscriptionId: Long? = null, groups: List<RawSubscription.RawGroupProps>? = null,
         ): Int {
-            val groups = downloaded.mapNotNullTo(HashSet()) { it.groupName.takeIf(String::isNotEmpty) }
-            val replaced = baseline.asSequence()
-                .filter { it.id !in brandRuleIds && it.groupName in groups }
-                .map { it.groupName }.toSet().size
-            baseline.removeAll { it.id !in brandRuleIds && it.groupName in groups }
+            val replaced = hashSetOf<Pair<Int, String>>()
+            baseline.removeAll { old ->
+                val replace = old.id !in brandRuleIds && if (groups != null) {
+                    old.nativeSourceKey == null && groups.any {
+                        if (old.nativeSubscriptionId != null && old.nativeSubscriptionId == subscriptionId)
+                            old.groupKey == it.key else old.groupName.isNotEmpty() && old.groupName == it.name
+                    }
+                } else downloaded.any { next ->
+                    old.pkg == next.pkg && old.nativeSourceKey == next.nativeSourceKey &&
+                        if (old.nativeSubscriptionId != null && old.nativeSubscriptionId == next.nativeSubscriptionId)
+                            old.groupKey == next.groupKey
+                        else old.groupName.isNotEmpty() && old.groupName == next.groupName
+                }
+                if (replace) replaced.add(old.groupKey to old.groupName)
+                replace
+            }
             baseline.addAll(downloaded.filterNot { it.id in brandRuleIds })
-            return replaced
+            return replaced.size
         }
 
         internal fun isBrandDisabled(disabled: Set<String>, pkg: String?, rule: Rule): Boolean =
             matchesBrandDisabledId(disabled, pkg, rule.id) ||
-                rule.legacyDisableId?.let { matchesBrandDisabledId(disabled, pkg, it) } == true
+                rule.legacyDisableId?.let { matchesBrandDisabledId(disabled, pkg, it) } == true ||
+                rule.historyDisableAlias?.let { matchesBrandDisabledId(disabled, pkg, it) } == true
 
         private fun matchesBrandDisabledId(disabled: Set<String>, pkg: String?, id: String): Boolean =
             disabled.any { entry ->

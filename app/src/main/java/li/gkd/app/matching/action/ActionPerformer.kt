@@ -51,7 +51,7 @@ sealed class ActionPerformer(val action: String) {
                             bounds.right,
                             bounds.bottom,
                             node.isVisibleToUser,
-                            text = node.text.diagnosticText(),
+                            text = if (node.isPassword || node.isEditable) null else node.text.diagnosticText(),
                         ),
                 )
             }
@@ -96,16 +96,22 @@ sealed class ActionPerformer(val action: String) {
             coordinateBoundsFailure(action, position, "position")?.let {
                 return it
             }
-            val durationMillis = ViewConfiguration.getTapTimeout().toLong()
+            val tap = currentCoroutineContext()[com.sheepskip.app.engine.TapContext]?.tap
+            val durationMillis = tap?.millis ?: ViewConfiguration.getTapTimeout().toLong()
+            val route = tap?.route ?: com.sheepskip.app.engine.TapRoute.AUTO
             return ActionResult(
                 action = action,
                 result =
                     run {
+                            checkGkdActionGuard()
                             currentCoroutineContext()[com.sheepskip.app.engine.AutomationActions]?.let { transport ->
-                                checkGkdActionGuard()
+                                if (route == com.sheepskip.app.engine.TapRoute.GESTURE) return@run false
                                 return@run transport.tap(x, y, durationMillis)
                             }
-                            com.sheepskip.app.priv.PrivilegedTouch.tap(x, y, durationMillis)?.let { return@run it }
+                            if (route != com.sheepskip.app.engine.TapRoute.GESTURE) {
+                                com.sheepskip.app.priv.PrivilegedTouch.tap(x, y, durationMillis)?.let { return@run it }
+                                if (route == com.sheepskip.app.engine.TapRoute.PRIVILEGED) return@run false
+                            }
                             val service = a11yGestureFallback() ?: return@run false
                             val gestureDescription = GestureDescription.Builder()
                             val path = Path()

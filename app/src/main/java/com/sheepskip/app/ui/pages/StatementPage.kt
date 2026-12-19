@@ -1,7 +1,6 @@
 package com.sheepskip.app.ui.pages
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -27,9 +26,9 @@ internal fun StatementPage(kind: String, isCurrent: Boolean, onBack: () -> Unit)
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull().orEmpty()
     }
     BackHandler(enabled = isCurrent && license == null, onBack = onBack)
-    Column(Modifier.fillMaxSize().background(c.background)) {
-        SubpageHeader(title, onBack)
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).navigationBarsPadding()
+    val scroll = rememberScrollState()
+    SubpageHeader(title, onBack, scroll) { top ->
+        Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(top = top).navigationBarsPadding()
             .padding(horizontal = LsSpace.page).padding(bottom = LsSpace.card)) {
             SubpageIntro(when (kind) {
                 "privacy" -> "了解数据如何在本机处理。"
@@ -44,7 +43,7 @@ internal fun StatementPage(kind: String, isCurrent: Boolean, onBack: () -> Unit)
                         Text(PRIVACY_DETAILS, fontSize = 12.sp, lineHeight = 19.sp, color = c.textTertiary)
                     }
                     "testing" -> {
-                        Text("本版本用于学习研究和测试，按现状提供。使用与分发请遵守相应开源许可证。",
+                        Text("本版本用于学习研究和测试，按现状提供。使用与分发请遵守各项目的许可和传播限制。",
                             fontSize = 13.sp, lineHeight = 21.sp, color = c.textSecondary)
                         Spacer(Modifier.height(LsSpace.card))
                         Text(TESTING_DETAILS, fontSize = 12.sp, lineHeight = 19.sp, color = c.textTertiary)
@@ -62,6 +61,14 @@ internal fun StatementPage(kind: String, isCurrent: Boolean, onBack: () -> Unit)
                         Spacer(Modifier.height(LsSpace.card))
                         Text("请在本 APK 的原发布渠道查找与 $version 对应的完整源码包；未找到时，请向该渠道的发布者索取。" +
                             "GKD 上游仓库不含羊跳跳的修改，不能代替本版本的对应源码。",
+                            fontSize = 12.sp, lineHeight = 19.sp, color = c.textSecondary)
+                        Spacer(Modifier.height(LsSpace.card))
+                        LSHorizontalDivider()
+                        SettingRow(title = OpenSourceLicense.AUXILIARY.title, subtitle = "ISC、MIT、SATA 2.0 及传播限制",
+                            trailing = { Icon(Icons.Outlined.ChevronRight, null, tint = c.textTertiary) },
+                            onClick = { license = OpenSourceLicense.AUXILIARY })
+                        Text("VolcanoSAhrimp/gkd-rule、Lin-arm/gkd-Rules、AIsouler/GKD_subscription " +
+                            "尚未核实再分发许可，部分上游对传播有限制。未获许可前请勿分发这些规则或包含它们的安装包。",
                             fontSize = 12.sp, lineHeight = 19.sp, color = c.textSecondary)
                     }
                 }
@@ -92,6 +99,6 @@ private const val PRIVACY_STATEMENT = "数据本地存储 · 默认不主动联�
     "支付保护页面整页静默：不读取控件、不识别页面、不执行任何规则。"
 private const val PRIVACY_DETAILS = "另外两处都由你主动触发：开启「日志」后只在本机记下脱敏的判断过程，点「分享」才生成临时文件；" +
     "点「开始录制」时会把点到的控件信息写到本机用于生成规则，停止录制后不再记录。详见「常见问题 → 隐私与读屏」。"
-private const val TESTING_DETAILS = "内置规则库来自社区续更的 GKD 订阅（Lin-arm/GKD_subscription）。" +
-    "订阅规则数据与应用代码分别授权，分享规则文件时请遵守规则作者的许可。" +
+private const val TESTING_DETAILS = "主订阅来自 Lin-arm/GKD_subscription。辅助订阅的来源与许可见「开源声明」。" +
+    "规则数据与应用代码分别授权，分享规则前请确认已获得相应许可。" +
     "日常跳过只读取本机界面控件，直接标记时按需截取一帧在本机临时显示，不保存或上传图片。"

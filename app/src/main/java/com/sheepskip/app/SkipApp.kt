@@ -19,13 +19,27 @@ class SkipApp : Application() {
         // Secondary guard must not initialize repositories, migrations or the recovery ledger.
         if (KeepAliveDiagnostics.processName(this).endsWith(":guard")) return
         KeepAliveDiagnostics.record(this, "process_created")
+        // 页签未挂载时也记录包变化；只标记失效，实际扫描留到需要展示列表时。
+        val packageFilter = android.content.IntentFilter().apply {
+            addAction(android.content.Intent.ACTION_PACKAGE_ADDED)
+            addAction(android.content.Intent.ACTION_PACKAGE_REMOVED)
+            addDataScheme("package")
+        }
+        androidx.core.content.ContextCompat.registerReceiver(this, object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
+                if (intent.data?.schemeSpecificPart == packageName) return
+                if (intent.action == android.content.Intent.ACTION_PACKAGE_REMOVED &&
+                    intent.getBooleanExtra(android.content.Intent.EXTRA_REPLACING, false)) return
+                com.sheepskip.app.ui.pages.AppsListHolder.packageRevision++
+            }
+        }, packageFilter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
         KeepAliveRuntime.initialize(this)
         com.sheepskip.app.priv.ScopedServiceController.initialize(this)
         A11yRestore.registerSettingsObserver(this)
         A11yRestore.recordAppStart(this)
         com.sheepskip.app.priv.AutomationRuntime.initialize(this)
         PureCompanionController.onScopeChanged(this)
-        com.sheepskip.app.priv.PrivilegedTouch.initialize()
+        com.sheepskip.app.priv.PrivilegedTouch.initialize(this)
         /*
          * 调试总闸的运行时开关在这里就刷新一次。
          *
@@ -48,11 +62,7 @@ class SkipApp : Application() {
                 RunLog.setEnabled(settings.runLogEnabled)
                 BootJobService.schedule(this)
                 settingsReady.complete(settings)
-                /*
-                 * Shizuku 已经授权、但还缺 WRITE_SECURE_SETTINGS 时自动补一次。
-                 * 放在这里而不是界面上：用户装完 Shizuku 授权过羊跳跳，就不该再
-                 * 被要求去「特权服务」页手动点一遍。没有 Shizuku 时这一行直接返回。
-                 */
+                // 仅同步已有权限状态，启动时不补授系统权限。
                 com.sheepskip.app.priv.Privilege.autoGrantWriteSecure(this, "app_start")
             } catch (error: Exception) {
                 settingsReady.completeExceptionally(error)

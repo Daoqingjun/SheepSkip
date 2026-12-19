@@ -30,8 +30,14 @@ internal data class RuleHitSummary(
     val ruleId: String,
     val skipType: String,
     val count: Int,
-    val lastTime: Long
-)
+    val lastTime: Long,
+    // 旧版有组名时只保留最后写入的 ID，不能把整组多次命中归给这一条。
+    val perRule: Boolean = false
+) {
+    val attributable: Boolean get() = perRule || groupName.isBlank() || count == 1
+}
+
+private fun String.isLocalRuleId() = startsWith("user:") || startsWith("learned:") || startsWith("local:")
 
 @kotlinx.serialization.Serializable
 private data class RuleHitDocument(val version: Int = 1, val groups: List<RuleHitSummary>)
@@ -70,13 +76,19 @@ internal class RuleHitLedger(private val read: () -> String?, private val write:
 
     private fun add(source: List<RuleHitSummary>, record: SkipRecord): List<RuleHitSummary> {
         val type = record.skipType.ifBlank { record.typeKeys().sorted().firstOrNull().orEmpty() }
-        val index = source.indexOfFirst { it.pkg == record.pkg &&
-            (if (record.groupName.isNotBlank()) it.groupName == record.groupName else
-                it.groupName.isBlank() && it.ruleId == record.ruleId) && it.skipType == type }
+        val local = record.ruleId.isLocalRuleId()
+        val index = source.indexOfFirst {
+            it.pkg == record.pkg && it.skipType == type && when {
+                local -> it.ruleId == record.ruleId && it.attributable
+                it.ruleId.isLocalRuleId() -> false
+                record.groupName.isNotBlank() -> it.groupName == record.groupName
+                else -> it.groupName.isBlank() && it.ruleId == record.ruleId
+            }
+        }
         val old = source.getOrNull(index)
         val item = RuleHitSummary(record.pkg, record.groupName, record.ruleId, type,
             ((old?.count ?: 0).toLong() + 1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-            maxOf(old?.lastTime ?: 0L, record.time))
+            maxOf(old?.lastTime ?: 0L, record.time), perRule = local)
         return source.toMutableList().apply { if (index < 0) add(item) else set(index, item) }
     }
 }
@@ -89,9 +101,15 @@ internal fun hitStatsByType(pkg: String, groups: List<RuleHitSummary>): Map<Stri
         SkipHitStats(items.sumOf { it.count.toLong() }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), items.maxOf { it.lastTime })
     }
 
+internal fun hitStatsByRule(pkg: String, groups: List<RuleHitSummary>): Map<String, SkipHitStats> =
+    groups.filter { it.pkg == pkg && it.ruleId.isLocalRuleId() && it.attributable }
+        .groupBy { it.ruleId }.mapValues { (_, items) ->
+            SkipHitStats(items.sumOf { it.count.toLong() }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), items.maxOf { it.lastTime })
+        }
+
 internal fun hitStatsByGroup(pkg: String, groups: List<RuleHitSummary>, rules: List<Rule>): Map<String, SkipHitStats> {
     val byId = rules.associateBy { it.id }
-    return groups.filter { it.pkg == pkg }.groupBy { it.groupName.ifBlank { byId[it.ruleId]?.groupName.orEmpty() } }
+    return groups.filter { it.pkg == pkg && !it.ruleId.isLocalRuleId() }.groupBy { it.groupName.ifBlank { byId[it.ruleId]?.groupName.orEmpty() } }
         .filterKeys { it.isNotBlank() }.mapValues { (_, items) ->
             SkipHitStats(items.sumOf { it.count.toLong() }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), items.maxOf { it.lastTime })
         }

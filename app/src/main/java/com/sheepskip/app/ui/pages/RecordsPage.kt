@@ -6,7 +6,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -36,7 +36,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-fun RecordsPage(settings: Settings, store: Store, modifier: Modifier = Modifier) {
+fun RecordsPage(settings: Settings, store: Store, listState: LazyListState, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     SubscribeSettings(settings)
     val records by AppState.records.collectAsState()
@@ -65,7 +65,6 @@ fun RecordsPage(settings: Settings, store: Store, modifier: Modifier = Modifier)
      * 先给 50 条，滚到底再放一批 —— 实际很少有人翻到第 100 条以后。
      */
     var shown by remember { mutableIntStateOf(50) }
-    val listState = rememberLazyListState()
     LaunchedEffect(records.size) {
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
             .collect { last ->
@@ -92,12 +91,12 @@ fun RecordsPage(settings: Settings, store: Store, modifier: Modifier = Modifier)
                 start = 16.dp,
                 end = 16.dp,
                 top = statusTop + com.sheepskip.app.ui.theme.LsSpace.statusGlass,
-                bottom = 112.dp
+                bottom = LsSpace.navClearance
             ),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(LsSpace.listGap)
         ) {
             item {
-                PageHeader("记录", "只记命中了哪条规则，不记内容", insetTop = false)
+                PageHeader("如果存在误触，长按该条记录可停用规则", insetTop = false, itemGap = LsSpace.listGap)
             }
             item {
                 /*
@@ -388,7 +387,7 @@ fun RecordsPage(settings: Settings, store: Store, modifier: Modifier = Modifier)
             },
             dismissButton = {
                 TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = { actionFor = null }) {
-                    Text("取消", color = ls.textSecondary)
+                    Text("取消", color = ls.choicePillText)
                 }
             }
         )

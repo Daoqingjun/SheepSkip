@@ -4,12 +4,55 @@
   "version": 1,
   "_sheepskip": {
     "disabledRuleIds": [
-      "gkd:cn.damai:0:0:0",
       "gkd:com.xunmeng.pinduoduo:2:0:0"
     ],
     "note": "原生 GKD 定义；旧版历史适配说明保留在每条规则的元数据中。"
   },
   "apps": [
+    {
+      "id": "com.kylin.read",
+      "groups": [
+        {
+          "key": 202611141,
+          "name": "功能类-广告页自动上滑",
+          "rules": [
+            {
+              "key": 2026111411,
+              "name": "brand_manju_ad_swipe_up",
+              "matches": [
+                "[desc='广告'][visibleToUser=true]"
+              ],
+              "activityIds": [
+                "com.dragon.read.component.shortvideo.impl.fullscreen.ShortSeriesLandActivity",
+                "com.dragon.read.component.shortvideo.impl.ShortSeriesActivity"
+              ],
+              "actionDelay": 500,
+              "actionCd": 1000,
+              "swipeArg": {
+                "start": {
+                  "x": "screenWidth / 2",
+                  "y": "screenHeight * 0.75"
+                },
+                "end": {
+                  "x": "screenWidth / 2",
+                  "y": "screenHeight * 0.25"
+                },
+                "duration": 250
+              },
+              "action": "swipe",
+              "_sheepskip": {
+                "id": "brand_manju_ad_swipe_up",
+                "source": "GKD",
+                "category": "INAPP",
+                "type": "feature",
+                "note": "来源：alexafk/hongguo-manju-gkd-rule.json5 (gist aebeeaad0574ae43b88682ab45415c8b, v3)。红果免费漫剧插片广告：上滑继续观看未暴露到无障碍树，改匹配可见 [desc=广告] 节点后延迟500ms上滑。仅本地规则来源，无社区快照验证，真机效果待验。",
+                "appName": "红果免费漫剧"
+              }
+            }
+          ]
+        }
+      ]
+    },
     {
       "id": "tv.danmaku.bili",
       "groups": [
@@ -1071,6 +1114,18 @@
       "id": "com.MobileTicket",
       "groups": [
         {
+          "key": 2026121901,
+          "name": "开屏广告-本机验证补充",
+          "ignoreGlobalGroupMatch": true,
+          "rules": [{
+            "key": 0, "name": "本机12306开屏跳过", "action": "click",
+            "matches": ["[vid=\"tv_skip\"][name=\"android.widget.TextView\"][visibleToUser=true]"],
+            "activityIds": ["com.MobileTicket.ui.activity.MainActivity"],
+            "actionCd": 1000, "actionMaximum": 1, "matchTime": 10000, "resetMatch": "activity", "fastQuery": false,
+            "_sheepskip": {"id": "learned:com.MobileTicket:1797393801825", "source": "LEARNED", "category": "SPLASH", "type": "splash", "appName": "铁路12306", "note": "用户本机确认开屏规则内置；保留页面与目标限定", "learnedTap": {}}
+          }]
+        },
+        {
           "key": 655206653,
           "name": "全屏品牌广告",
           "ignoreGlobalGroupMatch": true,
@@ -1706,6 +1761,57 @@
                 "type": "splash",
                 "note": "数盟 SDK 的跳过控件 id 直取。这条在日志里出现过（user 学习规则命中过同名 id），可信。",
                 "appName": ""
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.tencent.djcity",
+      "groups": [{
+        "key": 2026121901, "name": "开屏广告-本机验证补充", "ignoreGlobalGroupMatch": true,
+        "rules": [
+          {"key": 0, "action": "clickCenter", "matches": ["[vid=\"splash_main\"][visibleToUser=true]", "[vid=\"ms_skipView\"][name=\"android.view.View\"][visibleToUser=true]"], "activityIds": ["com.tencent.djcity.activities.homepage.PortalActivity"], "actionCd": 1000, "actionMaximum": 1, "matchTime": 10000, "resetMatch": "app", "fastQuery": false,
+            "_sheepskip": {"id": "learned:com.tencent.djcity:snapshot:1797507396173", "source": "LEARNED", "category": "SPLASH", "type": "splash", "appName": "掌上道聚城", "note": "用户本机确认开屏规则内置", "learnedTap": {}, "createdAt": 1797507406444}},
+          {"key": 1, "action": "clickCenter", "matches": ["[vid=\"splash_main\"][visibleToUser=true]", "[text=\"跳过\"][name=\"android.widget.TextView\"][visibleToUser=true]"], "activityIds": ["com.tencent.djcity.activities.homepage.PortalActivity"], "actionCd": 1000, "actionMaximum": 1, "matchTime": 10000, "resetMatch": "app", "fastQuery": false,
+            "_sheepskip": {"id": "learned:com.tencent.djcity:snapshot:1797431502175", "source": "LEARNED", "category": "SPLASH", "type": "splash", "appName": "掌上道聚城", "note": "用户本机确认开屏文字规则内置", "learnedTap": {}, "createdAt": 1797606270912}}
+        ]
+      }]
+    },
+    {
+      "id": "cmb.pb",
+      "groups": [{"key": 2026121901, "name": "开屏广告-本机验证补充", "ignoreGlobalGroupMatch": true,
+        "rules": [{"key": 0, "action": "clickCenter", "matches": ["[vid=\"ll_launch_ad_skip_hot_area\"][visibleToUser=true]", "[vid=\"marketing_count_skip\"][text=\"跳过\"][name=\"android.widget.TextView\"][visibleToUser=true]"], "activityIds": ["cmb.pb.app.mainframe.container.PBMainActivity"], "actionCd": 1000, "actionMaximum": 1, "matchTime": 10000, "resetMatch": "activity", "fastQuery": false,
+          "_sheepskip": {"id": "learned:cmb.pb:snapshot:1797475133649", "source": "LEARNED", "category": "SPLASH", "type": "splash", "appName": "招商银行", "note": "用户本机确认开屏规则内置；支付保护保持", "learnedTap": {}, "createdAt": 1797487477800}}]
+      }]
+    },
+    {
+      "id": "com.shengjingbank.mobile.cust",
+      "groups": [
+        {
+          "key": 2026121401,
+          "name": "全屏广告",
+          "ignoreGlobalGroupMatch": true,
+          "rules": [
+            {
+              "key": 2026121402,
+              "name": "首页广告弹窗",
+              "activityIds": [
+                "com.csii.iap.ui.HomeActivity"
+              ],
+              "matches": [
+                "[id=\"com.csii:id/im_close_popupwindow\"][visibleToUser=true]"
+              ],
+              "actionCd": 1500,
+              "action": "click",
+              "_sheepskip": {
+                "id": "brand_shengjingbank_home_fullscreen_ad_close",
+                "source": "GKD",
+                "category": "POPUP",
+                "type": "full_ad",
+                "note": "根据 2026-12-14 用户快照：仅在盛京银行首页 Activity 匹配资源 ID 为 com.csii:id/im_close_popupwindow 的可见关闭控件。首页持续处理后续弹窗，动作冷却 1500 毫秒。",
+                "appName": "盛京银行"
               }
             }
           ]

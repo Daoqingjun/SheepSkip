@@ -56,6 +56,7 @@ update/*
 !update/sign-lineage.sh
 !update/sheepskip_update.json
 !update/sheepskip-changelog.txt
+!update/sheepskip-next-notes.txt
 
 # ── 工具与编辑器 ────────────────────────────────────────────
 .workbuddy/

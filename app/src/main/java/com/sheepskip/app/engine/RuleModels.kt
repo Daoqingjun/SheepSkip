@@ -470,6 +470,8 @@ data class Rule(
     val nativeActionCdMs: Long? = null,
     /** Used only when checking old per-rule disables, never for runtime state. */
     val legacyDisableId: String? = null,
+    /** 历史库中负数组号与显式编号冲突时，保留更早版本按位置保存的禁用别名。 */
+    val historyDisableAlias: String? = null,
     /** Subscription and raw rule identity; only set for alternatives of one native rule. */
     val nativeAlternativesId: String? = null,
     /** 订阅默认分组开关；null 表示交由类别/用户配置决定，不是禁用。 */
@@ -499,7 +501,22 @@ data class Rule(
     /** Lossless editor/storage payload. Never evaluated by the legacy Rule model. */
     val nativeRuleJson: String? = null,
     val nativeGroupJson: String? = null,
+    /** 辅助源来源槽位："aux:<sourceKey>"；null = 主/品牌/本机。带默认值，不改任何现有使用点。 */
+    val nativeSourceKey: String? = null,
+    val learnedTap: LearnedTap? = null,
+    val learnedRegion: Boolean = false,
+    val createdAt: Long? = null,
 ) {
+    val creationTime: Long? get() {
+        createdAt?.takeIf { it > 0 }?.let { return it }
+        val stamp = id.substringAfterLast(':')
+        if (id != "learned:$pkg:$stamp" && id != "user:$pkg:$stamp") return null
+        return stamp.takeIf { it.length == 13 && it.all(Char::isDigit) }?.toLongOrNull()?.takeIf { it > 0 }
+    }
+    internal val requiresDanmuConsent: Boolean
+        get() = nativeSourceKey == null && nativeSubscriptionId == 667L && groupKey == 4 &&
+            SplashTargetGuard.isBili(pkg) && groupName == "功能类-自动[关闭]弹幕"
+
     val isUnifiedGlobalSplash: Boolean
         get() = isGlobal && category == RuleCategory.SPLASH && nativeScopeId != null
 
@@ -597,6 +614,18 @@ data class Rule(
         set(value) { actionState.lastMatched = value }
 
     internal fun sharesActionStateWith(other: Rule): Boolean = actionState === other.actionState
+
+    /** 合并仅改变应用排除范围，备选分支仍共用原来的次数和冷却。 */
+    internal fun withGlobalExclusions(excluded: Set<String>): Rule {
+        if (excluded == nativeGlobalExcludedApps) return this
+        return copy(nativeGlobalExcludedApps = excluded).also {
+            it.isGlobal = isGlobal
+            it.isGlobalSplash = isGlobalSplash
+            it.actionState = actionState
+            it.valid = valid
+            it.inheritRuntimeFrom(this)
+        }
+    }
 
     internal fun resetActionQuota() {
         // 共享计数的重置版本随计数单元一起变化，旧回调不能消费其他规则刚重置的配额。

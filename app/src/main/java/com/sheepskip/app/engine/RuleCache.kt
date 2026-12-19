@@ -42,13 +42,7 @@ object RuleCache {
     private fun file(context: Context) =
         File(File(context.filesDir, "sheepskip").apply { mkdirs() }, FILE)
 
-    /**
-     * 规则库签名。
-     *
-     * APK 的 lastUpdateTime 覆盖「装了新版本」（规则库随应用发版，没有联网更新）；
-     * 五份 assets 的长度覆盖「规则条数 / 内容变化」。两者任一不同就重建缓存。
-     * 只做 assets.open().available()，不读内容，耗时可忽略。
-     */
+    /** 按构建版本、安装更新时间和随包资源内容隔离基线。 */
     fun signature(context: Context): String {
         val updated = try {
             context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
@@ -58,39 +52,12 @@ object RuleCache {
         // 逐份算 CRC：规则条数变了、或某条改了字但长度没变，都能认出来。
         // 只读流不解析，1.5MB 大约十几毫秒，比 JSONObject 解析便宜两个数量级。
         val fingerprints = ASSETS.joinToString(",") { assetFingerprint(context, it) }
-        /*
-         * 本机增量规则库也要进签名（2026-11-17）。
-         *
-         * 它不在 assets 里，是 `files/sheepskip/gkd_local.json` —— 用户在本机
-         * 录制/固化/手工改的规则都落在这儿。不算进签名的话，用户改完规则
-         * 缓存照样命中，改动永远不生效。
-         */
-        val local = localFingerprint(context)
-        return "$updated|$fingerprints|$local"
+        // 本机、下载和辅助规则都在读出基线后应用，不参与基线缓存。
+        return baselineKey(com.sheepskip.app.BuildConfig.VERSION_CODE, updated, fingerprints)
     }
 
-    /** 本机增量规则库的内容指纹（长度 + CRC），读不到就当 missing。 */
-    private fun localFingerprint(context: Context): String = try {
-        val f = java.io.File(context.filesDir, "sheepskip/gkd_local.json")
-        if (!f.exists()) {
-            "missing"
-        } else {
-            val crc = java.util.zip.CRC32()
-            f.inputStream().use { input ->
-                val buf = ByteArray(16 * 1024)
-                var len = 0L
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    crc.update(buf, 0, n)
-                    len += n
-                }
-                "$len:${crc.value}"
-            }
-        }
-    } catch (_: Exception) {
-        "missing"
-    }
+    internal fun baselineKey(build: Int, updated: Long, fingerprints: String) =
+        "apk$build|$updated|$fingerprints"
 
     private fun assetFingerprint(context: Context, name: String): String = try {
         context.assets.open(name).use { input ->
@@ -175,8 +142,7 @@ object RuleCache {
                 d.writeRuleMap(repo.lttByApp)
                 d.writeRuleList(repo.lttGlobal)
             }
-            if (f.exists() && !f.delete()) return
-            if (!tmp.renameTo(f)) runCatching { tmp.delete() }
+            android.system.Os.rename(tmp.path, f.path)
         } catch (e: Exception) {
             RunLog.w("CACHE write failed: ${e.message}")
             runCatching { tmp.delete() }

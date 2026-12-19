@@ -8,6 +8,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NativeCompatibilityTest {
+    @Test fun proportionalNodePositionScalesAndMovesWithItsAnchor() {
+        val position = li.gkd.app.subscription.RawSubscription.Position(
+            left = "width * 0.9", top = "height * 0.1", right = null, bottom = null, x = null, y = null)
+        for (scale in listOf(1, 2, 3)) {
+            val point = position.calc(li.gkd.app.subscription.RuleBounds(100 * scale, 200 * scale,
+                500 * scale, 800 * scale), li.gkd.app.model.ScreenSize(1080 * scale, 2400 * scale))
+            assertEquals(460f * scale, point.first, 0.001f)
+            assertEquals(260f * scale, point.second, 0.001f)
+        }
+        val moved = position.calc(li.gkd.app.subscription.RuleBounds(300, 500, 700, 1100),
+            li.gkd.app.model.ScreenSize(1080, 2400))
+        assertEquals(660f, moved.first, 0.001f)
+        assertEquals(560f, moved.second, 0.001f)
+        val absolute = position.copy(left = null, top = null, x = "screenWidth * 0.9", y = "screenHeight * 0.1")
+        assertEquals(absolute.calc(li.gkd.app.subscription.RuleBounds(0, 0, 400, 600),
+            li.gkd.app.model.ScreenSize(1080, 2400)), absolute.calc(
+            li.gkd.app.subscription.RuleBounds(300, 500, 700, 1100), li.gkd.app.model.ScreenSize(1080, 2400)))
+    }
+
     @Test fun disabledGroupsAndExplicitNoneAreRetainedWithoutShiftingPublicIds() {
         val candidate = GkdNativeLoader.load(subscription)
         val rules = candidate.byApp.getValue("test.app")

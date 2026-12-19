@@ -15,6 +15,47 @@ class StructuredRunLogTest {
         fun log(runId: String = "test-run") = StructuredRunLog({ wall }, { monotonic }, runId)
     }
 
+    @Test fun actionCoordinatesAndInjectionMetadataSurviveExportWithoutExtraNodeReads() {
+        val log = Clock().log()
+        log.event("action.position", arrayOf("ruleId" to "learned:app.demo:1", "pkg" to "app.demo",
+            "x" to 954.5f, "y" to 124f, "taskId" to 7L, "success" to true))
+        log.event("input.privileged", arrayOf("action" to "tap", "x" to 954.5f, "y" to 124f,
+            "durationMs" to 120L, "displayId" to 0, "success" to true))
+        val records = log.snapshot().events.records.map { Json.parseToJsonElement(it).jsonObject.getValue("fields").jsonObject }
+        assertEquals("954.5",records[0].getValue("x").jsonPrimitive.content)
+        assertEquals(7L,records[0].getValue("taskId").jsonPrimitive.long)
+        assertEquals(120L,records[1].getValue("durationMs").jsonPrimitive.long)
+        assertEquals(0L,records[1].getValue("displayId").jsonPrimitive.long)
+        val host = java.io.File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
+            .substringAfter("private fun observedRule(").substringBefore("private fun info(")
+        assertTrue(host.contains("\"action.position\""))
+        assertTrue(host.contains("result.position.first"))
+        assertFalse(host.contains("getBoundsInScreen") || host.contains("readRoot("))
+    }
+
+    @Test fun recordingEntryGatesSurviveJsonlWithoutPageContent() {
+        val gates = listOf("passed", "stale_instance", "signature_rejected", "automation_selected")
+        val log = Clock().log()
+        gates.forEach { log.event("recording.input_received", arrayOf("entryGate" to it,
+            "reason" to "received", "eventType" to 1, "text" to "private", "node" to "private")) }
+        val fields = log.snapshot().events.jsonl().trimEnd().lines().map {
+            Json.parseToJsonElement(it).jsonObject.getValue("fields").jsonObject
+        }
+        assertEquals(gates, fields.map { it.getValue("entryGate").jsonPrimitive.content })
+        fields.forEach { assertEquals(setOf("entryGate", "reason", "eventType"), it.keys) }
+    }
+
+    @Test fun snapshotStagesRoundTripWithoutContent() {
+        val log = Clock().log()
+        val stages = listOf("request", "page", "saved", "save_failure", "nodes_failure", "timeout",
+            "service_interrupt", "display_failure", "image_request", "image_failure").map { "snapshot.$it" }
+        stages.forEach { log.event(it, arrayOf("windowId" to 8, "route" to "controls", "reason" to "page_changed",
+            "nodeCount" to 42, "durationMs" to 71L, "text" to "private")) }
+        val records = log.snapshot().events.jsonl().trimEnd().lines().map { Json.parseToJsonElement(it).jsonObject }
+        assertEquals(stages, records.map { it.getValue("stage").jsonPrimitive.content })
+        records.forEach { assertEquals(setOf("windowId", "route", "reason", "nodeCount", "durationMs"), it.getValue("fields").jsonObject.keys) }
+    }
+
     @Test fun schemaUsesTypedFieldsAndEscapesJsonlWithoutSplittingRecords() {
         val clock = Clock()
         val log = clock.log()

@@ -14,6 +14,59 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BuiltinFeatureRulesTest {
+    @Test fun djcityBundledRulesUseMatchedNodesRatherThanFixedPixelRegions() {
+        val assets = File("src/main/assets")
+        val sources = listOf(assets.resolve("gkd.json5"), assets.resolve("rules_brand.json")) +
+            assets.resolve("auxiliary").listFiles().orEmpty().filter { it.extension == "json5" }
+        var checked = 0
+        for (file in sources) {
+            val sub = li.gkd.app.subscription.RawSubscriptionParser.parse(file.readText())
+            for (group in sub.apps.filter { it.id == "com.tencent.djcity" }.flatMap { it.groups }) {
+                for (rule in group.rules) {
+                    checked++
+                    assertNull(file.name, rule.position)
+                    assertNull(file.name, rule.swipeArg)
+                    assertFalse(file.name, rule.getAllSelectorStrings().any {
+                        Regex("\\[(?:left|top|right|bottom|width|height)\\s*=\\s*[0-9]+").containsMatchIn(it)
+                    })
+                }
+            }
+        }
+        assertTrue(checked >= 5)
+    }
+
+    @Test fun douyinPromotionGroupsKeepNativeSwipeAndExistingSelectors() {
+        val loaded = GkdNativeLoader.load(File("src/main/assets/gkd.json5").readText())
+        for ((pkg, key) in mapOf("com.ss.android.ugc.aweme" to 24, "com.ss.android.ugc.aweme.lite" to 13)) {
+            val raw = loaded.subscription.apps.single { it.id == pkg }.groups.single { it.key == key }
+            assertNull(raw.validationError?.toString(), raw.validationError)
+            val rule = raw.rules.single()
+            assertTrue(rule.matches.orEmpty().any { it.contains("广告") })
+            val swipe = requireNotNull(rule.swipeArg)
+            assertEquals("screenWidth/2", swipe.start.x)
+            assertEquals("screenHeight * 0.6", swipe.start.y)
+            assertEquals("screenHeight * 0.3", swipe.end!!.y)
+            assertEquals(200L, swipe.duration)
+            assertNull(raw.matchTime)
+        }
+    }
+
+    @Test fun promotedLocalSplashRulesUseNativeTargetsWithoutDevicePixelRegions() {
+        val loaded=GkdRuleDocument.load(GkdRuleDocument.parse(File("src/main/assets/rules_brand.json").readText()),RuleSource.GKD)
+        val promoted=loaded.models.filter { it.groupKey==2026121901 }
+        assertEquals(4,promoted.size)
+        assertEquals(setOf("com.tencent.djcity","com.MobileTicket","cmb.pb"),promoted.map {it.pkg}.toSet())
+        assertTrue(promoted.all {it.category==RuleCategory.SPLASH && it.skipType=="splash" && !it.activityIds.isNullOrEmpty() && it.matchTimeMs==10000L})
+        assertTrue("Device-bound learned regions must not become shared built-ins", loaded.models.none { it.learnedRegion })
+        assertTrue(loaded.models.none { it.id=="learned:com.xunlei.downloadprovider:1797430962709" })
+        assertTrue(loaded.models.none { rule -> (rule.contextSelectors + rule.matchSelector).any {
+            Regex("\\[(?:left|top)\\s*=\\s*[1-9][0-9]*\\]").containsMatchIn(it)
+        } })
+        assertEquals(setOf("brand_xunlei_skip_vid","brand_xunlei_skip_text"),
+            loaded.models.filter {it.pkg=="com.xunlei.downloadprovider"}.map {it.id}.toSet())
+        assertEquals(listOf("cmb.pb.app.mainframe.container.PBMainActivity"),promoted.single {it.pkg=="cmb.pb"}.activityIds)
+    }
+
     private fun rule() = BuiltinFeatureRules.load(File("src/main/assets/rules_features.json5").readText())
         .getValue("com.alibaba.android.rimet").single()
 
@@ -132,8 +185,9 @@ class BuiltinFeatureRulesTest {
         assertTrue(viewer.all { it.matchActivity(pkg, "$pkg.ui.chatting.gallery.ImageGalleryUI") })
         assertTrue(viewer.all { catalog.identities[it]?.nativeSubscriptionId == builtin.subscriptionId })
         val sender = catalog.summary(pkg).appIdToRules.getValue(pkg).filter { it.g.group.key == 7 }
-        assertEquals(7, sender.size)
-        assertTrue(sender.all { it.matchActivity(pkg, "$pkg.plugin.gallery.ui.ImagePreviewUI") })
+        assertEquals(13, sender.size)
+        assertEquals(12, sender.count { it.matchActivity(pkg, "$pkg.plugin.gallery.ui.ImagePreviewUI") })
+        assertEquals(7, sender.count { it.matchActivity(pkg, "$pkg.plugin.gallery.ui.AlbumPreviewUI") })
     }
 
     @Test fun wechatOriginalRearmsAcrossSelectionCyclesWithoutUndoingManualChoice() = runBlocking {
@@ -245,4 +299,22 @@ class BuiltinFeatureRulesTest {
         assertEquals(NativeRuleSchedule.Status.PREREQUISITE,
             NativeRuleSchedule.state(feature, 86_400_000, false).status)
     }
+
+    @Test fun hongguoManjuSwipeUpRuleLoadsAsExecutableSwipe() {
+        val loaded = GkdNativeLoader.load(File("src/main/assets/rules_brand.json").readText())
+        val pkg = "com.kylin.read"
+        val group = loaded.subscription.apps.single { it.id == pkg }.groups.single()
+        assertNull(group.validationError?.toString(), group.validationError)
+        val rule = loaded.byApp.getValue(pkg).single()
+        assertEquals("gkd:com.kylin.read:202611141:0:0", rule.id)
+        assertEquals(SkipType.FEATURE.key, rule.skipType)
+        assertEquals(RuleCategory.INAPP, rule.category)
+        assertEquals(ActionKind.SWIPE_ARG, rule.actionKind)
+        assertTrue(rule.matchSelector.contains("desc='广告'"))
+        assertTrue(rule.activityIds.orEmpty().any { it.endsWith("ShortSeriesLandActivity") })
+        assertEquals(250L, rule.swipeDurationMs)
+        assertEquals(1_000L, rule.actionCooldownMs(999L))
+        assertFalse(ActionFeedbackPolicy.shouldPrompt(rule.category, rule.skipType))
+    }
+
 }

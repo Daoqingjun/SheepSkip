@@ -3,6 +3,7 @@ package com.sheepskip.app.ui.pages
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -11,8 +12,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -23,9 +28,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.sheepskip.app.A11yRestore
 import com.sheepskip.app.SkipService
+import com.sheepskip.app.SnapshotLearningGate
+import com.sheepskip.app.priv.AutomationRuntime
+import com.sheepskip.app.subpageTransition
 import com.sheepskip.app.data.*
 import com.sheepskip.app.engine.*
 import com.sheepskip.app.ui.LsAlertDialog
@@ -37,13 +47,26 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
+private sealed interface RecordingEditorRoute {
+    data class Draft(val cand: LearnCandidate) : RecordingEditorRoute
+    data class Chain(val candidates: List<LearnCandidate>) : RecordingEditorRoute
+}
+
 @Composable
-fun RulesPage(
+internal fun RulesPage(
     settings: Settings,
     repo: RuleRepository,
     store: Store,
+    rulesList: androidx.compose.foundation.lazy.LazyListState,
     onOpenSplashLabels: () -> Unit,
+    onOpenSources: () -> Unit,
+    onOpenCustom: () -> Unit,
     onOpenAiAssistant: () -> Unit,
+    onOpenLearning: () -> Unit = {},
+    learningPage: Boolean = false,
+    onBack: () -> Unit = {},
+    onOpenSnapshot: (Long) -> Unit = {},
+    snapshotList: SnapshotListState? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -51,16 +74,50 @@ fun RulesPage(
     val c = ls
     val rulesLoaded by AppState.rulesLoaded.collectAsState()
     val active by repo.activeSubscription.collectAsState()
-    val bundled = remember(context) { SubscriptionClient.bundledIdentity(context) }
-    val stats = remember(rulesLoaded, active) { repo.stats() }
+    val bundled by produceState<SubscriptionClient.Identity?>(null, context, learningPage, active) {
+        if (!learningPage && active == null) value = withContext(Dispatchers.IO) { SubscriptionClient.bundledIdentity(context) }
+    }
+    val updating by ForegroundUpdateChecks.updating.collectAsState()
+    val stats by AppState.ruleInventory.collectAsState()
     val pending by AppState.pendingLearns.collectAsState()
     val learned by AppState.learnedRules.collectAsState()
     val userRules by AppState.userRules.collectAsState()
-    val ruleCount by AppState.ruleCount.collectAsState()
     val localRuleError by Store.localRulesError.collectAsState()
-    var showAddDialog by remember { mutableStateOf(false) }
     var showWhitelistDialog by remember { mutableStateOf(false) }
     var showLibraryDialog by remember { mutableStateOf(false) }
+    // 在组合阶段读取，避免 LazyColumn 复用旧内容时仍显示录制中、隐藏待确认卡。
+    val recording = remember(settings.revision.intValue) { settings.captureEnabled }
+    val recordedCount = if (recording) settings.captureCount else 0
+    val targetPackage = if (recording) settings.capturePkg else ""
+    val service = SkipService.instance
+    val marking = service?.directMarkState?.collectAsState()?.value?.active == true
+    var learningAttempt by remember { mutableIntStateOf(0) }
+    val review = com.sheepskip.app.LearningControlOverlay.reviewBatch
+    var focusedBatch by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<Long?>(null) }
+    var initialCount by androidx.compose.runtime.saveable.rememberSaveable { mutableIntStateOf(0) }
+    LaunchedEffect(review, recording) {
+        if (recording) focusedBatch = null
+        else if (review != null && learningPage) {
+            focusedBatch = review
+            initialCount = AppState.pendingLearns.value.count { it.batch == review }
+            rulesList.scrollToItem(0)
+            if (com.sheepskip.app.LearningControlOverlay.reviewBatch == review)
+                com.sheepskip.app.LearningControlOverlay.reviewBatch = null
+        }
+    }
+    val drafts = remember(pending, focusedBatch) {
+        if (focusedBatch == null) pending else pending.filter { it.batch == focusedBatch }.sortedBy { it.step }
+    }
+    var chainCandidates by remember { mutableStateOf<List<LearnCandidate>?>(null) }
+    var draftCandidate by remember { mutableStateOf<LearnCandidate?>(null) }
+    var deletingDraft by remember { mutableStateOf<LearnCandidate?>(null) }
+    var snapshotGateMessage by remember { mutableStateOf<String?>(null) }
+    var deletingBatch by remember { mutableStateOf<List<LearnCandidate>?>(null) }
+    var deletingDraftBusy by remember { mutableStateOf(false) }
+    val savedSnapshotItems = if (learningPage) SavedLearningControls(settings,
+        !marking && !recording, onOpenSnapshot, checkNotNull(snapshotList),
+        if (localRuleError == null) learned else emptyList()) else null
+    androidx.activity.compose.BackHandler(enabled = learningPage) { onBack() }
     var installedApps by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     /*
      * 白名单里有几条, 只算**装了的**应用。
@@ -129,9 +186,16 @@ fun RulesPage(
         )
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(learningPage, if (learningPage) targetPackage else "") {
+        // 自定义规则页只在录制时需要当前应用名，不为页面转场枚举整机应用。
+        if (learningPage && targetPackage.isBlank()) return@LaunchedEffect
         installedApps = withContext(Dispatchers.IO) {
             val pm = context.packageManager
+            if (learningPage) {
+                val label = runCatching { pm.getApplicationLabel(pm.getApplicationInfo(targetPackage, 0)).toString() }
+                    .getOrDefault(targetPackage)
+                return@withContext listOf(targetPackage to label)
+            }
             pm.getInstalledApplications(0)
                 .filter { pm.getLaunchIntentForPackage(it.packageName) != null }
                 .map { it.packageName to pm.getApplicationLabel(it).toString() }
@@ -144,22 +208,15 @@ fun RulesPage(
         val userList = store.loadUserRules()
         AppState.learnedRules.value = learnedList
         AppState.userRules.value = userList
-        AppState.pendingLearns.value = store.loadPending()
+        store.publishPending()
         com.sheepskip.app.priv.AutomationRuntime.reloadCurrentRules()
-        AppState.ruleCount.value = repo.effectiveCount(
-            settings.gkdSplash, settings.gkdPopup, settings.gkdInapp, settings.lttEnabled,
-            learnedList, userList
-        )
-        AppState.coveredApps.value = repo.coveredApps(learnedList, userList)
     }
 
-    // 学到的规则按应用聚合
-    val learnedByApp = remember(learned) {
-        learned.groupBy { it.appName.ifEmpty { it.pkg } }
-            .map { (k, v) -> k to v.size }
-            .sortedByDescending { it.second }
-    }
+    val custom = remember(learned, userRules) { customByPackage(userRules, learned) }
+    val manualCount = custom.values.sumOf { rows -> rows.count { it.source == RuleSource.USER } }
+    val learnedCount = custom.values.sumOf { it.size } - manualCount
 
+    val pageContent: @Composable (androidx.compose.ui.unit.Dp) -> Unit = { contentTop ->
     Box(modifier = modifier.fillMaxSize()) {
         /*
          * 顶部让位统一（2026-11-20 用户反馈「规则页标题位置和设置页不一致」）：
@@ -169,16 +226,9 @@ fun RulesPage(
          */
         val statusTop = androidx.compose.foundation.layout.WindowInsets.statusBars
             .asPaddingValues().calculateTopPadding()
-        LazyColumn(
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = statusTop + com.sheepskip.app.ui.theme.LsSpace.statusGlass,
-                bottom = 110.dp
-            ),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            item { PageHeader("规则", "默认走规则匹配，再全局兜底", insetTop = false) }
+        fun androidx.compose.foundation.lazy.LazyListScope.ruleSettings() {
+            if (!learningPage) {
+            item { PageHeader("默认走规则匹配，再全局兜底", insetTop = false, itemGap = LsSpace.rulesGap) }
             /* 2026-12-09：暂时隐藏 AI 规则助手入口，保留实现以便后续恢复。
             item {
                 LSCard {
@@ -193,228 +243,64 @@ fun RulesPage(
             */
 
             item {
-                SectionHeader("规则来源", trailing = {
-                    Text("当前生效 $ruleCount 条", fontSize = 12.sp, color = c.accentText)
-                })
+                SectionHeader("规则设置", hint = "支持自定义订阅源与规则")
             }
 
             // GKD 规则订阅：内置基线与实际叠加的下载订阅分别标注。
             item {
                 var checkResult by remember { mutableStateOf<String?>(null) }
-                var showSourceEdit by remember { mutableStateOf(false) }
+                val foregroundNotice by com.sheepskip.app.engine.ForegroundUpdateChecks.subscription.collectAsState()
+                val probing by ForegroundUpdateChecks.subscriptionChecking.collectAsState()
+                val busy = updating != null || probing
                 LSCard {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("规则订阅", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+                        Text("GKD订阅源", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
                         Spacer(Modifier.width(8.dp))
                         TinyBadge("仅供学习测试")
                         Spacer(Modifier.weight(1f))
-                        // 右侧「检查更新」：胶囊按钮，与首页/设置页的 GreenPill 同一形态
-                        val scope = rememberCoroutineScope()
-                        var checking by remember { mutableStateOf(false) }
-                        Box(
-                            Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(c.accent.copy(alpha = 0.12f))
-                                .clickable(enabled = !checking) {
-                                    checking = true
-                                    checkResult = "正在检查…"
-                                    scope.launch {
-                                        /*
-                                         * 真实联网检查（2026-11-20，按 2.0 设计文档：联网仅用于订阅与版本更新）。
-                                         * 成功后 reload，引擎立刻用上新规则，不需要重启应用。
-                                         */
-                                        /*
-                                         * 用页面传入的主 Settings 实例（2026-11-22）：
-                                         * 自建实例的 revision 不订阅主实例，而且每次点击都新建一个对象。
-                                         */
-                                        val res = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                            com.sheepskip.app.engine.SubscriptionClient.refresh(
-                                                context, settings.subUrl, settings.subUrlBackup
-                                            )
-                                        }
-                                        checkResult = res.message
-                                        checking = false
-                                        if (res.updated) {
-                                            repo.reload()
-                                            com.sheepskip.app.priv.AutomationRuntime.reloadCurrentRules()
-                                        }
-                                    }
+                        Box(Modifier.clip(RoundedCornerShape(50)).background(c.accent.copy(alpha = .12f))
+                            .clickable(enabled = !busy) {
+                                scope.launch {
+                                    checkResult = ForegroundUpdateChecks.updateSource(context, "main").message
                                 }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(if (checking) "检查中…" else "检查更新", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.accentText)
+                            }.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                            Text(if (busy) "检查中…" else "检查更新", fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium, color = c.accentText)
                         }
                     }
                     Spacer(Modifier.height(8.dp))
-                    /*
-                     * 统计行：按 GKD 订阅页的排法（应用数 / 规则数 / 全局规则数）。
-                     * 数字全部取运行时加载结果，不写死。
-                     */
-                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        @androidx.compose.runtime.Composable
-                        fun stat(v: String, label: String) {
-                            Row(verticalAlignment = Alignment.Bottom) {
-                                Text(v, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
-                                Spacer(Modifier.width(3.dp))
-                                Text(label, fontSize = 10.sp, color = c.textTertiary, modifier = Modifier.padding(bottom = 2.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                @androidx.compose.runtime.Composable
+                                fun stat(v: String, label: String) {
+                                    Row(verticalAlignment = Alignment.Bottom) {
+                                        Text(v, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
+                                        Spacer(Modifier.width(3.dp))
+                                        Text(label, fontSize = 10.sp, color = c.textTertiary, modifier = Modifier.padding(bottom = 2.dp))
+                                    }
+                                }
+                                stat("${stats.byApp.size}", "覆盖应用")
+                                stat("${stats.total}", "规则总数")
                             }
-                        }
-                        stat("${stats.gkdApps}", "应用")
-                        stat("${stats.gkdSplash + stats.gkdPopup + stats.gkdInapp}", "规则")
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        listOfNotNull(
-                            bundled?.let { "内置订阅 · id${it.id} · v${it.version}" },
-                            active?.let { "下载订阅 · id${it.id} · v${it.version}" }
-                        ).joinToString("\n").ifEmpty { "订阅信息暂不可用" },
-                        fontSize = 12.sp,
-                        color = c.textSecondary
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    /*
-                     * 订阅源可编辑（2026-11-23 用户要求）。
-                     *
-                     * 之前地址只由服务端下发、界面不显示也不让改 —— 上游镜像挂了
-                     * 用户只能干等。现在主链接、备用链接都能自己填，检查更新时
-                     * 主链接失败会自动落到备用链接。
-                     */
-                    Text(
-                        if (settings.subUrlBackup.isBlank()) "修改订阅源" else "修改订阅源 · 已配备用",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = c.accentText,
-                        /*
-                         * 横向不留 padding（2026-11-24 用户反馈「左边距太大」）。
-                         *
-                         * 原来 clickable 里侧还有 10dp 横向 padding，文字就被推进去 10dp，
-                         * 比同列的「1012 应用」明显多缩一截。这里只留纵向 padding 撑触摸区，
-                         * 文字起始位置与上方几行对齐。
-                         */
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .clickable { showSourceEdit = true }
-                            .padding(vertical = 5.dp)
-                    )
-                    /*
-                     * 这里原来显示「订阅链接：https://…」。
-                     * 2026-11-22 用户要求取消显示：订阅地址改为在服务端 JSON 里下发
-                     * （见 UpdateChecker 的 sub_url 同步），界面上再摆一条长链接
-                     * 既占地方、又容易被截图带出去。
-                     */
-                    checkResult?.let {
-                        Spacer(Modifier.height(8.dp))
-                        Text(it, fontSize = 12.sp, color = c.accentText)
-                    }
-                    /*
-                     * 这里以前是三档粗分类开关（开屏类 / 弹窗类 / 应用内）。
-                     * 它们与详情页的十一个类型开关语义重叠, 而且会互相打架: 详情页写着
-                     * 「更新提示 2 条规则」、开关也开着, 却因为这里关着一条都不跑, 界面上
-                     * 看不出原因（实测踩过: cat_gkd_popup=false）。
-                     * 现在这两个开关已废弃恒为 true, 留着只是两个点了没反应的假开关,
-                     * 所以整块删掉, 换成一句话说明真闸在哪。
-                     */
-                    Spacer(Modifier.height(2.dp))
-                }
-                /*
-                 * 订阅源编辑弹窗（2026-11-23）。
-                 *
-                 * 两个输入框：主链接、备用链接（主链接失败时自动尝试）。
-                 * 保存只写设置，不自动联网 —— 用户改完自己点「检查更新」即可，
-                 * 避免在弹窗关闭瞬间触发一次请求、结果还没地方显示。
-                 */
-                if (showSourceEdit) {
-                    var primaryInput by remember { mutableStateOf(settings.subUrl) }
-                    var backupInput by remember { mutableStateOf(settings.subUrlBackup) }
-                    LsAlertDialog(
-                        onDismissRequest = { showSourceEdit = false },
-                        title = { Text("订阅源", fontSize = 18.sp, fontWeight = FontWeight.Bold) },
-                        text = {
-                            Column {
-                                Text(
-                                    "主链接",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = c.textSecondary
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                OutlinedTextField(
-                                    value = primaryInput,
-                                    onValueChange = { primaryInput = it },
-                                    singleLine = false,
-                                    maxLines = 3,
-                                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                Spacer(Modifier.height(12.dp))
-                                Text(
-                                    "备用链接（主链接访问失败时自动尝试）",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = c.textSecondary
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                OutlinedTextField(
-                                    value = backupInput,
-                                    onValueChange = { backupInput = it },
-                                    singleLine = false,
-                                    maxLines = 3,
-                                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    "留空表示不启用备用源。改完点「检查更新」立即拉取。",
-                                    fontSize = 11.sp,
-                                    color = c.textTertiary
-                                )
-                            }
-                        },
-                        /*
-                         * 【2026-11-24 修「点文字没反应、点周围才行」】
-                         *
-                         * 原来这两个槽里放的是 TextButton —— 它自带 clickable，
-                         * 而外层的 48dp 胶囊 Box 也有一层 clickable：
-                         *   · 点到文字 → 被内层 TextButton 吃掉（它的点击区只有文字那么大）
-                         *   · 点到胶囊边缘 → 落到外层 Box，但外层没拿到动作，
-                         *     取消位只会关弹窗、确认位什么都不做
-                         * 用户看到的就是「恢复默认点文字没反应，点文字外围却可以」。
-                         *
-                         * 按 LsAlertDialog 的设计（onDismissClick / onConfirm）改成纯文本，
-                         * 整个胶囊绑同一个动作。
-                         */
-                        onDismissClick = {
-                            primaryInput = Settings.DEFAULT_SUB_URL
-                            backupInput = Settings.DEFAULT_SUB_URL_BACKUP
-                            checkResult = "已填入默认订阅源，点「保存」生效"
-                        },
-                        onConfirm = {
-                            val pUrl = primaryInput.trim()
-                            val bUrl = backupInput.trim()
-                            if (pUrl.isNotEmpty()) settings.subUrl = pUrl
-                            settings.subUrlBackup = bUrl
-                            checkResult = "订阅源已保存"
-                            showSourceEdit = false
-                        },
-                        dismissButton = {
+                            Spacer(Modifier.height(6.dp))
+                            val effective = active ?: bundled
                             Text(
-                                "恢复默认",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
+                                effective?.let { "主订阅源 · id${it.id} · v${it.version}" }
+                                    ?: "订阅信息暂不可用",
+                                fontSize = 12.sp,
                                 color = c.textSecondary
                             )
-                        },
-                        confirmButton = {
-                            Text(
-                                "保存",
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = c.accentText
-                            )
                         }
-                    )
+                        GreenPill("修改订阅源", small = true, onClick = onOpenSources)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text("主订阅及内置 ${stats.main} 条 · 辅助去重新增 ${stats.auxiliary} 条 · 本机 ${stats.local} 条",
+                        fontSize = 12.sp, color = c.textSecondary)
+                    (checkResult ?: foregroundNotice?.takeIf { it.source == settings.subUrl.trim() }?.message)?.let {
+                        Spacer(Modifier.height(8.dp))
+                        Text(it, fontSize = 12.sp, color = if (foregroundNotice?.hasUpdate == true) c.accentText else c.textSecondary)
+                    }
                 }
             }
 
@@ -459,30 +345,24 @@ fun RulesPage(
                 }
             }
 
-            // ---- 手动添加规则 ----
             item {
                 LSCard {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("手动添加规则", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
-                        Spacer(Modifier.width(8.dp))
-                        TinyBadge("自定义")
-                    }
-                    Spacer(Modifier.height(5.dp))
-                    Text(
-                        "${userRules.size} 条 · ${userRules.map { it.pkg }.distinct().size} 个应用 · 自定义",
-                        fontSize = 12.sp,
-                        color = c.textSecondary
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    if (userRules.isEmpty()) {
-                        Text("还没有手动规则，点下方按钮添加", fontSize = 11.5.sp, color = c.textTertiary)
-                    }
+                    SettingRow("自定义规则", "通过快照学习创建规则，管理已有草稿", onClick = onOpenLearning,
+                        trailing = { Text("${pending.size} 条待确认  ›", color = c.accentText, fontSize = 12.sp) })
+                }
+            }
+            item {
+                LSCard {
+                    SettingRow(title = "自定义名单",
+                        subtitle = "${manualCount + learnedCount} 条 · ${custom.keys.count { it.isNotBlank() }} 个应用",
+                        trailing = { Text("›", fontSize = 22.sp, color = c.textTertiary) },
+                        onClick = onOpenCustom)
                 }
             }
 
             // ---- 备份与恢复 ----
             item {
-                SectionHeader("备份与恢复", hint = "导出到本地文件")
+                SectionHeader("备份与恢复", hint = "本地文件导入与导出")
             }
             item {
                 /*
@@ -494,15 +374,15 @@ fun RulesPage(
                 LSCard {
                     SettingRow(
                         title = "导出为 JSON 文件",
-                        subtitle = "自学习 ${learned.size} 条 · 手动 ${userRules.size} 条 · 含开关配置",
+                        subtitle = "自学习 $learnedCount 条 · 手动 $manualCount 条 · 含开关配置",
                         trailing = {
                             GreenPill("导出", small = true, onClick = { launchExport() })
                         }
                     )
                     LSHorizontalDivider()
                     SettingRow(
-                        title = "导入恢复",
-                        subtitle = "支持羊跳跳备份、GKD 原生规则与李跳跳导出",
+                        title = "导入规则与恢复备份",
+                        subtitle = "支持导入 GKD、李跳跳规则库，或恢复羊跳跳备份",
                         trailing = {
                             OutlinePill("导入", small = true, onClick = { launchImport() })
                         }
@@ -517,41 +397,11 @@ fun RulesPage(
                 }
             }
 
-            // ---- 羊跳跳学习 ----
+            /* 2026-12-19：按要求暂时隐藏规则覆盖应用入口，保留实现以便恢复。
             item {
-                LSCard {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("羊跳跳学习", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
-                        Spacer(Modifier.width(8.dp))
-                        TinyBadge("自动")
-                    }
-                    Spacer(Modifier.height(5.dp))
-                    Text(
-                        "${learned.size} 条 · ${learnedByApp.size} 个应用 · 订阅规则 + 羊跳跳学习",
-                        fontSize = 12.sp,
-                        color = c.textSecondary
-                    )
-                    if (learnedByApp.isNotEmpty()) {
-                        Spacer(Modifier.height(4.dp))
-                        learnedByApp.take(10).forEach { (app, cnt) ->
-                            Row(
-                                Modifier.fillMaxWidth().padding(vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                StatusDot(true)
-                                Spacer(Modifier.width(8.dp))
-                                Text(app, fontSize = 13.sp, color = c.textPrimary, modifier = Modifier.weight(1f))
-                                Text("$cnt", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
-                            }
-                        }
-                    }
-                }
+                AddActionButton("规则覆盖应用") { showLibraryDialog = true }
             }
-
-            // ---- 通过规则库学习 ----
-            item {
-                AddActionButton("通过规则库学习") { showLibraryDialog = true }
-            }
+            */
 
             /*
              * ---- 应用白名单 ----
@@ -581,279 +431,185 @@ fun RulesPage(
                 }
             }
 
-            /* 2026-12-09：暂时隐藏学习模式录制及其待确认界面，已有规则管理继续保留。
-            // ---- 学习模式 ----
-            item {
-                Spacer(Modifier.height(4.dp))
-                SectionHeader("学习模式", hint = "只有点「开始」才记录")
             }
+            // ---- 自定义规则：录制与草稿 ----
+            if (!learningPage) return
+            item {
+                SubpageIntro("通过快照选择控件创建规则；已有草稿仍可确认、组合或删除。")
+                LSCard {
+                    SettingRow(title = "快照学习", subtitle = if (marking) "已开启 · 关闭开关可停止" else "在目标应用复现窗口后点击快照保存",
+                        trailing = {
+                            key(marking, learningAttempt) {
+                            LSSwitch(checked = marking, interactive = !recording) { enabled ->
+                                if (!enabled) service?.stopDirectMark()
+                                else {
+                                    val gate = SnapshotLearningGate.message(
+                                        AutomationRuntime.isSelected(context),
+                                        A11yRestore.isMainAuthorized(context))
+                                    if (gate != null) {
+                                        if (AutomationRuntime.isSelected(context))
+                                            android.widget.Toast.makeText(context, gate, android.widget.Toast.LENGTH_LONG).show()
+                                        else snapshotGateMessage = gate
+                                    } else runCatching {
+                                        checkNotNull(SkipService.instance) { "无障碍服务尚未连接，请稍后重试" }.startSnapshotLearning(c, includeImage = true)
+                                    }.fold({ android.widget.Toast.makeText(context, "目标页面或弹窗出现时点「快照」，长按退出", android.widget.Toast.LENGTH_SHORT).show() },
+                                        { android.widget.Toast.makeText(context, it.message ?: "暂时无法学习", android.widget.Toast.LENGTH_SHORT).show() })
+                                }
+                                learningAttempt++
+                            }
+                            }
+                        })
+                }
+            }
+            /* 2026-12-19：按用户要求暂时隐藏连续录制入口，保留实现和旧草稿。
             item {
                 LSCard {
-                    /*
-                     * 录制学习是**唯一**的学习入口（2026-11-11 按用户要求）。
-                     *
-                     * 原来的「自动学习」由引擎猜场景后布防，用户碰巧点一下就被记成候选，
-                     * 「允许」「底部 tab」这类正常点击会混进来，确认后变成乱点规则。
-                     * 现在因果顺序反过来：用户点「开始」→ 引擎记录 → 回来逐条确认。
-                     * 噪声由用户在确认环节筛掉，不靠引擎猜。
-                     */
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "录制学习",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = c.textPrimary
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                if (settings.captureEnabled) {
-                                    val who = installedApps
-                                        .firstOrNull { it.first == settings.capturePkg }?.second
-                                        ?: settings.capturePkg.ifEmpty { "等你切到目标应用" }
-                                    "录制中 · $who · 已录 ${settings.captureCount} 条"
-                                } else {
-                                    "打开后去目标应用里正常操作，点过的按钮会记下来，回来逐条确认"
-                                },
-                                fontSize = 11.sp,
-                                color = if (settings.captureEnabled) c.accentText else c.textSecondary,
-                                lineHeight = 15.sp
-                            )
+                    SettingRow(title = "连续录制", subtitle = if (recording) {
+                        val who = installedApps.firstOrNull { it.first == targetPackage }?.second ?: targetPackage
+                        "录制中 · $who · 已录 $recordedCount 条"
+                    } else "正常点击演示，自动采集节点并按顺序生成草稿；不截屏、不代点", trailing = {
+                        val control = SkipService.instance?.learning
+                        key(recording, control?.visible, learningAttempt) {
+                        LSSwitch(checked = recording || control?.visible == true,
+                            interactive = !marking) { enabled ->
+                            when {
+                                !enabled && recording -> control?.finish()
+                                !enabled -> control?.cancel("用户取消")
+                                else -> control?.show(c) ?: android.widget.Toast.makeText(
+                                    context, "请先开启普通无障碍服务", android.widget.Toast.LENGTH_SHORT).show()
+                            }
+                            learningAttempt++
                         }
-                        Spacer(Modifier.width(10.dp))
-                        if (settings.captureEnabled) {
-                            OutlinePill("停止", small = true, onClick = {
-                                val engine = SkipService.instance?.engine
-                                if (engine == null) {
-                                    android.widget.Toast
-                                        .makeText(context, "无障碍服务没开，录制本来也没在跑", android.widget.Toast.LENGTH_SHORT)
-                                        .show()
-                                    settings.captureEnabled = false
-                                } else {
-                                    engine.stopCapture("用户停止")
-                                }
-                            })
-                        } else {
-                            GreenPill("开始", small = true, onClick = {
-                                val engine = SkipService.instance?.engine
-                                if (engine == null) {
-                                    android.widget.Toast
-                                        .makeText(context, "先开启无障碍服务再录", android.widget.Toast.LENGTH_SHORT)
-                                        .show()
-                                } else {
-                                    engine.startCapture("")
-                                    android.widget.Toast
-                                        .makeText(context, "开始录制，切到目标应用操作即可", android.widget.Toast.LENGTH_SHORT)
-                                        .show()
-                                }
-                            })
                         }
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "已学习 ${learned.size} 条，${pending.size} 条待确认",
-                            fontSize = 12.sp,
-                            color = c.textSecondary
-                        )
-                        Spacer(Modifier.weight(1f))
-                        OutlinePill("清空", small = true, onClick = {
-                            runCatching {
-                                store.saveLearnedRules(emptyList())
-                                store.savePending(emptyList())
-                                settings.captureCount = 0
-                                reloadAll()
-                            }.onFailure { backupMsg = "保存失败：${it.message}" }
-                        })
-                    }
+                    })
                 }
             }
-
-            // 待确认候选
-            if (pending.isNotEmpty()) {
-                item {
-                    Text(
-                        "待确认 (选择匹配方式后记住)",
-                        fontSize = 12.sp,
-                        color = Color(0xFFFF9500),
-                        modifier = Modifier.padding(start = 4.dp, top = 4.dp)
-                    )
-                }
-                items(pending.size) { idx ->
-                    val cand = pending[idx]
-                    LSCard() {
-                        Text(cand.appName, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            buildString {
-                                append(
-                                    com.sheepskip.app.engine.SkipType.of(cand.skipType)?.label ?: "开屏广告"
-                                )
-                                // 录制是按顺序点的，把「第几步」显示出来，用户才知道要不要一起记住
-                                if (cand.step > 0) append(" · 第 ${cand.step} 步")
-                                append(" · ")
-                                cand.text?.let { append("文案「$it」") }
-                                cand.vid?.let { if (length > 0 && !endsWith(" · ")) append(" · "); append("ID $it") }
-                                if (endsWith(" · ")) append("区域 ${cand.bounds.joinToString()}")
-                            },
-                            fontSize = 11.sp,
-                            color = c.textSecondary
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        val strategies = listOf(
-                            LearnStrategy.TEXT to "文案精确",
-                            LearnStrategy.TEXT_CONTAINS to "文案模糊",
-                            LearnStrategy.VIEW_ID to "控件ID",
-                            LearnStrategy.REGION to "控件类型",
-                            LearnStrategy.STRUCTURE to "结构位置"
-                        ).filter { (s, _) ->
-                            when (s) {
-                                LearnStrategy.TEXT, LearnStrategy.TEXT_CONTAINS -> cand.text != null
-                                // 只认短名：完整 id 里可能是 0_resource_name_obfuscated 这类混淆值，
-                                // 拿它写规则会在整个应用里到处命中（见 RuleEngine.buildCandidate）
-                                LearnStrategy.VIEW_ID -> cand.vid != null
-                                else -> true
-                            }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            strategies.forEach { (s, label) ->
-                                ChoiceChip(label, cand.strategy == s, {
-                                    val list = store.loadPending().toMutableList()
-                                    val item = list.find { it.time == cand.time } ?: return@ChoiceChip
-                                    item.strategy = s
-                                    store.savePending(list)
-                                    AppState.pendingLearns.value = list
-                                })
-                            }
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        /*
-                         * 跳过方式。
-                         *
-                         * 加这一行是因为录制模式暴露出一类以前看不见的情况：用户是**按返回键**
-                         * 把弹窗关掉的，那个界面上根本没有可点的关闭按钮。无障碍里没有
-                         * 「返回键按下」这种事件，采集不到，只能在这里由用户指认一次。
-                         */
-                        Text("跳过方式", fontSize = 10.sp, color = c.textTertiary)
-                        Spacer(Modifier.height(4.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(
-                                ActionKind.CLICK to "点击",
-                                ActionKind.BACK to "返回"
-                            ).forEach { (k, label) ->
-                                ChoiceChip(label, cand.actionKind == k, {
-                                    val list = store.loadPending().toMutableList()
-                                    val item = list.find { it.time == cand.time } ?: return@ChoiceChip
-                                    item.actionKind = k
-                                    store.savePending(list)
-                                    AppState.pendingLearns.value = list
-                                })
-                            }
-                        }
-                        /*
-                         * 两步广告的顺序提示。
-                         *
-                         * 第 2 步的规则带 preKeys，必须等第 1 步真的成功过才会执行；
-                         * 只记第 2 步、把第 1 步忽略掉，它就会一直等一个不会来的前置，
-                         * 用户会以为「记住了但没效果」。这里把因果关系写在确认按钮上方。
-                         */
-                        if (cand.step > 1) {
-                            Text(
-                                "第 ${cand.step} 步会等第 ${cand.step - 1} 步成功后自动接着点，请一起记住前面的步骤",
-                                fontSize = 10.sp,
-                                color = c.accentText,
-                                lineHeight = 14.sp
-                            )
-                            Spacer(Modifier.height(6.dp))
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GreenPill("记住它", small = true, onClick = {
-                                val learnedList = store.loadLearnedRules().toMutableList()
-                                val rule = SkipService.instance?.engine?.candidateToRule(cand, learnedList.size)
-                                if (rule != null) {
-                                    learnedList.add(rule)
-                                    val saved = runCatching { store.saveLearnedRules(learnedList) }
-                                    if (saved.isFailure) {
-                                        backupMsg = "保存失败：${saved.exceptionOrNull()?.message}"
-                                        return@GreenPill
-                                    }
-                                }
-                                store.savePending(store.loadPending().filter { it.time != cand.time })
-                                reloadAll()
-                            })
-                            OutlinePill("忽略", small = true, onClick = {
-                                store.savePending(store.loadPending().filter { it.time != cand.time })
-                                AppState.pendingLearns.value = store.loadPending()
-                            })
-                        }
-                    }
-                }
-            }
-
             */
 
-            // 已学习规则
-            if (learned.isNotEmpty()) {
-                item {
-                    Text("学习 · 规则推荐", fontSize = 12.sp, color = c.textSecondary, modifier = Modifier.padding(start = 4.dp, top = 4.dp))
+        }
+
+        LazyColumn(
+            state = rulesList,
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp,
+                top = contentTop, bottom = if (learningPage) LsSpace.card else LsSpace.navClearance),
+            modifier = Modifier.navigationBarsPadding().imePadding(),
+            verticalArrangement = Arrangement.spacedBy(if (learningPage) LsSpace.card else LsSpace.rulesGap)
+        ) {
+            if (focusedBatch == null || !learningPage) ruleSettings()
+            else {
+                item(key = "review:header") {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("本次录制 · ${drafts.size} 条待确认", color = c.textPrimary, modifier = Modifier.weight(1f))
+                        OutlinePill("全部草稿", small = true, onClick = { focusedBatch = null })
+                    }
                 }
-                items(learned.size) { idx ->
-                    val r = learned[idx]
-                    LSCard() {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(r.appName.ifEmpty { r.pkg }, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
-                                Text("${r.note} · ${r.matchSelector}", fontSize = 11.sp, color = c.textTertiary, maxLines = 1)
-                            }
-                            IconButton(onClick = {
-                                runCatching {
-                                    store.saveLearnedRules(store.loadLearnedRules().filter { it.id != r.id })
-                                    reloadAll()
-                                }.onFailure { backupMsg = "删除失败：${it.message}" }
-                            }) {
-                                Icon(Icons.Filled.Delete, null, tint = c.textTertiary)
-                            }
-                        }
+                if (drafts.isEmpty()) item(key = "review:empty") {
+                    LSCard {
+                        Text(if (initialCount == 0) "本次未录到可识别的点击" else "本次草稿已处理完毕",
+                            fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                        Spacer(Modifier.height(6.dp))
+                        Text(if (initialCount == 0) "等悬浮按钮变为「停止」后，再点目标按钮。部分应用不会提供点击信息。"
+                            else "点「全部草稿」查看其他草稿。已保存的规则可在「自定义名单」中修改。", color = c.textSecondary, fontSize = 12.sp)
+                        // 连续录制入口暂停，空批次仅保留查看与返回。
                     }
                 }
             }
-
-            // ---- 手动添加规则入口 ----
-            item {
-                Spacer(Modifier.height(2.dp))
-                AddActionButton("手动添加规则") { showAddDialog = true }
+            if (!learningPage) return@LazyColumn
+            if (drafts.isNotEmpty() && !recording) {
+                drafts.groupBy { it.pkg to it.batch }.values.filter { it.size in 2..20 }.forEach { batch ->
+                    item(key = "chain:${batch.first().pkg}:${batch.first().batch}") {
+                        LSCard {
+                            SettingRow(title = "组合为多步规则 · ${batch.size} 步",
+                                subtitle = "${batch.first().appName} · ${fmtDate(batch.minOf { it.time })}",
+                                trailing = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(enabled = !marking && !deletingDraftBusy,
+                                            onClick = { deletingBatch = batch.toList() }) {
+                                            Icon(Icons.Default.Delete, "删除这组草稿", tint = c.textSecondary)
+                                        }
+                                        Text("›", color = c.accentText)
+                                    }
+                                }, onClick = {
+                                    if (!marking && !deletingDraftBusy) chainCandidates=batch.sortedBy { it.step }
+                                })
+                        }
+                    }
+                }
+                item(key = "drafts:title") { SectionHeader("规则草稿", hint = "逐条确认后才生效") }
+                items(drafts.size, key = { i -> drafts[i].let { "draft:${it.batch}:${it.time}:${it.step}" } }) { idx ->
+                    val cand = drafts[idx]
+                    val preview = remember(cand) { runCatching {
+                        GkdRuleDocument.load(GkdRuleDocument.fromModels(listOf(LearnedRuleFactory.fromRecording(cand)))).models.single()
+                    } }
+                    LearningCard(
+                        pkg = cand.pkg, name = cand.appName, status = LearningStatus.DRAFT,
+                        detail = "第 ${cand.step} 步", time = cand.time,
+                        editLabel = if (preview.isFailure) "查看草稿问题" else "确认录制规则", deleteLabel = "删除草稿",
+                        enabled = !recording && !marking && !deletingDraftBusy, blocked = settings.isWhitelisted(cand.pkg),
+                        onEdit = { draftCandidate = cand }, onDelete = { deletingDraft = cand },
+                        issue = preview.exceptionOrNull()?.let { it.message ?: "请重新录制" }
+                    )
+                }
             }
+
+            if (focusedBatch != null && drafts.isNotEmpty()) return@LazyColumn
+
+            item {
+                SectionHeader("本机快照")
+                Spacer(Modifier.height(LsSpace.groupAfter))
+            }
+            savedSnapshotItems?.invoke(this)
+
         }
     }
 
-    if (showAddDialog) {
-        AddRuleDialog(
-            apps = installedApps,
-            onDismiss = { showAddDialog = false },
-            onSave = save@{ rule ->
-                rule.compile()
-                if (!rule.valid) {
-                    android.widget.Toast.makeText(context, "规则无效，未保存", android.widget.Toast.LENGTH_SHORT).show()
-                    return@save
-                }
-                try {
-                    store.upsertUserRule(rule)
-                } catch (e: Exception) {
-                    com.sheepskip.app.data.RunLog.w("MANUAL_RULE save failed pkg=${rule.pkg}", e)
-                    android.widget.Toast.makeText(context, "保存规则失败，请重试", android.widget.Toast.LENGTH_SHORT).show()
-                    return@save
-                }
-                repo.reloadLocal()
-                reloadAll()
-                showAddDialog = false
-            }
-        )
     }
+    val recordingRoute: RecordingEditorRoute? = if (learningPage) {
+        draftCandidate?.let(RecordingEditorRoute::Draft)
+            ?: chainCandidates?.let(RecordingEditorRoute::Chain)
+    } else null
+    AnimatedContent(
+        targetState = recordingRoute,
+        transitionSpec = { subpageTransition(targetState != null) },
+        label = "recordingEditor"
+    ) { route ->
+        when (route) {
+            is RecordingEditorRoute.Draft -> RecordingDraftPage(route.cand, settings, store, repo,
+                onBack = { draftCandidate = null }, onSaved = { draftCandidate = null; reloadAll() })
+            is RecordingEditorRoute.Chain -> RecordingChainPage(route.candidates, null, settings, store, repo, true,
+                onBack = { chainCandidates = null }, onSaved = { chainCandidates = null; reloadAll() })
+            null -> {
+    if (learningPage) {
+        var showTutorial by rememberSaveable { mutableStateOf(false) }
+        SubpageHeader("自定义规则", onBack, rulesList, trailing = {
+            Box(Modifier.size(40.dp).clip(RoundedCornerShape(50)).background(c.card)
+                .lsEdge(RoundedCornerShape(50)).clickable { showTutorial = true },
+                contentAlignment = Alignment.Center) {
+                Icon(Icons.Outlined.Info, "自定义规则教程", tint = c.textPrimary, modifier = Modifier.size(20.dp))
+            }
+        }) { top -> pageContent(if (focusedBatch == null) top else top + LsSpace.card) }
+        if (showTutorial) {
+            val close = { showTutorial = false }
+            LsAlertDialog(onDismissRequest = close,
+                title = { Text("自定义规则教程", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        "打开目标应用的页面，使用快照选择控件，即可创建自定义规则。说明如下：\n\n" +
+                            "开启快照学习，在目标页面或弹窗上点「快照」。若同时取得弹窗和底页，可切换查看。先选操作目标，再核对同一层的页面标识，确认无误后保存规则。\n\n" +
+                            /* 连续录制说明暂时隐藏，原草稿和编辑功能保留。
+                            "已有录制草稿可独立保存，或组合为多步规则；多个前置表示任一成功，不是全部。\n\n" +
+                            */
+                            "小技巧：在下拉通知栏中可以启用快照的磁贴图标，遇到需要自定义规则的场景时可快速抓取。",
+                        modifier = Modifier.heightIn(max = (androidx.compose.ui.platform.LocalWindowInfo.current.containerDpSize.height - 252.dp).coerceAtLeast(48.dp))
+                            .verticalScroll(rememberScrollState()),
+                        fontSize = 13.sp, lineHeight = 19.sp, color = c.textSecondary)
+                }, confirmButton = { Text("我知道了") }, onConfirm = close)
+        }
+    } else pageContent(WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + LsSpace.statusGlass)
 
     if (showLibraryDialog) {
         RuleLibraryDialog(
-            repo = repo,
+            counts = stats.byApp,
             settings = settings,
             nameOf = remember(installedApps) { installedApps.toMap() },
             onDismiss = { showLibraryDialog = false },
@@ -868,6 +624,69 @@ fun RulesPage(
             onDismiss = { showWhitelistDialog = false },
             onChanged = { reloadAll() }
         )
+    }
+
+    snapshotGateMessage?.let { message ->
+        LsAlertDialog(
+            onDismissRequest = { snapshotGateMessage = null },
+            title = { Text("无障碍服务未开启") },
+            text = { Text(message) },
+            confirmButton = { Text("去开启") },
+            onConfirm = {
+                snapshotGateMessage = null
+                openAccessibilitySettings(context)
+            },
+            dismissButton = { Text("取消") }
+        )
+    }
+
+    deletingBatch?.let { batch ->
+        LsAlertDialog(onDismissRequest = { if (!deletingDraftBusy) deletingBatch = null },
+            title = { Text("删除这组草稿？") },
+            text = { Text("将删除 ${batch.first().appName} 本次的 ${batch.size} 条待确认草稿。不会删除已保存规则、快照或其他批次。") },
+            dismissButton = { Text("取消") }, confirmButton = { Text(if (deletingDraftBusy) "删除中…" else "删除整组") },
+            onConfirm = {
+                if (!deletingDraftBusy) {
+                    deletingDraftBusy = true
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                check(!settings.captureEnabled) { "请先停止录制" }
+                                store.updatePending { saved ->
+                                    val current = saved.filter { it.pkg == batch.first().pkg && it.batch == batch.first().batch }
+                                    check(current.size == batch.size && current.toSet() == batch.toSet()) { "草稿已变化，请重新确认" }
+                                    saved.filterNot { it.pkg == batch.first().pkg && it.batch == batch.first().batch }
+                                }
+                            }
+                            deletingBatch = null
+                            reloadAll()
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                        catch (e: Exception) { android.widget.Toast.makeText(context, "未删除：${e.message}", android.widget.Toast.LENGTH_LONG).show() }
+                        finally { deletingDraftBusy = false }
+                    }
+                }
+            })
+    }
+
+    deletingDraft?.let { candidate ->
+        LsAlertDialog(onDismissRequest = { if (!deletingDraftBusy) deletingDraft = null },
+            title = { Text("删除这条草稿？") },
+            text = { Text("仅移除 ${candidate.appName} 第 ${candidate.step} 步，不影响已保存规则和其他草稿。") },
+            dismissButton = { Text("取消") }, confirmButton = { Text(if (deletingDraftBusy) "删除中…" else "删除") },
+            onConfirm = {
+                if (!deletingDraftBusy) {
+                    deletingDraftBusy = true
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) { store.removePending(candidate) }
+                            deletingDraft = null
+                            reloadAll()
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                        catch (e: Exception) { android.widget.Toast.makeText(context, "未删除：${e.message}", android.widget.Toast.LENGTH_LONG).show() }
+                        finally { deletingDraftBusy = false }
+                    }
+                }
+            })
     }
 
     // 导入确认
@@ -895,7 +714,7 @@ fun RulesPage(
                 } else if (p != null) {
                     Column(Modifier.verticalScroll(rememberScrollState())) {
                         Text(
-                            "可导入：\n· 自学习规则 ${p.learned.size} 条\n· 本地规则 ${p.user.size} 条\n" +
+                            "已识别：${p.sourceLabel}\n· 自学习规则 ${p.learned.size} 条\n· 本地规则 ${p.user.size} 条\n" +
                                 "\n按应用、分组 key 合并；同 key 同名组整体替换，其余原样保留。" +
                                 (if (p.settings != null) "\n同时恢复备份中的分类配置。" else "\n不会更改现有分类配置。"),
                             fontSize = 13.sp, color = c.textSecondary
@@ -945,11 +764,130 @@ fun RulesPage(
             },
             dismissButton = {
                 TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = { pendingImportText = null }) {
-                    Text("取消", color = c.textSecondary)
+                    Text("取消", color = c.choicePillText)
                 }
             }
         )
     }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RecordingDraftPage(cand: LearnCandidate, settings: Settings, store: Store, repo: RuleRepository,
+    onBack: () -> Unit, onSaved: () -> Unit) {
+    val context = LocalContext.current
+    val c = ls
+    val scope = rememberCoroutineScope()
+    val preview = remember(cand) { runCatching {
+        GkdRuleDocument.load(GkdRuleDocument.fromModels(listOf(LearnedRuleFactory.fromRecording(cand)))).models.single()
+    } }
+    val original = preview.getOrNull()
+    var edit by remember(cand) { mutableStateOf(original?.let(GkdRuleDocument::customEdit)) }
+    var saving by remember(cand) { mutableStateOf(false) }
+    var discarding by remember(cand) { mutableStateOf(false) }
+    var error by remember(cand) { mutableStateOf("") }
+    var nodesNotice by remember(cand) { mutableStateOf("正在读取本步节点记录…") }
+    LaunchedEffect(cand) {
+        nodesNotice = withContext(Dispatchers.IO) {
+            runCatching { LearningSnapshotStore(context.noBackupFilesDir).loadRecordingNodes(cand) }.fold(
+                onSuccess = { entry -> if (entry == null) "本步仅保留点击目标，窗口节点未能保存或来自旧版录制。"
+                    else "本步窗口节点 ${entry.tree.nodes.size} 个 · ${if (entry.tree.complete) "读取完整" else "读取不完整"} · " +
+                        if (entry.targetId != null) "目标仍在副本中；这是点击后的页面，不是点击前截图。"
+                        else "点击目标已变化或无法唯一关联；不使用新页面替换原点击目标。" },
+                onFailure = { "本步节点记录不可用，原点击草稿保留。" })
+        }
+    }
+    val scroll = androidx.compose.foundation.lazy.rememberLazyListState()
+    androidx.activity.compose.BackHandler { if (!saving) onBack() }
+    SubpageHeader("确认录制规则", onBack, scroll, backEnabled = !saving) { top ->
+        Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
+            LazyColumn(Modifier.weight(1f), state = scroll,
+                contentPadding = PaddingValues(start = LsSpace.page, end = LsSpace.page, top = top, bottom = LsSpace.card),
+                verticalArrangement = Arrangement.spacedBy(LsSpace.card)) {
+                item { SubpageIntro("第 ${cand.step} 步 · 本页仅保存独立规则；多步关系请返回后选择「组合为多步规则」。返回保留草稿，录制不截屏、不代点。") }
+                item { LSCard { Text(nodesNotice, color = c.textSecondary, fontSize = 12.sp) } }
+                item { LSCard {
+                    Text(cand.appName.ifBlank { cand.pkg }, color = c.textPrimary, fontWeight = FontWeight.SemiBold)
+                    Text(cand.activity ?: cand.pkg, color = c.textSecondary, fontSize = 12.sp)
+                    Spacer(Modifier.height(LsSpace.card))
+                    if (original != null && edit != null) CustomRuleFields(original, checkNotNull(edit), !saving) { edit = it }
+                    else Text(preview.exceptionOrNull()?.message ?: "无法生成规则，请重新录制", color = c.textPrimary)
+                } }
+                if (error.isNotEmpty()) item { Text(error, color = c.textPrimary) }
+            }
+            LSCard(Modifier.padding(horizontal = LsSpace.page, vertical = LsSpace.listGap), padding = LsSpace.listGap) {
+                Row(horizontalArrangement = Arrangement.spacedBy(LsSpace.listGap)) {
+                    Button(enabled = !saving, onClick = { discarding = true },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp), shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.choicePillBg, contentColor = c.choicePillText)) {
+                        Text("放弃草稿")
+                    }
+                    Button(enabled = !saving && original != null && edit != null, onClick = {
+                        saving = true
+                        scope.launch {
+                            var persisted = false
+                            try {
+                                val message = withContext(Dispatchers.IO) {
+                                    check(!settings.captureEnabled && !settings.silentMode && !settings.isWhitelisted(cand.pkg)) {
+                                        "请先退出录制、静默或白名单"
+                                    }
+                                    val latest = store.requirePending(cand)
+                                    check(latest == cand) { "草稿已变化，请重新打开" }
+                                    val base = checkNotNull(original)
+                                    val rule = GkdRuleDocument.load(GkdRuleDocument.changeCustom(
+                                        GkdRuleDocument.fromModels(listOf(base)), base, checkNotNull(edit))).models.single()
+                                    RecordingHistory(latest.time, latest.pkg, latest.batch, latest.step,
+                                        GkdRuleDocument.fromModels(listOf(rule))).validate()
+                                    store.upsertLearnedRule(rule)
+                                    persisted = true
+                                    LearningSnapshotStore(context.noBackupFilesDir).saveRecording(latest, rule)
+                                    val saved = synchronized(repo) {
+                                        check(repo.localRulesError == null) { "本地规则加载失败，草稿已保留" }
+                                        repo.localLearned().firstOrNull { it.pkg == rule.pkg && it.id == rule.id }
+                                    } ?: error("未能读回规则，草稿已保留")
+                                    val type = SkipType.of(saved.skipType)?.label ?: saved.skipType
+                                    val status = when {
+                                        settings.isWhitelisted(saved.pkg) -> "应用在白名单中，不执行"
+                                        !settings.isAppEnabled(saved.pkg) -> "应用未启用，请检查应用开关"
+                                        repo.isDisabledFor(saved.pkg, saved) || settings.isRuleDisabled(saved.pkg, saved.id) -> "这条规则已停用"
+                                        !settings.isRuleGroupEnabled(saved.pkg, saved) -> "请检查「$type」分类和规则组开关"
+                                        settings.silentMode -> "静默模式下暂停执行"
+                                        else -> null
+                                    }
+                                    store.removePending(cand)
+                                    status?.let { "已保存，$it" } ?: Store.CONFIRMED_RULE_MESSAGE
+                                }
+                                android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
+                                onSaved()
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                            catch (e: Exception) {
+                                error = (if (persisted) "规则已写入，后续处理失败，请到自定义名单检查；草稿保留" else "未保存，草稿已保留") + "：${e.message}"
+                            } finally { saving = false }
+                        }
+                    }, modifier = Modifier.weight(1f).heightIn(min = 48.dp), shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.actionPillBg, contentColor = c.accentText)) {
+                        Text(if (saving) "正在保存…" else "确认保存")
+                    }
+                }
+            }
+        }
+    }
+    if (discarding) LsAlertDialog(onDismissRequest = { discarding = false },
+        title = { Text("放弃这条草稿？") }, text = { Text("只移除本条待确认草稿，不会删除已保存规则或同次录制的其他步骤。") },
+        dismissButton = { Text("取消") }, confirmButton = { Text("放弃草稿") }, onConfirm = {
+            discarding = false
+            saving = true
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) { store.requirePending(cand); store.removePending(cand) }
+                    onSaved()
+                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (e: Exception) { error = "未移除草稿：${e.message}" }
+                finally { saving = false }
+            }
+        })
 }
 
 /** 时间戳格式化 */
@@ -995,13 +933,7 @@ private fun CategoryRow(
     }
 }
 
-/** 规则库学习: 按应用批量启用/停用 */
-/**
- * 「＋ 通过规则库学习 / ＋ 手动添加规则」共用的按钮。
- *
- * 两个入口做的是同一件事的两面 (一个从规则库抄、一个自己写), 样式必须一致 ——
- * 之前一个是实心绿药丸、一个是浅绿描边条, 看起来像两种不同性质的操作。
- */
+/** 「规则覆盖应用 / 手动添加规则」共用的入口样式。 */
 @Composable
 private fun AddActionButton(text: String, onClick: () -> Unit) {
     val c = ls
@@ -1168,7 +1100,7 @@ private fun WhitelistDialog(
 
 @Composable
 private fun RuleLibraryDialog(
-    repo: RuleRepository,
+    counts: Map<String, Int>,
     settings: Settings,
     nameOf: Map<String, String>,
     onDismiss: () -> Unit,
@@ -1180,20 +1112,17 @@ private fun RuleLibraryDialog(
      * 列表按「规则条数」从多到少 —— 用户点开这个入口, 通常是想关掉某个规则特别多的应用。
      * 同时把应用名补上: 满屏 `com.xxx.yyy` 根本认不出是哪个 App。
      */
-    val rows = remember(nameOf) {
-        val count = HashMap<String, Int>()
-        for ((pkg, rules) in repo.gkdByApp) count[pkg] = (count[pkg] ?: 0) + rules.size
-        for ((pkg, rules) in repo.lttByApp) count[pkg] = (count[pkg] ?: 0) + rules.size
-        count.entries.sortedByDescending { it.value }
+    val rows = remember(nameOf, counts) {
+        counts.entries.sortedByDescending { it.value }
             .map { PkgRow(it.key, nameOf[it.key] ?: "", it.value) }
     }
     LsAlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("通过规则库学习", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.textPrimary) },
+        title = { Text("规则覆盖应用", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.textPrimary) },
         text = {
             Column {
                 Text(
-                    "这里只控制「这个应用要不要被规则库管」；具体跳过哪几类，去「应用」里点进该 App 调。",
+                    "查看已有规则覆盖的应用，控制应用总开关（也影响自定义规则），不会自动学习或生成规则。具体类别和规则请到「应用」详情调整。",
                     fontSize = 12.5.sp,
                     lineHeight = 19.sp,
                     color = c.textSecondary
@@ -1230,362 +1159,467 @@ private fun RuleLibraryDialog(
 }
 
 @Composable
-private fun AddRuleDialog(
-    apps: List<Pair<String, String>>,
-    onDismiss: () -> Unit,
-    onSave: (Rule) -> Unit
-) {
+internal fun AddRulePage(pkg: String, appName: String, settings: Settings, store: Store,
+    repo: RuleRepository, isCurrent: Boolean, onBack: () -> Unit) {
     val c = ls
-    /*
-     * 手动加规则的表单, 结构照 GKD 的规则编辑页排:
-     *   应用 -> 分类 -> 匹配选择器 -> 排除 -> 动作 -> 时机/次数/延迟
-     *
-     * 为什么要有「高级」这一层: 大多数时候用户只想填一句文案就完事 (简单模式),
-     * 但 GKD 的规则真正难写的地方在**选择器**——同一个「关闭」在弹窗里和列表里
-     * 是两回事, 只有写成 [vid="xxx"] 或带 [clickable=true] 才稳。所以原文选择器要能直接填。
-     */
-    // 不预选第一个应用: 预选会让人以为「已经选好了」, 直接点保存就写到别的应用头上
-    var pkg by remember { mutableStateOf("") }
-    var appQuery by remember { mutableStateOf("") }
-    val appRows = remember(apps) { apps.map { PkgRow(it.first, it.second, 0) } }
-    var typeKey by remember { mutableStateOf(SkipType.SPLASH.key) }
-    var advanced by remember { mutableStateOf(false) }
-
-    // 简单模式: 文案 / 控件 ID / 描述 -> 自动拼选择器
-    var text by remember { mutableStateOf("") }
-    var vid by remember { mutableStateOf("") }
-    var desc by remember { mutableStateOf("") }
-
-    // 高级模式
-    var rawMatch by remember { mutableStateOf("") }
-    var rawExclude by remember { mutableStateOf("") }
-    var activityIds by remember { mutableStateOf("") }
-
-    var actionKind by remember { mutableStateOf(ActionKind.CLICK) }
-    var matchSec by remember { mutableStateOf("") }
-    var maxTimes by remember { mutableStateOf("") }
-    var delayMs by remember { mutableStateOf("") }
-
-    fun esc(v: String) = v.replace("\\", "\\\\").replace("\"", "\\\"")
-
-    val generated = remember(text, vid, desc, advanced, rawMatch) {
-        if (advanced) rawMatch.trim()
-        else buildString {
-            if (text.isNotBlank()) append("[text*=\"${esc(text.trim())}\"]")
-            if (vid.isNotBlank()) append("[vid=\"${esc(vid.trim())}\"]")
-            if (desc.isNotBlank()) append("[desc*=\"${esc(desc.trim())}\"]")
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val original = remember(pkg) { GkdRuleDocument.newManualRule(pkg, appName, System.currentTimeMillis()) }
+    var edit by remember(original) { mutableStateOf(GkdRuleDocument.customEdit(original).copy(targets = "")) }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scroll = androidx.compose.foundation.lazy.rememberLazyListState()
+    androidx.activity.compose.BackHandler(enabled = isCurrent) { if (!saving) onBack() }
+    SubpageHeader("创建规则", onBack, scroll, backEnabled = !saving) { top ->
+        Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = scroll,
+                contentPadding = PaddingValues(start = LsSpace.page, end = LsSpace.page,
+                    top = top + LsSpace.card, bottom = LsSpace.card),
+                verticalArrangement = Arrangement.spacedBy(LsSpace.card)) {
+                item { LSCard {
+                    SettingRow(title = appName, subtitle = pkg, leading = { AppIcon(pkg) })
+                    SubpageIntro("保存后归入所选分类，开启本条规则、类别和应用总开关，不开启同类其他已关闭规则。")
+                } }
+                item { LSCard {
+                    CustomRuleFields(original, edit, !saving, manualInput = true) { edit = it }
+                } }
+                error?.let { message -> item { Text(message, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) } }
+            }
+            LSCard(Modifier.padding(horizontal = LsSpace.page, vertical = LsSpace.listGap), padding = LsSpace.listGap) {
+                Row(horizontalArrangement = Arrangement.spacedBy(LsSpace.listGap)) {
+                    Button(enabled = !saving, onClick = onBack, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(50), colors = ButtonDefaults.buttonColors(
+                            containerColor = c.choicePillBg, contentColor = c.choicePillText)) { Text("取消") }
+                    Button(enabled = isCurrent && !saving && edit.targets.isNotBlank(), onClick = {
+                        saving = true
+                        error = null
+                        val fields = edit
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    val document = GkdRuleDocument.changeCustom(GkdRuleDocument.fromModels(listOf(original)), original, fields)
+                                    val rule = GkdRuleDocument.load(document).models.single()
+                                    store.upsertUserRule(rule, confirmed = true)
+                                    repo.reloadLocal()
+                                    check(repo.localRulesError == null) { "规则已写入，但重新加载失败，请到自定义名单检查" }
+                                    AppState.userRules.value = repo.localUser()
+                                    AppState.learnedRules.value = repo.localLearned()
+                                    com.sheepskip.app.priv.AutomationRuntime.reloadCurrentRules()
+                                }
+                                android.widget.Toast.makeText(context,
+                                    if (settings.isWhitelisted(pkg)) "已保存；该应用在白名单中，暂不执行"
+                                    else Store.CONFIRMED_RULE_MESSAGE, android.widget.Toast.LENGTH_LONG).show()
+                                onBack()
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                            catch (e: Exception) { error = e.message ?: "保存失败，请检查规则" }
+                            finally { saving = false }
+                        }
+                    }, modifier = Modifier.weight(1f).heightIn(min = 48.dp), shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.actionPillBg, contentColor = c.accentText)) {
+                        Text(if (saving) "正在保存…" else "确认保存")
+                    }
+                }
+            }
         }
     }
-    val excludeTrim = if (advanced) rawExclude.trim() else ""
-    val matchOk = generated.isNotBlank() && SelectorCache.compile(generated) != null
-    val excludeOk = excludeTrim.isEmpty() || SelectorCache.compile(excludeTrim) != null
-    val canSave = pkg.isNotBlank() && matchOk && excludeOk
+}
 
-    LsAlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("手动添加规则", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.textPrimary) },
-        text = {
-            Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
-                // ---- 应用: 半屏列表 + 实时搜索, 不用下拉 ----
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("应用", fontSize = 12.sp, color = c.textSecondary)
-                    Spacer(Modifier.width(8.dp))
+internal fun ruleActionLabel(kind: ActionKind): String = when (kind) {
+    ActionKind.CLICK -> "点击"
+    ActionKind.CLICK_NODE -> "节点点击"
+    ActionKind.CLICK_CENTER -> "中心点击"
+    ActionKind.LONG_CLICK -> "长按"
+    ActionKind.LONG_CLICK_NODE -> "节点长按"
+    ActionKind.LONG_CLICK_CENTER -> "中心长按"
+    ActionKind.BACK -> "返回"
+    ActionKind.SWIPE_LEFT, ActionKind.SWIPE_ARG -> "滑动"
+    else -> "未支持"
+}
+
+@Composable
+internal fun RuleActionChoices(kind: ActionKind, direction: String, onKind: (ActionKind) -> Unit, onDirection: (String) -> Unit,
+    region: Boolean = false) {
+    val actions = if (region) listOf(ActionKind.CLICK_CENTER, ActionKind.BACK)
+        else listOf(ActionKind.CLICK, ActionKind.CLICK_NODE, ActionKind.CLICK_CENTER, ActionKind.LONG_CLICK,
+        ActionKind.LONG_CLICK_NODE, ActionKind.LONG_CLICK_CENTER, ActionKind.BACK, ActionKind.SWIPE_ARG)
+    actions.chunked(3).forEach { row ->
+        Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            row.forEach { action -> ChoiceChip(ruleActionLabel(action), kind == action, { onKind(action) }, Modifier.weight(1f)) }
+        }
+    }
+    if (kind == ActionKind.SWIPE_ARG || kind == ActionKind.SWIPE_LEFT) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("up" to "上滑", "down" to "下滑", "left" to "左滑", "right" to "右滑").forEach { (key, label) ->
+                ChoiceChip(label, direction == key, { onDirection(key) }, Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+internal fun LearnedTapFields(tap: LearnedTap, enabled: Boolean, fallbackOnly: Boolean = false, onChange: (LearnedTap) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(LsSpace.listGap)) {
+        Text(if (fallbackOnly) "节点不可用时的触摸方式" else "触摸方式", color = ls.textSecondary, fontSize = 12.sp)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            TapRoute.entries.forEach { route -> ChoiceChip(route.label, tap.route == route, {
+                if (enabled) onChange(tap.copy(route = route))
+            }, Modifier.weight(1f)) }
+        }
+        OutlinedTextField(tap.millis.takeIf { it > 0 }?.toString().orEmpty(), { value ->
+            if (value.length <= 3 && value.all(Char::isDigit)) onChange(tap.copy(millis = value.toLongOrNull() ?: 0))
+        }, label = { Text("点击时长（毫秒，默认 120）") }, enabled = enabled, isError = tap.millis !in 1..499,
+            modifier = Modifier.fillMaxWidth(), singleLine = true)
+        Text(when (tap.route) {
+            TapRoute.PRIVILEGED -> if (com.sheepskip.app.priv.PrivilegedTouch.available) "特权输入已就绪，失败不补点。" else "特权输入未就绪，通道不可用时不执行。"
+            TapRoute.GESTURE -> "只发无障碍手势，需服务支持手势；自动化模式下不执行。"
+            TapRoute.AUTO -> "优先使用已就绪的特权输入，否则使用无障碍手势。"
+        }, color = ls.textSecondary, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun LearnEvidenceFields(cand: LearnCandidate, enabled: Boolean, onChange: (LearnCandidate) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(LsSpace.groupAfter)) {
+        if (cand.region != null) {
+            Text("限定页面：${cand.activity}\n次数和重置方式可在确认表单中修改；更换目标请重新选点。", color = ls.textSecondary, fontSize = 12.sp)
+        } else LearnTargetFields(cand, enabled, onChange)
+        Text("原始 ID：${cand.viewId ?: "无"}\n父控件：${cand.parentViewId ?: "无"}\n位置：${cand.bounds.joinToString()} · 同级索引 ${cand.index}", color = ls.textSecondary, fontSize = 12.sp)
+        OutlinedTextField(if (cand.matchSeconds < 0) "" else cand.matchSeconds.toString(), { onChange(cand.copy(matchSeconds = it.toLongOrNull() ?: -1)) },
+            label = { Text("仅启动后（秒，留空按分类）") }, enabled = enabled, modifier = Modifier.fillMaxWidth())
+        if (cand.region == null) OutlinedTextField(cand.maximum.toString(), { onChange(cand.copy(maximum = it.toIntOrNull() ?: 0)) }, label = { Text("最多次数（0 不限）") }, enabled = enabled, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(cand.delayMs.toString(), { onChange(cand.copy(delayMs = it.toLongOrNull() ?: 0)) }, label = { Text("动作延迟（毫秒）") }, enabled = enabled, modifier = Modifier.fillMaxWidth())
+    }
+}
+
+@Composable
+private fun LearnTargetFields(cand: LearnCandidate, enabled: Boolean, onChange: (LearnCandidate) -> Unit) {
+        OutlinedTextField(cand.text.orEmpty(), { onChange(cand.copy(text = it.ifBlank { null })) }, label = { Text("文案 text") }, enabled = enabled, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(cand.vid ?: cand.viewId.orEmpty(), { value -> onChange(cand.copy(viewId = value.ifBlank { null }, vid = value.substringAfterLast('/').ifBlank { null })) },
+            label = { Text("控件 ID / vid") }, enabled = enabled, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(cand.desc.orEmpty(), { onChange(cand.copy(desc = it.ifBlank { null })) }, label = { Text("描述 contentDescription") }, enabled = enabled, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(cand.className.orEmpty(), { onChange(cand.copy(className = it.ifBlank { null })) }, label = { Text("控件类名 name") }, enabled = enabled, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(cand.activity.orEmpty(), { onChange(cand.copy(activity = it.ifBlank { null })) }, label = { Text("限定页面 ActivityId") }, enabled = enabled, modifier = Modifier.fillMaxWidth())
+}
+
+@Composable
+internal fun SourcesPage(settings: Settings, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val c = ls
+    val scroll = androidx.compose.foundation.lazy.rememberLazyListState()
+    val updating by ForegroundUpdateChecks.updating.collectAsState()
+    val probing by ForegroundUpdateChecks.subscriptionChecking.collectAsState()
+    val idle = updating == null && !probing
+    var refresh by remember { mutableIntStateOf(0) }
+    val auxSources = remember(settings.revision.intValue, refresh, updating) {
+        settings.auxSources().filter { AuxSourceModels.canSync(it.config) }
+    }
+    var showSourceEdit by rememberSaveable { mutableStateOf(false) }
+    var checkResult by remember { mutableStateOf<String?>(null) }
+    fun validUrl(url: String) = runCatching {
+        val uri = java.net.URI(url)
+        uri.scheme in setOf("https", "http") && !uri.host.isNullOrBlank()
+    }.getOrDefault(false)
+    fun sync(key: String, remove: Boolean = false) {
+        scope.launch {
+            val result = ForegroundUpdateChecks.updateSource(context, key, remove)
+            refresh++
+            android.widget.Toast.makeText(context, result.message, android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+    var showAddSource by remember { mutableStateOf(false) }
+    var pendingDelete by remember { mutableStateOf<AuxSource?>(null) }
+
+    fun statusText(source: AuxSource): String {
+        val version = if (source.state.version > 0) " v${source.state.version}" else ""
+        return when (source.state.status) {
+            "up_to_date" -> "已是最新$version"
+            "updated" -> "已更新$version"
+            "mirrored" -> "已通过镜像更新$version"
+            "failed" -> source.state.message.lineSequence().firstOrNull()?.takeIf { it.isNotBlank() } ?: "更新失败"
+            "identity_mismatch" -> "订阅 id 不符，已拒绝"
+            else -> "暂无同步记录"
+        }
+    }
+
+    fun sourceDetails(config: AuxSourceConfig) = buildList {
+        add(if (config.builtin) "内置" else "自定义")
+        add(if (config.enabled) "已启用" else "已停用")
+        if (config.builtin && config.expectedVersion > 0) add("随包基线 v${config.expectedVersion}")
+    }.joinToString(" · ")
+
+    var editingSource by remember { mutableStateOf<AuxSourceConfig?>(null) }
+    val editing = editingSource
+    if (showAddSource || editing != null) {
+        var urlInput by remember(editing) { mutableStateOf(editing?.primaryUrl.orEmpty()) }
+        var nameInput by remember(editing) { mutableStateOf(editing?.name.orEmpty()) }
+        var inputError by remember { mutableStateOf<String?>(null) }
+        LsAlertDialog(
+            onDismissRequest = { showAddSource = false; editingSource = null },
+            title = { Text(if (editing == null) "添加订阅源" else "修改订阅源", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.textHeading) },
+            text = {
+                Column {
+                    Text("订阅源 URL", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = { urlInput = it; inputError = null },
+                        placeholder = { Text("https://…", fontSize = 12.sp) },
+                        singleLine = true,
+                        isError = inputError != null,
+                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text("名称（可选）", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = { nameInput = it },
+                        singleLine = true,
+                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
                     Text(
-                        if (pkg.isEmpty()) "未选择"
-                        else (apps.firstOrNull { it.first == pkg }?.second ?: pkg),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (pkg.isEmpty()) c.textTertiary else c.accentText,
-                        maxLines = 1
+                        inputError ?: "只保存来源配置，不联网；保存后点该来源右侧的同步图标。",
+                        fontSize = 11.sp,
+                        color = if (inputError != null) MaterialTheme.colorScheme.error else c.textTertiary
                     )
                 }
-                Spacer(Modifier.height(2.dp))
-                if (pkg.isNotEmpty()) Text(pkg, fontSize = 10.5.sp, color = c.textTertiary)
-                Spacer(Modifier.height(6.dp))
-                PkgSearchList(
-                    rows = appRows,
-                    query = appQuery,
-                    onQueryChange = { appQuery = it },
-                    placeholder = "搜索应用名或包名",
-                    listHeight = 190.dp,
-                    onPick = { appQuery = ""; pkg = it.pkg }
-                )
+            },
+            onConfirm = {
+                val url = urlInput.trim()
+                if (!validUrl(url)) {
+                    inputError = "请输入有效的 http(s) 地址"
+                } else if (editing != null) {
+                    if (!ForegroundUpdateChecks.editAuxAddress(settings, editing.key, nameInput.trim(), url)) {
+                        inputError = "正在同步、地址已被使用，或来源已不可编辑"
+                    } else {
+                        refresh++
+                        editingSource = null
+                    }
+                } else {
+                    settings.addAuxSource(AuxSourceConfig(
+                        key = "",
+                        name = nameInput.trim().ifBlank { url.substringAfterLast('/').substringBefore('?') },
+                        primaryUrl = url,
+                        mirrorUrls = emptyList(),
+                        expectedId = 0L,
+                        expectedVersion = 0,
+                        cacheFile = "",
+                        license = "",
+                        attribution = "",
+                        builtin = false,
+                        enabled = true
+                    ))
+                    showAddSource = false
+                }
+            },
+            confirmButton = { Text("保存", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.accentText) },
+            dismissButton = { Text("取消", fontSize = 13.sp, fontWeight = FontWeight.Medium) }
+        )
+    }
 
-                // ---- 分类 ----
-                Spacer(Modifier.height(12.dp))
-                Text("分类", fontSize = 12.sp, color = c.textSecondary)
-                Spacer(Modifier.height(6.dp))
-                SkipType.entries.chunked(3).forEach { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 6.dp)) {
-                        row.forEach { t ->
-                            if (t.key == typeKey) {
-                                GreenPill(t.label, small = true, onClick = {})
-                            } else {
-                                OutlinePill(t.label, small = true, onClick = { typeKey = t.key })
+    val deleting = pendingDelete
+    if (deleting != null) {
+        LsAlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除订阅源", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.textHeading) },
+            text = {
+                Text("删除「${deleting.config.name}」后将停止同步。已合并的规则和开关设置会保留，重启后仍然有效。",
+                    fontSize = 13.sp, lineHeight = 20.sp, color = c.textSecondary)
+            },
+            onConfirm = {
+                sync(deleting.config.key, remove = true)
+                pendingDelete = null
+            },
+            confirmButton = { Text("删除", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.accentText) },
+            dismissButton = { Text("取消", fontSize = 13.sp, fontWeight = FontWeight.Medium) }
+        )
+    }
+    if (showSourceEdit) {
+        var urlError by remember { mutableStateOf<String?>(null) }
+        var primaryInput by rememberSaveable { mutableStateOf(settings.subUrl) }
+        var backupInput by rememberSaveable { mutableStateOf(settings.subUrlBackup) }
+        LsAlertDialog(
+            onDismissRequest = { showSourceEdit = false },
+            title = { Text("订阅源", fontSize = 18.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    Text(
+                        "主链接",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = c.textSecondary
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedTextField(
+                        value = primaryInput,
+                        onValueChange = { primaryInput = it },
+                        singleLine = false,
+                        maxLines = 3,
+                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "备用链接（主链接访问失败时自动尝试）",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = c.textSecondary
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedTextField(
+                        value = backupInput,
+                        onValueChange = { backupInput = it },
+                        singleLine = false,
+                        maxLines = 3,
+                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        urlError ?: "备用链接可留空。保存后回到规则页检查更新。",
+                        fontSize = 11.sp,
+                        color = c.textTertiary
+                    )
+                }
+            },
+            /*
+             * 【2026-11-24 修「点文字没反应、点周围才行」】
+             *
+             * 原来这两个槽里放的是 TextButton —— 它自带 clickable，
+             * 而外层的 48dp 胶囊 Box 也有一层 clickable：
+             *   · 点到文字 → 被内层 TextButton 吃掉（它的点击区只有文字那么大）
+             *   · 点到胶囊边缘 → 落到外层 Box，但外层没拿到动作，
+             *     取消位只会关弹窗、确认位什么都不做
+             * 用户看到的就是「恢复默认点文字没反应，点文字外围却可以」。
+             *
+             * 按 LsAlertDialog 的设计（onDismissClick / onConfirm）改成纯文本，
+             * 整个胶囊绑同一个动作。
+             */
+            onDismissClick = {
+                primaryInput = Settings.DEFAULT_SUB_URL
+                backupInput = Settings.DEFAULT_SUB_URL_BACKUP
+                urlError = null
+            },
+            onConfirm = {
+                val pUrl = primaryInput.trim()
+                val bUrl = backupInput.trim()
+                if (!validUrl(pUrl) || (bUrl.isNotEmpty() && !validUrl(bUrl))) {
+                    urlError = "请检查主链接和备用链接的 http(s) 地址"
+                    return@LsAlertDialog
+                }
+                settings.subUrl = pUrl
+                settings.subUrlBackup = bUrl
+                checkResult = "订阅源已保存，返回规则页检查更新"
+                showSourceEdit = false
+            },
+            dismissButton = {
+                Text(
+                    "恢复默认",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            },
+            confirmButton = {
+                Text(
+                    "保存",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = c.accentText
+                )
+            }
+        )
+    }
+    SubpageHeader("修改订阅源", onBack, scroll) { top ->
+        LazyColumn(Modifier.fillMaxSize().navigationBarsPadding().imePadding(), state = scroll,
+            verticalArrangement = Arrangement.spacedBy(LsSpace.card),
+            contentPadding = PaddingValues(start = LsSpace.page, end = LsSpace.page, top = top + LsSpace.card, bottom = LsSpace.card)) {
+            item {
+                LSCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("主订阅源", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary, modifier = Modifier.weight(1f))
+                        GreenPill("修改", small = true, onClick = { if (idle) showSourceEdit = true })
+                    }
+                    Text(settings.subUrl, fontSize = 12.sp, color = c.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(6.dp))
+                    Text(checkResult ?: "返回规则页点「检查更新」只同步主源。备用链接仅在主链接失败时使用。",
+                        fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary)
+                }
+            }
+            item {
+                LSCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("辅助订阅源", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+                        Spacer(Modifier.weight(1f))
+                        GreenPill("添加", small = true, onClick = { if (idle) showAddSource = true })
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text("随包内置 7 个订阅源的规则，其中 4 个可按需增量更新。mrlc、AIsouler 和 Adpro 不提供一键更新。",
+                        fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary)
+                    Spacer(Modifier.height(8.dp))
+                    Text("删除订阅源只会移除更新入口，不会撤下已合并的规则。随包内置规则照常保留。",
+                        fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary)
+                    Spacer(Modifier.height(8.dp))
+                    if (auxSources.isEmpty()) {
+                        Text("暂无可更新的订阅源", fontSize = 12.sp, color = c.textSecondary)
+                    }
+                    if (auxSources.isNotEmpty()) {
+                        Column(Modifier.fillMaxWidth()) {
+                            auxSources.forEachIndexed { index, source ->
+                                if (index > 0) LSHorizontalDivider()
+                                Row(
+                                    Modifier.fillMaxWidth().padding(vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        val config = source.config
+                                        Text(config.name.ifBlank { "自定义订阅源" }, fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium, color = c.textPrimary,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(sourceDetails(config), fontSize = 12.sp, lineHeight = 17.sp, color = c.textSecondary)
+                                        val credit = listOf(config.attribution, config.license.ifBlank {
+                                            if (config.builtin) "许可待核实" else ""
+                                        }).filter { it.isNotBlank() }.joinToString(" · ")
+                                        if (credit.isNotEmpty()) Text(credit, fontSize = 11.sp, lineHeight = 16.sp, color = c.textSecondary)
+                                        val syncing = updating == config.key
+                                        val status = when {
+                                            syncing -> "同步中…"
+                                            source.state.status == "unknown" -> statusText(source)
+                                            else -> "上次同步 · ${statusText(source)}"
+                                        }
+                                        Text(status, fontSize = 11.sp, lineHeight = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                            color = if (!syncing && (source.state.status == "failed" || source.state.status == "identity_mismatch"))
+                                                MaterialTheme.colorScheme.error else c.accentText)
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(source.config.primaryUrl, fontSize = 11.sp, color = c.textTertiary,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    IconButton(enabled = idle && source.config.enabled, onClick = { sync(source.config.key) }) {
+                                        Icon(Icons.Filled.Sync, contentDescription = "同步「${source.config.name}」",
+                                            tint = if (idle) c.accentText else c.textTertiary, modifier = Modifier.size(18.dp))
+                                    }
+                                    IconButton(enabled = idle, onClick = { editingSource = source.config }) {
+                                        Icon(Icons.Filled.Edit, contentDescription = "修改「${source.config.name}」地址",
+                                            tint = c.textSecondary, modifier = Modifier.size(18.dp))
+                                    }
+                                    IconButton(enabled = idle, onClick = { pendingDelete = source }) {
+                                        Icon(Icons.Filled.Delete, contentDescription = "删除「${source.config.name}」",
+                                            tint = c.textSecondary, modifier = Modifier.size(18.dp))
+                                    }
+                                }
                             }
                         }
                     }
                 }
-
-                // ---- 匹配方式 ----
-                Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (advanced) GreenPill("选择器", small = true, onClick = {})
-                    else OutlinePill("选择器", small = true, onClick = { advanced = true })
-                    if (advanced) OutlinePill("按文案", small = true, onClick = { advanced = false })
-                    else GreenPill("按文案", small = true, onClick = {})
-                }
-                Spacer(Modifier.height(8.dp))
-                if (!advanced) {
-                    OutlinedTextField(
-                        shape = RoundedCornerShape(14.dp),
-                        /*
-                         * 描边用品牌绿（2026-11-21 用户要求「描边是发光的，而不是灰色」）：
-                         * 未聚焦时淡绿，聚焦时实绿；底色仍是卡片白。
-                         */
-                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ls.accent,
-                            unfocusedBorderColor = ls.accent.copy(alpha = 0.35f),
-                            focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            cursorColor = ls.accent
-                        ),
-                        value = text, onValueChange = { text = it }, singleLine = true,
-                        label = { Text("文案包含", fontSize = 12.sp) },
-                        placeholder = { Text("如：青少年模式", fontSize = 13.sp) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        shape = RoundedCornerShape(14.dp),
-                        /*
-                         * 描边用品牌绿（2026-11-21 用户要求「描边是发光的，而不是灰色」）：
-                         * 未聚焦时淡绿，聚焦时实绿；底色仍是卡片白。
-                         */
-                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ls.accent,
-                            unfocusedBorderColor = ls.accent.copy(alpha = 0.35f),
-                            focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            cursorColor = ls.accent
-                        ),
-                        value = vid, onValueChange = { vid = it }, singleLine = true,
-                        label = { Text("控件 ID（可选，更稳）", fontSize = 12.sp) },
-                        placeholder = { Text("如：tv_close", fontSize = 13.sp) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        shape = RoundedCornerShape(14.dp),
-                        /*
-                         * 描边用品牌绿（2026-11-21 用户要求「描边是发光的，而不是灰色」）：
-                         * 未聚焦时淡绿，聚焦时实绿；底色仍是卡片白。
-                         */
-                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ls.accent,
-                            unfocusedBorderColor = ls.accent.copy(alpha = 0.35f),
-                            focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            cursorColor = ls.accent
-                        ),
-                        value = desc, onValueChange = { desc = it }, singleLine = true,
-                        label = { Text("描述 contentDescription（可选）", fontSize = 12.sp) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                } else {
-                    OutlinedTextField(
-                        shape = RoundedCornerShape(14.dp),
-                        /*
-                         * 描边用品牌绿（2026-11-21 用户要求「描边是发光的，而不是灰色」）：
-                         * 未聚焦时淡绿，聚焦时实绿；底色仍是卡片白。
-                         */
-                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ls.accent,
-                            unfocusedBorderColor = ls.accent.copy(alpha = 0.35f),
-                            focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            cursorColor = ls.accent
-                        ),
-                        value = rawMatch, onValueChange = { rawMatch = it },
-                        label = { Text("匹配选择器 matches", fontSize = 12.sp) },
-                        placeholder = { Text("[text=\"跳过\"][clickable=true]", fontSize = 12.sp) },
-                        minLines = 2,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        shape = RoundedCornerShape(14.dp),
-                        /*
-                         * 描边用品牌绿（2026-11-21 用户要求「描边是发光的，而不是灰色」）：
-                         * 未聚焦时淡绿，聚焦时实绿；底色仍是卡片白。
-                         */
-                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ls.accent,
-                            unfocusedBorderColor = ls.accent.copy(alpha = 0.35f),
-                            focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            cursorColor = ls.accent
-                        ),
-                        value = rawExclude, onValueChange = { rawExclude = it },
-                        label = { Text("排除选择器 excludeMatches（可选）", fontSize = 12.sp) },
-                        placeholder = { Text("[text*=\"视频\"]", fontSize = 12.sp) },
-                        minLines = 1,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        shape = RoundedCornerShape(14.dp),
-                        /*
-                         * 描边用品牌绿（2026-11-21 用户要求「描边是发光的，而不是灰色」）：
-                         * 未聚焦时淡绿，聚焦时实绿；底色仍是卡片白。
-                         */
-                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ls.accent,
-                            unfocusedBorderColor = ls.accent.copy(alpha = 0.35f),
-                            focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            cursorColor = ls.accent
-                        ),
-                        value = activityIds, onValueChange = { activityIds = it },
-                        label = { Text("限定页面 ActivityId（可选，逗号分隔）", fontSize = 12.sp) },
-                        placeholder = { Text(".MainActivity", fontSize = 12.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                // ---- 动作 ----
-                Spacer(Modifier.height(12.dp))
-                Text("动作", fontSize = 12.sp, color = c.textSecondary)
-                Spacer(Modifier.height(6.dp))
-                /*
-                 * 「返回」和「左滑」都不需要点到某个节点：前者发系统返回，后者发一次滑动手势。
-                 * 所以选择器在这里的角色是**触发条件**而不是目标 ——
-                 * 比如 `[text*="会员"]` + 返回，意思就是"这个界面上一出现会员字样，就退出去"，
-                 * 对那种整块自绘、连关闭按钮都摸不到的弹窗，这比找坐标稳得多。
-                 */
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(
-                        ActionKind.CLICK to "点击",
-                        ActionKind.CLICK_CENTER to "点击中心",
-                        ActionKind.LONG_CLICK to "长按"
-                    ).forEach { (k, label) ->
-                        if (actionKind == k) GreenPill(label, small = true, onClick = {})
-                        else OutlinePill(label, small = true, onClick = { actionKind = k })
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(
-                        ActionKind.BACK to "返回",
-                        ActionKind.SWIPE_LEFT to "左滑翻页"
-                    ).forEach { (k, label) ->
-                        if (actionKind == k) GreenPill(label, small = true, onClick = {})
-                        else OutlinePill(label, small = true, onClick = { actionKind = k })
-                    }
-                }
-
-                // ---- 时机 / 次数 / 延迟 ----
-                Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        shape = RoundedCornerShape(14.dp),
-                        /*
-                         * 描边用品牌绿（2026-11-21 用户要求「描边是发光的，而不是灰色」）：
-                         * 未聚焦时淡绿，聚焦时实绿；底色仍是卡片白。
-                         */
-                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ls.accent,
-                            unfocusedBorderColor = ls.accent.copy(alpha = 0.35f),
-                            focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            cursorColor = ls.accent
-                        ),
-                        value = matchSec, onValueChange = { matchSec = it.filter { ch -> ch.isDigit() } },
-                        label = { Text("仅启动后(秒)", fontSize = 11.sp) },
-                        placeholder = { Text("不限", fontSize = 12.sp) },
-                        singleLine = true, modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        shape = RoundedCornerShape(14.dp),
-                        /*
-                         * 描边用品牌绿（2026-11-21 用户要求「描边是发光的，而不是灰色」）：
-                         * 未聚焦时淡绿，聚焦时实绿；底色仍是卡片白。
-                         */
-                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ls.accent,
-                            unfocusedBorderColor = ls.accent.copy(alpha = 0.35f),
-                            focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            cursorColor = ls.accent
-                        ),
-                        value = maxTimes, onValueChange = { maxTimes = it.filter { ch -> ch.isDigit() } },
-                        label = { Text("最多次数", fontSize = 11.sp) },
-                        placeholder = { Text("不限", fontSize = 12.sp) },
-                        singleLine = true, modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        shape = RoundedCornerShape(14.dp),
-                        /*
-                         * 描边用品牌绿（2026-11-21 用户要求「描边是发光的，而不是灰色」）：
-                         * 未聚焦时淡绿，聚焦时实绿；底色仍是卡片白。
-                         */
-                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ls.accent,
-                            unfocusedBorderColor = ls.accent.copy(alpha = 0.35f),
-                            focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                            cursorColor = ls.accent
-                        ),
-                        value = delayMs, onValueChange = { delayMs = it.filter { ch -> ch.isDigit() } },
-                        label = { Text("延迟(ms)", fontSize = 11.sp) },
-                        placeholder = { Text("0", fontSize = 12.sp) },
-                        singleLine = true, modifier = Modifier.weight(1f)
-                    )
-                }
-
-                // ---- 预览 ----
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    if (generated.isBlank()) "选择器预览：（还没填）"
-                    else "选择器预览：" + generated + if (matchOk) "" else "  ← 语法有误",
-                    fontSize = 11.sp,
-                    color = if (matchOk) c.textTertiary else Color(0xFFD9534F)
-                )
             }
-        },
-        confirmButton = {
-            TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), 
-                enabled = canSave,
-                onClick = {
-                    val acts = activityIds.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
-                    val cat = when (typeKey) {
-                        SkipType.SPLASH.key -> RuleCategory.SPLASH
-                        SkipType.LOCAL_AD.key, SkipType.SEGMENT_AD.key,
-                        SkipType.FEATURE.key, SkipType.OTHER.key -> RuleCategory.INAPP
-                        else -> RuleCategory.POPUP
-                    }
-                    onSave(
-                        Rule(
-                            id = "user:${pkg}:${System.currentTimeMillis()}",
-                            source = RuleSource.USER,
-                            category = cat,
-                            pkg = pkg,
-                            matchSelector = generated,
-                            excludeSelector = excludeTrim.ifEmpty { null },
-                            activityIds = acts.ifEmpty { null },
-                            skipType = typeKey,
-                            matchTimeMs = (matchSec.toLongOrNull() ?: 0L) * 1000,
-                            actionMax = maxTimes.toIntOrNull() ?: 0,
-                            actionDelayMs = delayMs.toLongOrNull() ?: 0L,
-                            actionKind = actionKind,
-                            appName = apps.firstOrNull { it.first == pkg }?.second ?: pkg,
-                            note = "手动添加"
-                        )
-                    )
-                }
-            ) { Text("保存", color = if (canSave) c.accentText else c.textTertiary) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消", color = c.textSecondary) } }
-    )
+        }
+    }
 }

@@ -16,6 +16,45 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GkdNativeDiagnosticsTest {
+    @Test fun timedOutReadCapturesObservedThreadWithoutChangingReadResultOrRetrying() {
+        val diagnostic = MatchDiagnostics()
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val observed = Thread({
+            started.countDown()
+            release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        }, "host-main-fixture")
+        val reader = li.gkd.app.matching.query.MatchNodeReader(diagnostic, observed)
+        observed.start()
+        try {
+            assertTrue(started.await(1, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(7, reader.read { 7 })
+            val session = diagnostic.start(MatchTimingPolicy())
+            val calls = java.util.concurrent.atomic.AtomicInteger()
+            try {
+                reader.read(timeoutMillis = 20) {
+                    calls.incrementAndGet()
+                    release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                fail("Expected a read timeout")
+            } catch (error: li.gkd.app.matching.query.MatchNodeReadUnavailable) {
+                assertEquals(li.gkd.app.matching.query.MatchNodeReadFailure.Timeout, error.reason)
+            }
+            val pressure = diagnostic.export(session.id).boundaryEvents.mapNotNull { it.nodePressure }.single()
+            val executor = requireNotNull(pressure.executor)
+            assertEquals(1, calls.get())
+            assertEquals(1, executor.activeCount)
+            assertEquals(0, executor.queueSize)
+            val main = executor.threads.single { it.name == "host-main-fixture" }
+            assertTrue(main.alive)
+            assertTrue(main.stackTrace.any { it.contains("CountDownLatch.await") })
+        } finally {
+            release.countDown()
+            reader.close()
+            observed.join(1_000)
+        }
+    }
+
     @Test fun routeUsesObservedReadsAndKeepsActionsDistinct() {
         val route = GkdQueryRoute()
         assertEquals("节点匹配 · 返回", route.description("back"))

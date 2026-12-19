@@ -7,23 +7,28 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlin.math.roundToInt
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.QueryStats
+import androidx.compose.material.icons.filled.Today
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Settings
@@ -75,14 +80,16 @@ fun HomePage(
      * Haze 的「谁抓谁」是按 state 对应的，各页面自己建一个就抓不到别处的内容。
      */
     hazeState: dev.chrisbanes.haze.HazeState,
-    modifier: Modifier = Modifier
+    homeScroll: ScrollState,
+    modifier: Modifier = Modifier,
+    onOpenFaq: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val c = ls
     // 系统授权与服务连接分开检查，首帧不做跨进程查询。
     var authorized by remember { mutableStateOf<Boolean?>(null) }
     var serviceBound by remember { mutableStateOf(SkipService.instance != null) }
-    val automation by com.sheepskip.app.priv.AutomationRuntime.status.collectAsState()
+    val automation by com.sheepskip.app.priv.AutomationRuntime.status.collectAsStateWithLifecycle()
     val automationMode = com.sheepskip.app.priv.AutomationRuntime.isSelected(context)
     val serviceOn = if (automationMode) automation.connected else authorized == true && serviceBound
     var authorizationPending by remember { mutableStateOf(false) }
@@ -90,13 +97,12 @@ fun HomePage(
     var batteryOk by remember { mutableStateOf<Boolean?>(null) }
     var permDialogDismissed by rememberSaveable { mutableStateOf(false) }
     var showPermDialog by remember { mutableStateOf(false) }
-    val todayCount by AppState.todayCount.collectAsState()
-    val monthCount by AppState.monthCount.collectAsState()
-    val totalCount by AppState.totalCount.collectAsState()
-    val ruleCount by AppState.ruleCount.collectAsState()
-    val coveredApps by AppState.coveredApps.collectAsState()
+    val todayCount by AppState.todayCount.collectAsStateWithLifecycle()
+    val monthCount by AppState.monthCount.collectAsStateWithLifecycle()
+    val totalCount by AppState.totalCount.collectAsStateWithLifecycle()
+    val inventory by AppState.ruleInventory.collectAsStateWithLifecycle()
     val metricProgress = remember { Animatable(0f) }
-    val rulesLoaded by AppState.rulesLoaded.collectAsState()
+    val rulesLoaded by AppState.rulesLoaded.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(lifecycleOwner, rulesLoaded) {
         if (!rulesLoaded) return@LaunchedEffect
@@ -114,9 +120,9 @@ fun HomePage(
      * 统计口径是「近 300 条记录里跳得最多的三个应用」—— 不是全量历史，
      * 卡片副标题已写明「按跳过记录统计」，不夸大。
      */
-    val records by AppState.records.collectAsState()
-    val learnedRules by AppState.learnedRules.collectAsState()
-    val userRules by AppState.userRules.collectAsState()
+    val records by AppState.records.collectAsStateWithLifecycle()
+    val learnedRules by AppState.learnedRules.collectAsStateWithLifecycle()
+    val userRules by AppState.userRules.collectAsStateWithLifecycle()
     val repo = (context.applicationContext as? com.sheepskip.app.SkipApp)?.repo
     /*
      * 排行榜数据源（订阅数据卡用前 3，最近跳过卡用前 10）。
@@ -152,15 +158,16 @@ fun HomePage(
     // 2026-12-05：总开关与系统无障碍联动；主动停用优先于所有恢复入口。
     val silent = remember(rev) { settings.silentMode }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            val (enabled, exempt) = withContext(Dispatchers.IO) {
-                A11yRestore.isMainAuthorized(context) to isBatteryWhitelisted(context)
+    LaunchedEffect(lifecycleOwner, context) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            AppState.accessibilityChanges.collect {
+                val (enabled, exempt) = withContext(Dispatchers.IO) {
+                    A11yRestore.isMainAuthorized(context) to isBatteryWhitelisted(context)
+                }
+                authorized = enabled
+                serviceBound = SkipService.instance != null
+                batteryOk = exempt
             }
-            authorized = enabled
-            serviceBound = SkipService.instance != null
-            batteryOk = exempt
-            delay(1500)
         }
     }
 
@@ -212,11 +219,13 @@ fun HomePage(
      *
      * 现在它浮在底部导航**上方**（留出胶囊高度），导航始终可点。
      */
+    var permissionHeight by remember { mutableStateOf(0.dp) }
+    val density = androidx.compose.ui.platform.LocalDensity.current
     Box(modifier.fillMaxSize()) {
     Column(
         modifier = modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(homeScroll)
             .padding(horizontal = 16.dp)
     ) {
         /*
@@ -224,37 +233,17 @@ fun HomePage(
          * 之前是自写的一套 Row —— 顶部留白 12dp（别页 8dp）、字距也不同，
          * 5 个页面并排切会看到标题在轻微跳动。现在字号 27sp / 位置 / 留白全一致。
          */
-        PageHeader("羊跳跳", "开屏广告，一跳即走")
-
-        /*
-         * 标题区与守护卡之间（2026-11-20 用户要求「至少 25px」）。
-         * 原来这里**没有间距**，副标题直接贴着绿卡上缘 —— 挤的主因。
-         * 10dp ≈ 35px @560dpi。
-         */
-        Spacer(Modifier.height(LsSpace.card))
+        PageHeader("开屏广告，一跳即走")
 
         /*
          * 守护中大卡（第一排，2026-11-20 用户定板：守护状态放最前）。
          *
          * 关闭联动系统服务；开启失败进入系统授权页，实际连接后显示运行。
          */
-        GreenGradientCard {
+        GreenGradientCard(lightStrength = .50f) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier
-                        .size(42.dp)
-                        .clip(RoundedCornerShape(21.dp))
-                        .background(c.heroIconBg),
-                    contentAlignment = Alignment.Center
-                ) {
-                    // 应用自己的头像比通用符号更像「羊跳跳在守着」（放大一档裁掉留白）
-                    Image(
-                        painter = painterResource(R.drawable.ic_sheep),
-                        contentDescription = null,
-                        modifier = Modifier.size(54.dp)
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
+                SheepMascot(size = 60.dp)
+                Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         when {
@@ -266,9 +255,9 @@ fun HomePage(
                             silent -> "已暂停"
                             else -> "守护中"
                         },
-                        fontSize = 21.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = c.heroCardTitle
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
@@ -283,7 +272,7 @@ fun HomePage(
                         },
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp,
-                        color = Color.White.copy(alpha = 0.88f)
+                        color = c.heroCardMuted
                     )
                 }
                 Spacer(Modifier.width(10.dp))
@@ -347,16 +336,16 @@ fun HomePage(
          * 两张方形卡增高到与统计卡同高，文字样式与「今日跳过」一致）。
          */
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            SubMetric("支持应用", "${metric(coveredApps)}", "个", Modifier.weight(1f))
-            SubMetric("生效规则", "${metric(ruleCount)}", "条", Modifier.weight(1f))
+            SubMetric("覆盖应用", metric(inventory.byApp.size).toString(), "个", Modifier.weight(1f), Icons.Filled.Apps)
+            SubMetric("规则总数", metric(inventory.total).toString(), "条", Modifier.weight(1f), Icons.Filled.Bolt)
         }
 
         Spacer(Modifier.height(LsSpace.card))
 
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            StatTile("今日跳过", metric(todayCount), Modifier.weight(1f))
-            StatTile("本月已跳", monthCount.takeIf { it > 0 }?.let { metric(it) }, Modifier.weight(1f))
-            StatTile("累计已跳", metric(totalCount), Modifier.weight(1f))
+            StatTile("今日跳过", metric(todayCount), Modifier.weight(1f), Icons.Filled.Today)
+            StatTile("本月已跳", monthCount.takeIf { it > 0 }?.let { metric(it) }, Modifier.weight(1f), Icons.Filled.CalendarMonth)
+            StatTile("累计已跳", metric(totalCount), Modifier.weight(1f), Icons.Filled.QueryStats)
         }
 
         Spacer(Modifier.height(LsSpace.card))
@@ -513,13 +502,18 @@ fun HomePage(
         }
         Spacer(Modifier.height(LsSpace.card))
 
-        // 底部导航是覆盖层, 留出胶囊高度, 免得最后一张卡片被压住
+        // 有权限提示时，最后一行也能完整滚到提示卡上方。
+        if (showPermDialog && missingPerms.isNotEmpty()) Spacer(Modifier.height(permissionHeight))
         Spacer(Modifier.height(LsSpace.navClearance))
     }
 
     // 扫描节奏微调弹窗已移除：扫描间隔 / 扫描窗口 / 节点上限统一固定，
     // 不再暴露给用户，也不再允许修改。
 
+    androidx.activity.compose.BackHandler(enabled = showPermDialog && missingPerms.isNotEmpty()) {
+        showPermDialog = false
+        permDialogDismissed = true
+    }
     if (showPermDialog && missingPerms.isNotEmpty()) {
         Surface(
             modifier = Modifier
@@ -527,7 +521,8 @@ fun HomePage(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
                 /* 底部导航是浮岛，给它让出高度，面板不能压住导航 */
-                .padding(bottom = 124.dp),
+                .padding(bottom = LsSpace.navClearance)
+                .onSizeChanged { permissionHeight = with(density) { it.height.toDp() } },
             shape = RoundedCornerShape(18.dp),
             color = c.card,
             border = BorderStroke(1.dp, c.accent.copy(alpha = 0.35f)),
@@ -542,9 +537,11 @@ fun HomePage(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "还差这些设置：" +
-                        missingPerms.joinToString("") { "\n\u00b7 $it" } +
-                        "\n\n返回后，状态会自动更新。",
+                    "请确保如下权限完整\n" +
+                        "1、解除权限限制\n" +
+                        "2、完全允许后台和自启动\n" +
+                        "3、开启羊跳跳无障碍服务\n" +
+                        "详细使用说明，可前往常见问题自查",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = c.textSecondary
@@ -555,7 +552,7 @@ fun HomePage(
                  * C17 样式」）。原来是两个贴右的 Material TextButton，和弹窗、
                  * 设置页那一套胶囊完全不搭。
                  * 现在按 LsAlertDialog 的规格：等宽、48dp 高、全圆角，
-                 * 左「稍后」用中性灰底，右「去设置」用品牌绿浅底。
+                 * 左「前往常见问题」用中性灰底，右「开启无障碍」用品牌绿浅底。
                  */
                 Row(
                     Modifier.fillMaxWidth(),
@@ -566,14 +563,15 @@ fun HomePage(
                             .weight(1f)
                             .height(48.dp)
                             .clip(RoundedCornerShape(50))
-                            .background(c.neutralPillBg)
+                            .background(c.choicePillBg)
                             .clickable {
                                 showPermDialog = false
                                 permDialogDismissed = true
+                                onOpenFaq()
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("稍后", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
+                        Text("前往常见问题", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.choicePillText)
                     }
                     Box(
                         Modifier
@@ -583,15 +581,12 @@ fun HomePage(
                             .background(c.accent.copy(alpha = 0.14f))
                             .clickable {
                                 showPermDialog = false
-                                when {
-                                    authorized == false && !silent -> openAccessibilitySettings(context)
-                                    batteryOk == false -> requestBatteryWhitelist(context)
-                                    else -> Unit
-                                }
+                                permDialogDismissed = true
+                                openAccessibilitySettings(context)
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text("去设置", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.accentText)
+                        Text("开启无障碍", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.accentText)
                     }
                 }
             }
@@ -649,7 +644,7 @@ internal fun ToastTextDialog(settings: Settings, onDismiss: () -> Unit, onSaved:
                 onDismiss()
             }) { Text("保存", color = c.accentText) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("算了", color = c.textSecondary) } }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("算了", color = c.choicePillText) } }
     )
 }
 

@@ -47,7 +47,6 @@ import com.sheepskip.app.ui.theme.ls
  */
 @Composable
 fun FaqPage(onBack: () -> Unit, modifier: Modifier = Modifier) {
-    val c = ls
     /*
      * 系统返回键 / 返回手势：先关掉本页，回到「关于我」。
      *
@@ -61,18 +60,13 @@ fun FaqPage(onBack: () -> Unit, modifier: Modifier = Modifier) {
      */
     var open by remember { mutableStateOf(setOf("first-restrict", "first-installer")) }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(c.background)
-    ) {
-        SubpageHeader("常见问题", onBack = onBack)
-
+    val scroll = rememberScrollState()
+    SubpageHeader("常见问题", onBack, scroll, modifier) { top ->
         Column(
             Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
+                .fillMaxSize()
+                .verticalScroll(scroll)
+                .padding(top = top)
                 .padding(horizontal = LsSpace.page)
         ) {
             SubpageIntro(
@@ -90,9 +84,10 @@ fun FaqPage(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 open, { open = it }
             )
             FaqItem(
-                "first-installer", "从可信渠道安装或更新",
-                "请从可信发布渠道获取 APK，按系统安装提示操作。安装或覆盖更新成功不代表无障碍已开启；" +
-                    "是否开启请在系统的无障碍设置中确认。",
+                "first-installer", "点击无障碍没反应",
+                "部分系统可能出现「不提示受限制的设置，无障碍按钮能点，但就是开不起来」，这种情况一般是羊跳跳没有使用官方内置的" +
+                    "软件安装器安装，默认会被系统黑名单，无法使用。因此，建议从系统文件管理器打开羊跳跳，调用系统安装程序，" +
+                    "重新覆盖安装即可解决。",
                 open, { open = it }
             )
 
@@ -119,7 +114,9 @@ fun FaqPage(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     "中文系统下开发者选项也会显示「禁用系统优化」。\n" +
                     "开启后再执行第二、三条命令。授权成功后可以再次关闭「禁用系统优化」，" +
                     "关掉之后已经授予的权限不会失效。\n" +
-                    "后面两条是授权：解除本应用的受限设置、写入系统设置。\n\n" +
+                    "第二、三条是授权：解除本应用的受限设置、写入系统设置。\n" +
+                    "第四条是 ColorOS 包名豁免名单：自动读取原名单，仅在缺少时追加羊跳跳并回读确认，" +
+                    "不改其它包，无需填写原值。也可在「特权服务 → 一键配置」直接执行。\n\n" +
                     "电池优化白名单、自启动、允许后台运行这三项在系统设置里手动打开即可，不需要命令。\n\n" +
                     "完成授权之后，保活能力达到最强，无障碍服务被系统关掉时能自己写回去，" +
                     "「检测到羊跳跳获取无障碍权限」的提醒页也不会再出现。",
@@ -127,7 +124,8 @@ fun FaqPage(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 code = listOf(
                     "adb shell settings put secure system_opt_enable 1",
                     "adb shell appops set com.sheepskip.app ACCESS_RESTRICTED_SETTINGS allow",
-                    "adb shell pm grant com.sheepskip.app android.permission.WRITE_SECURE_SETTINGS"
+                    "adb shell pm grant com.sheepskip.app android.permission.WRITE_SECURE_SETTINGS",
+                    "adb shell '${com.sheepskip.app.priv.BrandSetup.EXEMPT_PACKAGE}'"
                 )
             )
             FaqItem(
@@ -256,6 +254,12 @@ fun FaqPage(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 "skip-4", "记录页能看到跳过了，但广告还在",
                 "那是「点了但没点中」：广告 SDK 只认真实触摸，规则命中后界面没变，引擎会继续等下一次，" +
                     "不会重复点同一处。",
+                open, { open = it }
+            )
+            FaqItem(
+                "skip-root-hide", "ROOT用户无法开启羊跳跳或无法跳广告",
+                "有ROOT并且有应用隐藏，会导致羊跳跳无法使用无障碍服务，必须取消隐藏。同理，无法跳过广告时，" +
+                    "也要检查一下是不是隐藏了带广告的应用，羊跳跳看不到被隐藏的应用，所以也要取消隐藏才可以正常跳广告。",
                 open, { open = it }
             )
 

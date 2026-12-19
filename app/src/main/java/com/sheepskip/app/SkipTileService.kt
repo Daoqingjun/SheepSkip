@@ -1,19 +1,13 @@
 package com.sheepskip.app
 
+import android.app.PendingIntent
+import android.content.Intent
 import android.graphics.drawable.Icon
+import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 
-/**
- * 通知栏快捷磁贴。
- *
- * GKD 也有这个（`GkdTileService`）。它的价值在于：**系统把无障碍关掉之后，
- * 用户拉下通知栏点一下就能恢复**，不用进应用、不用找设置。
- *
- * 2026-11-06 的现实是：软重启后应用进程根本没有被拉起（自启动已允许、但系统
- * 依然不发广播），所以「自动恢复」这条路上限就到这儿了。磁贴是成本最低、
- * 最可靠的那一脚。
- */
+/** 快捷磁贴仅显示服务状态，点击打开应用，不切换服务。 */
 class SkipTileService : TileService() {
 
     override fun onStartListening() {
@@ -21,43 +15,37 @@ class SkipTileService : TileService() {
         refreshTile()
     }
 
+    private fun openIntent() = Intent(this, MainActivity::class.java)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+
+    private fun openAction() = PendingIntent.getActivity(this, 0, openIntent(), PendingIntent.FLAG_IMMUTABLE)
+
     override fun onClick() {
         super.onClick()
-        if (if (com.sheepskip.app.priv.AutomationRuntime.isSelected(this))
-                com.sheepskip.app.priv.AutomationRuntime.active else A11yRestore.isMainAuthorized(this)) {
-            // 关掉自己：从无障碍列表里摘出去
-            A11yRestore.disableByUserAsync(this) { ok ->
-                run {
-                    android.widget.Toast.makeText(
-                        this,
-                        if (ok) "羊跳跳已关闭" else "关闭需要系统设置权限",
-                        android.widget.Toast.LENGTH_SHORT
-                    ).show()
-                    refreshTile()
-                }
-            }
+        // 兼容仍回调 onClick 的系统；不修改任何授权或守护状态。
+        if (Build.VERSION.SDK_INT >= 34) {
+            startActivityAndCollapse(openAction())
         } else {
-            A11yRestore.enableByUserAsync(this) { ok ->
-                android.widget.Toast.makeText(
-                    this,
-                    if (ok) "无障碍已开启，等待系统连接" else "开启失败：请在系统设置中开启",
-                    android.widget.Toast.LENGTH_SHORT
-                ).show()
-                refreshTile()
-            }
+            @Suppress("DEPRECATION")
+            startActivityAndCollapse(openIntent())
         }
     }
 
     private fun refreshTile() {
         try {
             val t = qsTile ?: return
+            // Android 14+ 由系统直接启动 Activity，不依赖服务回调。与系统无障碍开关区分。
+            if (Build.VERSION.SDK_INT >= 34) t.setActivityLaunchForClick(openAction())
+            t.label = "打开羊跳跳"
+            t.contentDescription = t.label
             val on = if (com.sheepskip.app.priv.AutomationRuntime.isSelected(this))
                 com.sheepskip.app.priv.AutomationRuntime.active else A11yRestore.isMainAuthorized(this)
             t.state = if (on) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-            t.label = "羊跳跳"
-            t.icon = Icon.createWithResource(this, R.drawable.ic_sheep)
+            if (Build.VERSION.SDK_INT >= 29) t.subtitle = null
+            t.icon = Icon.createWithResource(this, R.drawable.ic_sheep_tile)
             t.updateTile()
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            android.util.Log.w("SheepSkip", "Tile refresh failed: ${error.javaClass.simpleName}")
         }
     }
 }

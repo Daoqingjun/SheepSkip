@@ -117,7 +117,7 @@ class RuleBackup(private val context: Context) {
             val result = LttNativeImport.parse(text, knownPackages)
             val models = GkdRuleDocument.load(result.document).models.distinctBy { it.pkg to it.id }
             return Parsed(emptyList(), models, result.document.toString(), null, emptySet(), emptySet(),
-                formatVersion = FILE_VERSION, issues = result.issues, notices = result.notices)
+                formatVersion = FILE_VERSION, sourceLabel = "李跳跳规则库", issues = result.issues, notices = result.notices)
         }
         val direct = GkdRuleDocument.isNative(json)
         val root = if (direct) JSONObject() else JSONObject(json.toString())
@@ -148,7 +148,8 @@ class RuleBackup(private val context: Context) {
             disabledTypes = disabledTypes,
             enabledTypes = enabledTypes,
             exportedAt = root.optLong("exportedAt", 0L),
-            formatVersion = root.optInt("formatVersion", 1)
+            formatVersion = root.optInt("formatVersion", 1),
+            sourceLabel = if (direct) "GKD 规则库" else "羊跳跳备份"
         )
     }
 
@@ -163,6 +164,7 @@ class RuleBackup(private val context: Context) {
         val enabledTypes: Set<String> = emptySet(),
         val exportedAt: Long = 0L,
         val formatVersion: Int,
+        val sourceLabel: String,
         val issues: List<String> = emptyList(),
         val notices: List<String> = emptyList(),
     )

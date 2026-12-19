@@ -1,6 +1,5 @@
 package com.sheepskip.app.ui.pages
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -17,11 +16,11 @@ import com.sheepskip.app.ui.theme.ls
 
 @Composable
 internal fun ReleaseNotesPage(onBack: () -> Unit) {
-    Column(Modifier.fillMaxSize().background(ls.background)) {
-        SubpageHeader("更新日志", onBack = onBack)
+    val scroll = androidx.compose.foundation.lazy.rememberLazyListState()
+    SubpageHeader("更新日志", onBack, scroll) { top ->
         LazyColumn(
-            Modifier.fillMaxWidth().weight(1f).navigationBarsPadding(),
-            contentPadding = PaddingValues(start = LsSpace.page, end = LsSpace.page, bottom = LsSpace.card),
+            Modifier.fillMaxSize().navigationBarsPadding(), state = scroll,
+            contentPadding = PaddingValues(top = top, start = LsSpace.page, end = LsSpace.page, bottom = LsSpace.card),
             verticalArrangement = Arrangement.spacedBy(LsSpace.card)
         ) {
             item { SubpageIntro("本次更新与历次发布原文，按版本从新到旧排列。") }

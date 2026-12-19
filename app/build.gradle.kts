@@ -42,7 +42,7 @@ android {
          * 2026-11-06 反馈的「另一台手机默认类型全开」，排查时第一件要确认的就是版本，
          * 结果两台机器显示的都是 v1.0。
          *
-         * versionName = 2.0.YYMMDD.流水号：日期用构建当天，流水号在同月递增、换月重置。
+         * versionName = 大版本.中版本.小版本（如 2.5.121），不再包含日期。
          * versionCode = yyyymmddNN：独立的当日序号，必须大于已交付版本。
          *
          * 2.0 线：versionCode 跳到 2026111901（必须 > 现网 2026111837，否则覆盖安装
@@ -50,8 +50,18 @@ android {
          * 「装的是 1.x 还是 2.0」—— 2026-11-06 那次两台机器都显示 v1.0 的排查
          * 就是版本号分不清导致的。
          */
-        versionCode = 2026121204
-        versionName = "2.5.261212.108"
+        // 末位号跨月、跨中版本连续递增，仅升级大版本时从 1 开始。
+        versionCode = 2026121911
+        versionName = "2.6.167"
+        // 用户确认的待发布原文可先内置，不改写仍在线上的版本清单。
+        buildConfigField("String", "BUNDLED_RELEASE_NOTES", groovy.json.JsonOutput.toJson(
+            rootProject.file("update/sheepskip-next-notes.txt").readText().trim()))
+        // 仅填写平台给本包名/签名审批的值；缺失时停止厂商岛派发，不伪装业务。
+        val xiaomiFocusAppId = providers.gradleProperty("SHEEPSKIP_XIAOMI_FOCUS_APP_ID").orElse("").get().trim()
+        val vivoAtomicScene = providers.gradleProperty("SHEEPSKIP_VIVO_ATOMIC_SCENE").orElse("").get().trim()
+        buildConfigField("String", "XIAOMI_FOCUS_APP_ID", groovy.json.JsonOutput.toJson(xiaomiFocusAppId))
+        resValue("string", "xiaomi_focus_app_id", xiaomiFocusAppId)
+        buildConfigField("String", "VIVO_ATOMIC_SCENE", groovy.json.JsonOutput.toJson(vivoAtomicScene))
         buildConfigField("String", "PUBLISHED_VERSION_NAME", publishedString("versionName"))
         buildConfigField("long", "PUBLISHED_VERSION_CODE", "${requireNotNull(publishedUpdate["versionCode"] as? Number).toLong()}L")
         buildConfigField("String", "PUBLISHED_RELEASE_NOTES", publishedString("notes"))
@@ -128,6 +138,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        resValues = true
     }
 }
 
@@ -361,5 +372,6 @@ tasks.named("preBuild").configure { dependsOn(builtinRuleVersionCheck) }
 // 日志只在测试中读取；内容变化也必须使一致性测试失效重跑。
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     inputs.files(rootProject.file("update/sheepskip_update.json"),
-        rootProject.file("update/sheepskip-changelog.txt"))
+        rootProject.file("update/sheepskip-changelog.txt"),
+        rootProject.file("update/sheepskip-next-notes.txt"))
 }

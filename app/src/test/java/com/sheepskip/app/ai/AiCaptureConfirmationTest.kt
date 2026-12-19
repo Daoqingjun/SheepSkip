@@ -17,6 +17,22 @@ class AiCaptureConfirmationTest {
     private fun snapshot() = captureAiNodes("app.test", "app.test.Main", Node("root", listOf(Node("跳过"))), { true })
     private fun baseline() = GkdRuleDocument.parse("""{id:-2,name:'local',version:1,customRoot:42,apps:[{id:'app.test',enable:false,customApp:99,groups:[{key:0,name:'old',enable:false,rules:[{matches:'[text="old"]'}]}]}]}""").toString()
 
+    @Test fun webViewControlsBeyondThirtyAncestorsRemainReadableWithinBudget() {
+        val target = Node("不感兴趣")
+        var root = target
+        repeat(42) { root = Node("wrapper", listOf(root)) }
+        val captured = captureAiNodes("com.tencent.mm", "com.tencent.mm.WebView", root, { true })
+        assertTrue(captured.complete)
+        assertEquals(43, captured.nodes.size)
+        assertEquals("不感兴趣", captured.nodes.last().attr.getValue("text").jsonPrimitive.content)
+        assertEquals(1, target.released)
+        var over = Node("deep-target")
+        repeat(80) { over = Node("wrapper", listOf(over)) }
+        val bounded = captureAiNodes("com.tencent.mm", null, over, { true })
+        assertFalse(bounded.complete)
+        assertEquals(65, bounded.nodes.size)
+    }
+
     @Test fun captureKeepsOriginalIndicesAndReleasesEveryHandle() {
         val child = Node("跳过")
         val root = Node("root", listOf(null, child))
@@ -33,6 +49,76 @@ class AiCaptureConfirmationTest {
         val root = Node("root", listOf(child))
         assertThrows(IllegalArgumentException::class.java) { captureAiNodes("app.test", null, root, { true }) }
         assertEquals(1, root.released); assertEquals(1, child.released)
+    }
+
+    @Test fun searchExceptionRequiresOrdinaryTextAndAnEmptyOrVerifiedHint() {
+        val text = android.text.InputType.TYPE_CLASS_TEXT
+        assertTrue(emptySearchInput(text, false, "搜索") { null })
+        assertTrue(emptySearchInput(text, true, "搜索") { "搜索" })
+        assertFalse(emptySearchInput(text, false, "搜索") { "搜索" })
+        assertFalse(emptySearchInput(text, true, "搜索") { "已输入" })
+        assertFalse(emptySearchInput(text, true, null) { "已输入" })
+        for (variation in listOf(android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) {
+            assertFalse(emptySearchInput(text or variation, false, "搜索") { error("must not read password") })
+        }
+        val numericPassword = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        assertFalse(emptySearchInput(numericPassword, false, "搜索") { error("must not read password") })
+    }
+
+    @Test fun onlyExplicitLearningMayMaskAnEmptySearchLeafAndNeverReadItsAttributes() {
+        var releases = 0
+        val search = object : AiCaptureNode {
+            override val childCount = 0
+            override val sensitive = true
+            override fun emptySearchBounds() = buildJsonObject {
+                put("left", 5); put("top", 10); put("right", 35); put("bottom", 20)
+                put("width", 30); put("height", 10)
+                put("text", "discard"); put("desc", "discard")
+            }
+            override fun attributes(index: Int, depth: Int): JsonObject = error("must not read search content")
+            override fun child(index: Int): AiCaptureNode? = null
+            override fun release() { releases++ }
+        }
+        val button = Node("关闭")
+        val root = object : AiCaptureNode by Node("root") {
+            override val childCount = 2
+            override fun child(index: Int) = if (index == 0) search else button
+        }
+        assertThrows(IllegalArgumentException::class.java) { captureAiNodes("app.test", null, root, { true }) }
+        val result = captureAiNodes("app.test", null, root, { true }, maskEmptySearch = true)
+        assertTrue(result.complete)
+        assertEquals(2, releases)
+        assertFalse(result.nodes[1].attr.containsKey("text"))
+        assertFalse(result.nodes[1].attr.containsKey("desc"))
+        assertEquals(JsonPrimitive(true), result.nodes[1].attr["editable"])
+        assertEquals(JsonPrimitive(1), result.nodes[2].attr["index"])
+        assertEquals(JsonPrimitive("关闭"), result.nodes[2].attr["text"])
+        assertThrows(IllegalArgumentException::class.java) {
+            captureAiNodes("app.test", null, Node("private", sensitive = true), { true }, maskEmptySearch = true)
+        }
+    }
+
+    @Test fun explicitMaskNeverReadsSensitiveAttributesChildCountOrSubtree() {
+        var released = 0
+        val sensitive = object : AiCaptureNode {
+            override val sensitive = true
+            override val childCount: Int get() = error("must not read sensitive child count")
+            override fun attributes(index: Int, depth: Int): JsonObject = error("must not read sensitive attributes")
+            override fun child(index: Int): AiCaptureNode = error("must not traverse sensitive subtree")
+            override fun maskedBounds() = buildJsonObject {
+                put("left",0); put("top",0); put("right",100); put("bottom",50)
+                put("width",100); put("height",50)
+            }
+            override fun release() { released++ }
+        }
+        val result = captureAiNodes("app.bank",null,sensitive,{ true },maskSensitive=true)
+        assertEquals(1,released)
+        assertTrue(result.complete)
+        assertEquals(1,result.nodes.size)
+        assertFalse(result.nodes.single().attr.containsKey("text"))
+        assertEquals(JsonPrimitive(0),result.nodes.single().attr["childCount"])
+        assertEquals(JsonPrimitive(true),result.nodes.single().attr["editable"])
     }
 
     @Test fun cancellationAndDeadlineReleaseRoot() {

@@ -6,6 +6,36 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GkdRuleDocumentTest {
+    @Test fun manualCreationUsesTheSameNativeEditorAndCategoryMetadata() {
+        val original=GkdRuleDocument.newManualRule("app.test","App",1234L)
+        val initial=GkdRuleDocument.customEdit(original)
+        val selector=GkdRuleDocument.manualSelector("知道了","app.test:id/close","关闭","android.widget.Button")
+        assertEquals("[text*=\"知道了\"][id=\"app.test:id/close\"][desc*=\"关闭\"][name=\"android.widget.Button\"]",selector)
+        val edit=GkdRuleDocument.changeType(initial.copy(targets=selector),original.skipType,SkipType.UPDATE)
+            .copy(action="back",matchTime="5000",actionMaximum="2")
+        val changed=GkdRuleDocument.load(GkdRuleDocument.changeCustom(GkdRuleDocument.fromModels(listOf(original)),original,edit)).models.single()
+        assertEquals("update",changed.skipType)
+        assertEquals("更新提示 · 已确认",changed.note)
+        assertEquals(ActionKind.BACK,changed.actionKind)
+        assertEquals(5000L,changed.nativeMatchTimeMs)
+        assertEquals(2,changed.nativeActionMaximum)
+        assertEquals("user:app.test:1234",changed.id)
+        assertEquals("",GkdRuleDocument.manualSelector("","","",""))
+        assertNotNull(SelectorCache.compile(GkdRuleDocument.manualSelector("a\"b\\c","","","")))
+    }
+
+    @Test fun categoryChangeUpdatesOnlyGeneratedNotesAndKeepsExplicitExecutionFields() {
+        val generated = GkdRuleDocument.CustomEdit("[text=\"知道了\"]","其他 · 已确认","",skipType="other")
+        val updated = GkdRuleDocument.changeType(generated,"other",SkipType.UPDATE)
+        assertEquals("更新提示 · 已确认",updated.note)
+        assertEquals("update",updated.skipType)
+        val customized = generated.copy(note="只关这个提示")
+        assertEquals(customized.note,GkdRuleDocument.changeType(customized,"other",SkipType.UPDATE).note)
+        val splash = generated.copy(skipType="splash",note="开屏广告 · 已确认",matchTime="10000")
+        assertEquals("10000",GkdRuleDocument.changeType(splash,"splash",SkipType.UPDATE).matchTime)
+        assertEquals("5000",GkdRuleDocument.changeType(splash.copy(matchTime="5000"),"splash",SkipType.UPDATE).matchTime)
+    }
+
     private fun doc(groups: String, extra: String = "") = GkdRuleDocument.parse("""{
         id:-2,name:'local',version:1,$extra apps:[{id:'app.test',name:'App',customApp:{keep:true},groups:[$groups]}]
     }""")
@@ -15,6 +45,46 @@ class GkdRuleDocumentTest {
          position:{left:'width / 2',top:'height / 2'},actionDelay:800},
         {key:2,matches:'[text="swipe"]',action:'swipe',swipeArg:{start:{x:'screenWidth / 2',y:'screenHeight / 2'},end:{x:'0',y:'screenHeight / 2'},duration:300}}
     ]}"""
+
+    @Test fun editLearnedPreservesIdentityAndDependenciesAndRejectsStaleDelete() {
+        val root = doc(group.replace("key:1,preKeys", "key:1,_sheepskip:{id:'learn',source:'LEARNED',extra:8},preKeys"))
+        val target = GkdRuleDocument.load(root).models.first { it.key == 1 }
+        val next = GkdRuleDocument.changeCustom(root, target, GkdRuleDocument.CustomEdit("[text=\"new\"]", "改后", "120"))
+        val loaded = GkdRuleDocument.load(next)
+        val saved = loaded.models.single { it.id == "learn" }
+        assertEquals(RuleSource.LEARNED, saved.source)
+        assertEquals("改后", saved.note)
+        val raw = loaded.subscription.apps.single().groups.single().rules[1]
+        assertEquals(listOf("[text=\"context\"]", "[text=\"new\"]"), raw.matches)
+        assertEquals(listOf(0), raw.preKeys)
+        assertEquals(120L, raw.actionDelay)
+        assertNotNull(raw.position)
+        assertTrue(saved.nativeRuleJson!!.contains("\"extra\":8"))
+        assertThrows(IllegalArgumentException::class.java) { GkdRuleDocument.changeCustom(next, target, null) }
+        assertThrows(IllegalArgumentException::class.java) { GkdRuleDocument.changeCustom(next, loaded.models.first(), null) }
+        assertFalse(GkdRuleDocument.load(GkdRuleDocument.changeCustom(next, saved, null)).models.any { it.id == "learn" })
+    }
+
+    @Test fun manualAlternativesStayOneNativeEntryAndMalformedInputFails() {
+        val root = doc(group)
+        val target = GkdRuleDocument.load(root).models.first()
+        val draft = GkdRuleDocument.customEdit(target)
+        val updated = GkdRuleDocument.changeCustom(root, target, draft.copy(targets = "A\nB\nC"))
+        val models = GkdRuleDocument.load(updated).models.filter { it.id == target.id }
+        assertEquals(3, models.size)
+        assertTrue(models.all { it.source == RuleSource.USER && it.nativeRuleJson!!.contains("customRule") })
+        for (invalid in listOf(draft.copy(delay = "-1"), draft.copy(targets = ""), draft.copy(targets = "[unknownAttr=true]"))) {
+            assertThrows(IllegalArgumentException::class.java) { GkdRuleDocument.changeCustom(root, target, invalid) }
+        }
+    }
+
+    @Test fun customListCountsByPackageAndIdentityNotLabelOrSelector() {
+        val rows = GkdRuleDocument.load(doc(group)).models
+        val learned = rows.first().copy(pkg = "app.other", source = RuleSource.LEARNED)
+        val groups = com.sheepskip.app.ui.pages.customByPackage(rows, listOf(learned))
+        assertEquals(3, groups.getValue("app.test").size)
+        assertEquals(listOf(learned), groups.getValue("app.other"))
+    }
 
     @Test fun nativeAnyMatchesKeepsOneLogicalIdentityAndEveryField() {
         val root = doc(group)
@@ -54,6 +124,46 @@ class GkdRuleDocumentTest {
         val root = GkdRuleDocument.parse("""{id:-2,name:'local',version:1,apps:[{id:'app.test',groups:{key:0,name:'popup',rules:'[text="a"]'}}]}""")
         assertEquals(1, GkdRuleDocument.load(root).models.size)
         assertEquals(root, GkdRuleDocument.replace(root, emptyList()) { false })
+    }
+
+    @Test fun detailedCustomEditRoundTripsCategoryScopesActionsAndLimits() {
+        val root = doc("""{key:7,name:'开屏广告-edit',rules:[{key:1,_sheepskip:{id:'editable',source:'USER',type:'splash',category:'SPLASH',note:'原备注'},
+            matches:['[text="dialog"]','[vid="close"]'],excludeMatches:'[text="buy"]',
+            excludeAllMatches:['[text="legal"]'],activityIds:['.MainActivity'],matchTime:9000,matchDelay:300,
+            action:'clickCenter',actionMaximum:2,actionCd:1500,actionDelay:120,resetMatch:'activity'}]}""")
+        val target = GkdRuleDocument.load(root).models.single()
+        val initial = GkdRuleDocument.customEdit(target)
+        assertEquals("[vid=\"close\"]", initial.targets)
+        assertEquals("[text=\"buy\"]", initial.excludeMatches)
+        assertEquals(".MainActivity", initial.activityIds)
+        assertEquals("clickCenter", initial.action)
+        val updated = GkdRuleDocument.changeCustom(root, target, initial.copy(
+            note = "新备注", skipType = "segment_ad", targets = "[desc*=\"dismiss\"]",
+            excludeMatches = "[text*=\"购买\"]", excludeAllMatches = "[text*=\"会员\"]",
+            activityIds = ".PayActivity", matchTime = "12000", matchDelay = "500",
+            actionMaximum = "3", actionCd = "2000", delay = "250", action = "swipe",
+            swipeDirection = "down", swipeDuration = "600", resetMatch = "match"))
+        val saved = GkdRuleDocument.load(updated).models.single()
+        val edit = GkdRuleDocument.customEdit(saved)
+        assertEquals("新备注", saved.note)
+        assertEquals("segment_ad", saved.skipType)
+        assertEquals(RuleCategory.INAPP, saved.category)
+        assertEquals("[desc*=\"dismiss\"]", edit.targets)
+        assertEquals("[text*=\"购买\"]", edit.excludeMatches)
+        assertEquals("[text*=\"会员\"]", edit.excludeAllMatches)
+        assertEquals(".PayActivity", edit.activityIds)
+        assertEquals("12000", edit.matchTime)
+        assertEquals("500", edit.matchDelay)
+        assertEquals("3", edit.actionMaximum)
+        assertEquals("2000", edit.actionCd)
+        assertEquals("250", edit.delay)
+        assertEquals("swipe", edit.action)
+        assertEquals("down", edit.swipeDirection)
+        assertEquals("600", edit.swipeDuration)
+        assertEquals("match", edit.resetMatch)
+        val native = GkdRuleDocument.parse(saved.nativeRuleJson!!)
+        assertTrue(native["swipeArg"]!!.jsonObject["start"].toString().contains("0.15"))
+        assertTrue(native["swipeArg"]!!.jsonObject["end"].toString().contains("0.85"))
     }
 
     @Test fun editingOneEntryKeepsItsPositionAndUntouchedSiblings() {

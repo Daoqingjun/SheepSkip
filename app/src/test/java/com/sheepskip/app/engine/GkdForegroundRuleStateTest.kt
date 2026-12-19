@@ -8,6 +8,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GkdForegroundRuleStateTest {
+    @Test fun nativeResetMatchDoesNotMeanSelectorDisappearedAndUnlimitedRuleKeepsCooldown() {
+        var now = 10000L
+        val loaded = GkdRuleDocument.load(GkdRuleDocument.parse("""{id:-2,name:'local',version:1,apps:[{id:'app.test',groups:[{
+            key:1,name:'更新提示-local',rules:[{matches:'[text="以后再说"]',actionMaximum:1,actionCd:1000,resetMatch:'match'},
+            {matches:'[text="以后再说"]',actionCd:1000,resetMatch:'activity'}]}]}]}"""))
+        val runtime = RuleRuntime(now={now})
+        val catalog = GkdExecutionCatalog(emptyList(),emptyList(),runtime,{null},{_,_->true},nativeDocuments=listOf(loaded))
+        val rules = catalog.summary("app.test").appIdToRules.getValue("app.test")
+        rules.forEach { it.resetState(now); it.trigger() }
+        val limited=rules[0]; val unlimited=rules[1]
+        now+=1001
+        limited.onActivityTransition(now,true)
+        assertEquals(RuleStatus.ActionLimitReached,limited.status)
+        limited.onActivityTransition(now,false)
+        assertEquals(RuleStatus.Ready,limited.status)
+        assertEquals(RuleStatus.Ready,unlimited.status)
+        unlimited.trigger()
+        assertEquals(RuleStatus.Cooldown,unlimited.status)
+        now+=1000
+        assertEquals(RuleStatus.Ready,unlimited.status)
+    }
+
     private class Fixture {
         var now = 10_000L
         val cancelled = arrayListOf<ResolvedRule>()

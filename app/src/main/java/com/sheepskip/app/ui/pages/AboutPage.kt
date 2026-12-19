@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -48,7 +49,6 @@ import com.sheepskip.app.AccessibilityShortcut
 import com.sheepskip.app.R
 import com.sheepskip.app.data.FluidCloudNotification
 import com.sheepskip.app.data.RecentsVisibility
-import com.sheepskip.app.data.RunLog
 import com.sheepskip.app.data.Settings
 import com.sheepskip.app.engine.UpdateChecker
 import com.sheepskip.app.ui.LsAlertDialog
@@ -76,6 +76,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal inline fun launchExternalLink(
+    openDefault: () -> Unit,
+    openChooser: () -> Unit,
+    onFailure: () -> Unit
+) {
+    try {
+        openDefault()
+    } catch (_: Exception) {
+        try {
+            openChooser()
+        } catch (_: Exception) {
+            onFailure()
+        }
+    }
+}
+
 /** 设置页（原关于我）: 外观、提示、版本、整合人、使用说明与声明 */
 @Composable
 fun AboutPage(
@@ -83,27 +99,42 @@ fun AboutPage(
      * 复用 Activity 传入的 Settings；同一份偏好文件的版本号也与服务共享。
      */
     settings: Settings,
+    settingsScroll: androidx.compose.foundation.ScrollState,
     onForegroundServiceChange: (Boolean) -> Unit,
     onOpenReleaseNotes: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenCompanionScope: () -> Unit = {},
     onOpenScopedService: () -> Unit = {},
     onOpenStatement: (String) -> Unit = {},
-    onNestedPageChange: (Boolean) -> Unit = {}
+    onNestedPageChange: (Boolean) -> Unit = {},
+    onOpenDiagnostics: () -> Unit = {}
 ) {
     val c = ls
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     fun openProject() {
-        val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/Daoqingjun/SheepSkip"))
+        val projectUrl = "https://github.com/Daoqingjun/SheepSkip"
+        val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(projectUrl))
             .addCategory(Intent.CATEGORY_BROWSABLE)
-        val browser = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER)
-            .resolveActivity(context.packageManager)?.packageName
-        if (browser != null && browser != "android") intent.setPackage(browser)
-        runCatching { context.startActivity(intent) }.onFailure {
-            Toast.makeText(context, "未找到可用浏览器", Toast.LENGTH_SHORT).show()
-        }
+        val chooser = Intent.createChooser(intent, "使用浏览器打开")
+        launchExternalLink(
+            openDefault = { context.startActivity(intent) },
+            openChooser = { context.startActivity(chooser) },
+            onFailure = {
+                val copied = runCatching {
+                    val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                        ?: return@runCatching false
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("GitHub 项目地址", projectUrl))
+                    true
+                }.getOrDefault(false)
+                Toast.makeText(
+                    context,
+                    if (copied) "无法打开链接，地址已复制" else "无法打开链接，也无法复制地址",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        )
     }
-    var logOn by remember { mutableStateOf(RunLog.isEnabled()) }
 
     settings.revision.intValue
     /*
@@ -121,7 +152,12 @@ fun AboutPage(
     fun refreshFluidCloudHint(showPermission: Boolean = false) {
         fluidCloudScope.launch {
             fluidCloudHint = FluidCloudNotification.permissionHint(context)
-            if (showPermission && settings.fluidCloudEnabled) showFluidCloudPermission = fluidCloudHint != null
+            if (showPermission && settings.fluidCloudEnabled) {
+                showFluidCloudPermission = fluidCloudHint != null
+                FluidCloudNotification.show(context, settings.toastText) { result ->
+                    Toast.makeText(context.applicationContext, result, Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
     val notificationPermission = androidx.activity.compose.rememberLauncherForActivityResult(
@@ -130,6 +166,13 @@ fun AboutPage(
         refreshFluidCloudHint(showPermission = settings.fluidCloudEnabled)
     }
     fun setFluidCloudEnabled(enabled: Boolean) {
+        if (enabled) FluidCloudNotification.unsupportedSystemHint()?.let { message ->
+            settings.fluidCloudEnabled = false
+            showFluidCloudPermission = false
+            fluidCloudHint = message
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            return
+        }
         settings.fluidCloudEnabled = enabled
         if (enabled) {
             if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
@@ -145,7 +188,7 @@ fun AboutPage(
         LsAlertDialog(
             onDismissRequest = { showFluidCloudPermission = false },
             title = { Text("流体云上岛", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold) },
-            text = { Text("$fluidCloudHint。请在系统通知设置中开启；实际展示由系统决定。", color = c.textSecondary, fontSize = 13.sp) },
+            text = { Text("$fluidCloudHint。通知设置只能调整系统权限，实际展示由系统决定。", color = c.textSecondary, fontSize = 13.sp) },
             confirmButton = { Text("去设置", color = c.accentText) },
             onConfirm = {
                 showFluidCloudPermission = false
@@ -153,7 +196,7 @@ fun AboutPage(
                     Toast.makeText(context, "请在应用通知设置中开启相关权限", Toast.LENGTH_SHORT).show()
                 }
             },
-            dismissButton = { Text("稍后", color = c.textSecondary) }
+            dismissButton = { Text("稍后") }
         )
     }
 
@@ -175,8 +218,8 @@ fun AboutPage(
     /*
      * ---- 检查更新（2026-11-22）----
      *
-     * 版本这一行右侧从纯文字版本号改成「版本号 + 检查更新胶囊」，
-     * 与「复制」按钮同一套 GreenPill 样式。
+     * 版本号只留名片角标；版本行右侧显示更新状态与检查更新胶囊。
+     * 前台低频检查只更新状态；用户主动检查发现新版时才打开下载确认框。
      *
      * 状态机：
      *   idle        —— 还没查过 / 已查完且无新版（胶囊写「检查更新」）
@@ -188,9 +231,18 @@ fun AboutPage(
      */
     var updateState by remember { mutableStateOf(UpdateUiState.IDLE) }
     var updateMsg by remember { mutableStateOf("") }
-    var updateInfo by remember { mutableStateOf<UpdateChecker.Result?>(null) }
+    val updateInfo by com.sheepskip.app.engine.ForegroundUpdateChecks.appResult.collectAsState()
+    val checkingUpdate by com.sheepskip.app.engine.ForegroundUpdateChecks.appChecking.collectAsState()
+    LaunchedEffect(updateInfo, checkingUpdate) {
+        if (updateState != UpdateUiState.DOWNLOADING) {
+            updateState = if (checkingUpdate) UpdateUiState.CHECKING
+                else if (updateInfo?.hasUpdate == true) UpdateUiState.HAS_UPDATE else UpdateUiState.IDLE
+            updateMsg = updateInfo?.takeIf { !it.ok }?.message.orEmpty()
+        }
+    }
     var showUpdateDialog by remember { mutableStateOf(false) }
     var downloadMsg by remember { mutableStateOf("") }
+    var downloadProgress by remember { mutableStateOf<UpdateChecker.DownloadProgress?>(null) }
     /*
      * 等待用户去系统页开「安装未知应用」的那个 APK（2026-11-22）。
      *
@@ -261,7 +313,6 @@ fun AboutPage(
      * 常见问题作为本页的子页面：点进去整页替换，返回即回关于我。
      * 没有再往 MainActivity 里加导航状态 —— 它只从这一处进入，没必要扩大改动面。
      */
-    val settingsScroll = rememberScrollState()
     var showFaq by remember { mutableStateOf(false) }
     LaunchedEffect(showFaq) { onNestedPageChange(showFaq) }
     DisposableEffect(Unit) { onDispose { onNestedPageChange(false) } }
@@ -287,7 +338,7 @@ fun AboutPage(
             .verticalScroll(settingsScroll)
             .padding(horizontal = 16.dp)
     ) {
-        // 版本号在下面出现两处（名片角标、设置行），顶部不再重复
+        // 版本号只显示在名片角标，设置行展示更新状态。
         /*
          * 页头改名「设置」（2026-11-20 用户定板）。
          *
@@ -296,53 +347,42 @@ fun AboutPage(
          * 原页面的版本 / 使用说明 / 信息 / 声明一条不丢（设计文档 12.8.8）。
          */
 
-        PageHeader("设置", "")
-
+        PageHeader("个性设置更顺手。")
 
         // ---- 应用名片 ----
-        GreenGradientCard {
+        GreenGradientCard(horizontalPadding = 14.dp) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier
-                        .size(60.dp)
-                        .clip(RoundedCornerShape(19.dp))
-                        .background(Color.White.copy(alpha = 0.22f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    // 与桌面图标同一份 drawable；图标自带自适应安全边距，
-                    // 这里放大后由圆角容器裁掉外圈留白，视觉尺寸才与桌面一致
-                    Image(
-                        painter = painterResource(R.drawable.ic_sheep),
-                        contentDescription = null,
-                        modifier = Modifier.size(76.dp)
-                    )
-                }
-                Spacer(Modifier.width(14.dp))
+                com.sheepskip.app.ui.SheepMascot(size = 60.dp)
+                Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         "羊跳跳",
                         fontSize = 22.sp,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White
+                        color = c.heroCardTitle
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
                         "开屏广告，一跳即走",
+                        style = androidx.compose.material3.LocalTextStyle.current.copy(
+                            lineBreak = androidx.compose.ui.text.style.LineBreak.Heading
+                        ),
                         fontSize = 12.sp,
-                        color = Color.White.copy(alpha = 0.9f)
+                        color = c.heroCardMuted
                     )
                 }
                 Spacer(Modifier.width(8.dp))
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = Color.White.copy(alpha = 0.22f)
+                    color = c.heroBadgeTint,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.30f))
                 ) {
                     Text(
                         versionName,
                         modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White
+                        color = c.heroCardTitle
                     )
                 }
             }
@@ -355,15 +395,7 @@ fun AboutPage(
         SectionHeader("版本信息")
         Spacer(Modifier.height(LsSpace.groupAfter))
         LSCard(padding = 14.dp) {
-            /*
-             * 版本行（2026-11-22 改造）：右侧从纯文字版本号换成「检查更新」胶囊。
-             *
-             * 点击后后台线程请求更新源 JSON 比对 versionCode：
-             *   - 有新版 → LsAlertDialog 弹窗（展示版本号 / 更新说明 / 下载按钮）
-             *   - 无新版 → 胶囊下方一行小字「已是最新版」
-             * 状态提示写在 subtitle 里，不用 Toast —— 设置页本身就在眼前，
-             * Toast 一闪而过反而看不到结果。
-             */
+            // 状态靠右展示；副标题仅保留检查中、下载进度和异常操作信息。
             SettingRow(
                 title = "版本",
                 subtitle = when {
@@ -374,8 +406,9 @@ fun AboutPage(
                 },
                 trailing = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(versionName, fontSize = 14.sp, color = c.textSecondary)
-                        Spacer(Modifier.width(10.dp))
+                        Text(UpdateChecker.versionStatus(updateInfo), fontSize = 14.sp,
+                            color = if (updateInfo?.hasUpdate == true) c.accentText else c.textSecondary)
+                        Spacer(Modifier.width(LsSpace.groupAfter))
                         GreenPill(
                             text = when (updateState) {
                                 UpdateUiState.CHECKING -> "检查中…"
@@ -388,40 +421,18 @@ fun AboutPage(
                                 ) {
                                     updateMsg = ""
                                     updateState = UpdateUiState.CHECKING
-                                    // 后台线程：网络请求绝不上主线程（v79/v81 同一条铁律）
-                                    Thread {
-                                        android.os.Process.setThreadPriority(
-                                            android.os.Process.THREAD_PRIORITY_BACKGROUND
-                                        )
-                                        val r = try { UpdateChecker.check(context) } catch (e: Exception) {
-                                            UpdateChecker.Result(
-                                                false, false,
-                                                "检查失败：${e.message ?: e.javaClass.simpleName}"
-                                            )
+                                    scope.launch {
+                                        try {
+                                            val r = com.sheepskip.app.engine.ForegroundUpdateChecks.checkApp(context, manual = true)
+                                                ?: return@launch
+                                            updateMsg = if (r.ok) "" else r.message
+                                            updateState = if (r.hasUpdate) UpdateUiState.HAS_UPDATE else UpdateUiState.IDLE
+                                            if (r.hasUpdate) showUpdateDialog = true
+                                            else android.widget.Toast.makeText(context, r.message, android.widget.Toast.LENGTH_SHORT).show()
+                                        } finally {
+                                            if (updateState == UpdateUiState.CHECKING) updateState = UpdateUiState.IDLE
                                         }
-                                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                            updateInfo = r
-                                            updateMsg = r.message
-                                            updateState = if (r.hasUpdate) UpdateUiState.HAS_UPDATE
-                                            else UpdateUiState.IDLE
-                                            if (r.hasUpdate) {
-                                                showUpdateDialog = true
-                                            } else {
-                                                /*
-                                                 * 无新版 / 失败都用 Toast 说一句（2026-11-22）。
-                                                 *
-                                                 * 原来只写 subtitle，实测用户点完看不到任何反馈 ——
-                                                 * 「点了没反应」是最糟的交互。Toast 不依赖重组，
-                                                 * 一定看得见；subtitle 保留作为常驻留痕。
-                                                 */
-                                                android.widget.Toast.makeText(
-                                                    context,
-                                                    r.message,
-                                                    android.widget.Toast.LENGTH_SHORT
-                                                ).show()
-                                            }
-                                        }
-                                    }.apply { name = "sheepskip-update-check" }.start()
+                                    }
                                 }
                             },
                             small = true
@@ -436,14 +447,14 @@ fun AboutPage(
             )
             LSHorizontalDivider()
             SettingRow(
-                title = "Github项目地址",
-                trailing = { GreenPill("点击查看", onClick = { openProject() }, small = true) },
-                onClick = { openProject() }
+                title = "数据存储",
+                trailing = { Text("全部保存在本机", fontSize = 13.sp, color = c.textSecondary) }
             )
             LSHorizontalDivider()
             SettingRow(
-                title = "数据存储",
-                trailing = { Text("全部保存在本机", fontSize = 13.sp, color = c.textSecondary) }
+                title = "Github项目地址",
+                trailing = { GreenPill("点击查看", onClick = { openProject() }, small = true) },
+                onClick = { openProject() }
             )
             LSHorizontalDivider()
             SettingRow(
@@ -526,8 +537,9 @@ fun AboutPage(
             LSHorizontalDivider()
             SettingRow(
                 title = "流体云",
-                subtitle = if (settings.fluidCloudEnabled && fluidCloudHint != null) fluidCloudHint
-                    else "跳过开屏广告后上岛显示；需系统支持并允许通知",
+                subtitle = if (FluidCloudNotification.unsupportedSystemHint() != null) FluidCloudNotification.unsupportedSystemHint()
+                    else if (settings.fluidCloudEnabled && fluidCloudHint != null) fluidCloudHint
+                    else "上岛显示提示语，展开查看今日次数；点「查看」打开应用",
                 trailing = {
                     LSSwitch(checked = settings.fluidCloudEnabled) { setFluidCloudEnabled(it) }
                 },
@@ -574,43 +586,14 @@ fun AboutPage(
         // ---- 运行日志 ----
         SectionHeader("日志")
         Spacer(Modifier.height(LsSpace.groupAfter))
-        /*
-             * 内边距与全页其它卡片统一为 16dp（2026-11-21 用户反馈
-             * 「特权服务 / 常见问题 / 运行日志这三张卡的左右边框没了，文字撑满」）：
-             * 这三处之前是 4dp，与相邻的「记录跳明明细」等卡片差 12dp，一眼就看出不对。
-             */
-            LSCard() {
+        LSCard {
             SettingRow(
-                title = "记录详细日志",
-                subtitle = "遇到问题可抓日志反馈，不要杀掉目标App的进程。",
-                trailing = {
-                    LSSwitch(checked = logOn) {
-                        settings.runLogEnabled = it
-                        RunLog.setEnabled(it)
-                        logOn = it
-                    }
-                }
+                title = "诊断日志",
+                subtitle = "遇到使用问题或规则不生效可日志反馈。",
+                trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary) },
+                onClick = onOpenDiagnostics
             )
             LSHorizontalDivider()
-            SettingRow(
-                title = "一键导出日志",
-                subtitle = "打包运行日志与诊断信息，隐私已脱敏。",
-                trailing = {
-                    GreenPill("分享", onClick = {
-                        runCatching { RunLog.share(context) }.onFailure {
-                            android.widget.Toast.makeText(
-                                context,
-                                "导出失败：${it.message}",
-                                android.widget.Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    }, small = true)
-                }
-            )
-        }
-
-        Spacer(Modifier.height(LsSpace.card))
-        LSCard {
             SettingRow(title = "更新日志", subtitle = "点击查看所有更新记录", onClick = onOpenReleaseNotes, trailing = {
                 Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary)
             })
@@ -759,9 +742,18 @@ fun AboutPage(
                             }
                         }
                     }
-                    if (downloadMsg.isNotEmpty() && updateState == UpdateUiState.DOWNLOADING) {
-                        Spacer(Modifier.height(10.dp))
+                    if (downloadMsg.isNotEmpty()) {
+                        Spacer(Modifier.height(LsSpace.groupAfter))
                         Text(downloadMsg, fontSize = 12.5.sp, color = c.accentText)
+                        if (updateState == UpdateUiState.DOWNLOADING) {
+                            Spacer(Modifier.height(LsSpace.groupAfter))
+                            val percent = downloadProgress?.percent
+                            if (percent != null) LinearProgressIndicator(
+                                progress = { percent / 100f }, modifier = Modifier.fillMaxWidth(),
+                                color = c.accentText, trackColor = c.accentSoft)
+                            else LinearProgressIndicator(modifier = Modifier.fillMaxWidth(),
+                                color = c.accentText, trackColor = c.accentSoft)
+                        }
                     }
                     if (info.url.isEmpty()) {
                         Spacer(Modifier.height(10.dp))
@@ -781,23 +773,33 @@ fun AboutPage(
                                 showUpdateDialog = false
                             } else {
                                 updateState = UpdateUiState.DOWNLOADING
-                                downloadMsg = "正在下载 ${info.versionName}…"
-                                // 后台线程下载，完成后回主线程调系统安装器
+                                downloadProgress = null
+                                downloadMsg = "正在连接下载线路…"
+                                val downloadHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                                // 后台线程下载，进度与最终结果都回主线程。
                                 Thread {
                                     android.os.Process.setThreadPriority(
                                         android.os.Process.THREAD_PRIORITY_BACKGROUND
                                     )
+                                    var downloadError = "下载失败，请稍后重试"
                                     val result: java.io.File? = try {
-                                        UpdateChecker.downloadApk(context, info.url, info.versionName)
+                                        UpdateChecker.downloadApk(context, info) { progress ->
+                                            downloadHandler.post {
+                                                downloadProgress = progress
+                                                downloadMsg = progress.text()
+                                            }
+                                        }
                                     } catch (e: Exception) {
-                                        downloadMsg = "下载失败：${e.message ?: e.javaClass.simpleName}"
+                                        downloadError = e.message ?: "下载失败，请稍后重试"
                                         null
                                     }
-                                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    downloadHandler.post {
                                         if (result == null) {
+                                            downloadMsg = downloadError
                                             updateState = UpdateUiState.HAS_UPDATE
                                         } else {
                                             downloadMsg = ""
+                                            downloadProgress = null
                                             updateState = UpdateUiState.IDLE
                                             showUpdateDialog = false
                                             installApk(result)
@@ -813,7 +815,7 @@ fun AboutPage(
                 TextButton(
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                     onClick = { showUpdateDialog = false }
-                ) { Text("稍后") }
+                ) { Text("稍后", color = c.choicePillText) }
             }
         )
     }
@@ -826,7 +828,8 @@ internal enum class OpenSourceLicense(val title: String, val assetPath: String) 
     SHIZUKU("Shizuku API · MIT", "open_source/Shizuku-MIT.txt"),
     SPAKE2("SPAKE2 · LGPL-3.0", "open_source/SPAKE2-LGPL-3.0.txt"),
     BOUNCY_CASTLE("Bouncy Castle · MIT", "open_source/BouncyCastle-LICENSE.html"),
-    APACHE("Apache License 2.0", "open_source/Apache-2.0.txt")
+    APACHE("Apache License 2.0", "open_source/Apache-2.0.txt"),
+    AUXILIARY("辅助订阅来源与许可", "open_source/Auxiliary-Rules.txt")
 }
 
 @Composable
@@ -1207,6 +1210,6 @@ private fun KeepAliveDialog(
         text = { Text(description, color = c.textSecondary, fontSize = 13.sp, lineHeight = 20.sp) },
         confirmButton = { Text(confirm, color = c.accentText) },
         onConfirm = { onDismiss(); onConfirm?.invoke() },
-        dismissButton = if (onConfirm == null) null else { { Text("取消", color = c.textSecondary) } }
+        dismissButton = if (onConfirm == null) null else { { Text("取消") } }
     )
 }

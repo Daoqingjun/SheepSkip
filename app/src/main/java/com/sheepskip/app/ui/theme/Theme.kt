@@ -18,12 +18,27 @@ import androidx.compose.ui.unit.sp
  */
 data class LsColors(
     val background: Color,
+    val backdropTop: Color,
+    val backdropMid: Color,
+    val backdropBottom: Color,
     val card: Color,
     val cardBorder: Color,
-    val heroStart: Color,
+    // 卡面色独立于悬浮按钮和整页背景的品牌色。
+    val heroCardStart: Color,
+    val heroCardMid: Color,
+    val heroCardEnd: Color,
     val heroMid: Color,
     val heroEnd: Color,
-    val heroIconBg: Color,
+    val heroLift: Color,
+    val heroBadgeTint: Color,
+    val heroScrim: Color,
+    val heroShadow: Color,
+    val heroGlint: Color,
+    val heroShade: Color,
+    val heroCardTitle: Color,
+    val heroCardMuted: Color,
+    val sectionTitle: Color,
+    val textHeading: Color,
     val textPrimary: Color,
     /*
      * 数据展示专用色（2026-11-22 用户反馈「首页卡片标题和数字太深」）。
@@ -54,7 +69,6 @@ data class LsColors(
     val actionPillBg: Color,
     val actionPillBorder: Color,
     val choicePillBg: Color,
-    val choicePillBorder: Color,
     val choicePillText: Color,
     val navBg: Color,
     val navBorder: Color,
@@ -82,6 +96,9 @@ data class LsColors(
 
 private val Light = LsColors(
     background = Color(0xFFF2F3F5),
+    backdropTop = Color(0xFFCBF7E8),
+    backdropMid = Color(0xFFD0F3E9),
+    backdropBottom = Color(0xFFF0F9F5),
     /*
      * 卡面加一点灰（2026-11-21 用户反馈「太白，和底色拉不开对比」）：
      * 首页背景是浅绿渐变，纯白卡浮在上面边界全靠描边；
@@ -90,15 +107,28 @@ private val Light = LsColors(
      */
     card = Color(0xFFF8F9FA),
     cardBorder = Color(0xFFECEEF1),
-    heroStart = Color(0xFF1FD3A4),
-    heroMid = Color(0xFF0FBE7C),
-    heroEnd = Color(0xFF07A86C),
-    heroIconBg = Color(0x33FFFFFF),
+    // 首页守护卡与设置名片共用参考图的薄荷玻璃绿，品牌按钮不跟随变浅。
+    heroCardStart = Color(0xFF87E9BC),
+    heroCardMid = Color(0xFFA5EFD3),
+    heroCardEnd = Color(0xFFCDF7E9),
+    heroMid = Color(0xFF008354),
+    heroEnd = Color(0xFF007965),
+    heroLift = Color(0x75F6FFEB),
+    heroBadgeTint = Color(0x73FFFFFF),
+    heroScrim = Color(0x00000000),
+    heroShadow = Color(0x1A000000),
+    heroGlint = Color(0x18FFFFFF),
+    heroShade = Color(0x092DB696),
+    // 浅薄荷卡面配深墨绿字，避免白字在高光区域丢失对比度。
+    heroCardTitle = Color(0xFF0B3D2C),
+    heroCardMuted = Color(0xFF0E4632),
+    sectionTitle = Color(0xFF17664F),
+    textHeading = Color(0xFF183C31),
     textPrimary = Color(0xFF15171A),
     // 统计标题/大数字：比 textPrimary 浅一档（#15171A → #38404A），见字段注释
     textMetric = Color(0xFF38404A),
-    textSecondary = Color(0xFF6E757E),
-    textTertiary = Color(0xFF8F959E),
+    textSecondary = Color(0xFF45685C),
+    textTertiary = Color(0xFF587769),
     accent = Color(0xFF0FBE7C),
     accentSoft = Color(0xFFE4F8F0),
     accentText = Color(0xFF06A266),
@@ -106,7 +136,7 @@ private val Light = LsColors(
     switchOnThumb = Color(0xFFFFFFFF),
     switchOffTrack = Color(0xFFE3E5E8),
     switchOffThumb = Color(0xFFFFFFFF),
-    divider = Color(0xFFD9DCE2),
+    divider = Color(0xFFC6E3D5),
     /*
      * 标签底色加深（2026-11-21 用户反馈「仅供学习测试/默认启用/自定义/自动
      * 这些小按钮看不清背景色，绿色太淡」）：#E4F8F0 几乎与白卡同色，
@@ -114,13 +144,12 @@ private val Light = LsColors(
      */
     badgeBg = Color(0xFFD3F0E5),
     badgeText = Color(0xFF06A266),
-    neutralPillBg = Color(0xFFF0F1F3),
-    neutralPillText = Color(0xFF8A9098),
+    neutralPillBg = Color(0xFFE4EAE8),
+    neutralPillText = Color(0xFF465951),
     actionPillBg = Color(0x240FBE7C),
     actionPillBorder = Color.Transparent,
-    choicePillBg = Color(0xFFEDEFF2),
-    choicePillBorder = Color(0xFFECEEF1),
-    choicePillText = Color(0xFF6E757E),
+    choicePillBg = Color(0xFFEBEEF1),
+    choicePillText = Color(0xFF505962),
     navBg = Color(0xF2FFFFFF),
     navBorder = Color(0xFFE8EAED),
     /*
@@ -145,18 +174,33 @@ private val Light = LsColors(
 )
 
 private val Dark = LsColors(
-    background = Color(0xFF0F1113),
-    card = Color(0xFF191B1F),
-    cardBorder = Color(0xFF2A2E34),
-    heroStart = Color(0xFF1EC79A),
-    heroMid = Color(0xFF12B483),
-    heroEnd = Color(0xFF089468),
-    heroIconBg = Color(0x33FFFFFF),
+    background = Color(0xFF0D1C17),
+    backdropTop = Color(0xFF154235),
+    backdropMid = Color(0xFF12372D),
+    backdropBottom = Color(0xFF0D1C17),
+    card = Color(0xFF19332C),
+    cardBorder = Color(0xFF305548),
+    // 夜间薄荷卡保留绿色色相，压低渐变亮度，不再叠黑罩。
+    heroCardStart = Color(0xFF68C99F),
+    heroCardMid = Color(0xFF84D7B5),
+    heroCardEnd = Color(0xFFA4E3CE),
+    heroMid = Color(0xFF007D52),
+    heroEnd = Color(0xFF006D5B),
+    heroLift = Color(0x32EBFFED),
+    heroBadgeTint = Color(0x58FFFFFF),
+    heroScrim = Color(0x00000000),
+    heroShadow = Color(0x33000000),
+    heroGlint = Color(0x16FFFFFF),
+    heroShade = Color(0x0A19694B),
+    heroCardTitle = Color(0xFF062F21),
+    heroCardMuted = Color(0xFF103C2D),
+    sectionTitle = Color(0xFF92D9BA),
+    textHeading = Color(0xFFE0F1E8),
     textPrimary = Color(0xFFF2F4F7),
     // 深色下同理降一档：纯亮白的大号粗体在深底上会有光晕感
     textMetric = Color(0xFFDCE1E8),
-    textSecondary = Color(0xFFB4BAC3),
-    textTertiary = Color(0xFF8A9199),
+    textSecondary = Color(0xFFB9CFC3),
+    textTertiary = Color(0xFF9CB8A9),
     accent = Color(0xFF22D3A0),
     accentSoft = Color(0xFF122E26),
     accentText = Color(0xFF3EDCAE),
@@ -164,20 +208,18 @@ private val Dark = LsColors(
     switchOnThumb = Color(0xFF12B483),
     switchOffTrack = Color(0xFF2A2E34),
     switchOffThumb = Color(0xFF6C737C),
-    divider = Color(0xFF373D45),
+    divider = Color(0xFF304D40),
     badgeBg = Color(0xFF122E26),
     badgeText = Color(0xFF3EDCAE),
-    neutralPillBg = Color(0xFF30353C),
-    neutralPillText = Color(0xFFCDD3DC),
+    neutralPillBg = Color(0xFF303D39),
+    neutralPillText = Color(0xFFD9E7E1),
     actionPillBg = Color(0xFF24443B),
     actionPillBorder = Color(0xFF3B6658),
-    choicePillBg = Color(0xFF2B3037),
-    choicePillBorder = Color(0xFF49515B),
-    choicePillText = Color(0xFFD5DBE3),
-    navBg = Color(0xF2191B1F),
-    navBorder = Color(0xFF2A2E34),
-    // 深色 60%：比浅色更透一档，深色下模糊层暗得很慢，多留一些给光斑
-    glassFill = Color(0x991A1D21),
+    choicePillBg = Color(0xFF34383E),
+    choicePillText = Color(0xFFE0E4E9),
+    navBg = Color(0xF2163028),
+    navBorder = Color(0xFF305548),
+    glassFill = Color(0xA91A382F),
     glassHighlight = Color(0x33FFFFFF),
     glassBorder = Color(0x24FFFFFF),
     glassOn = Color(0xFFF2F4F7),
@@ -185,6 +227,18 @@ private val Dark = LsColors(
     edgeTop = Color(0x70FFFFFF),
     edgeBottom = Color(0x3DFFFFFF)
 )
+
+// The floating controls can cover another app's black or white page. Only the fill is translucent.
+internal val LsColors.recordingFill get() = if (this === Dark) Color(0xDB262C37) else Color(0xD9F6FAFF)
+
+internal fun overlayColors(context: android.content.Context): LsColors {
+    val mode = context.getSharedPreferences("sheepskip_settings", android.content.Context.MODE_PRIVATE)
+        .getString("theme_mode", "system")
+    val dark = mode == "dark" || (mode != "light" &&
+        context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
+        android.content.res.Configuration.UI_MODE_NIGHT_YES)
+    return if (dark) Dark else Light
+}
 
 val LocalLsColors = staticCompositionLocalOf { Light }
 

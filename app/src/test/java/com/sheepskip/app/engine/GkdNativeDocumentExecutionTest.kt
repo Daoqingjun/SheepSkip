@@ -1,5 +1,6 @@
 package com.sheepskip.app.engine
 
+import com.sheepskip.app.data.freshModel
 import kotlinx.coroutines.runBlocking
 import li.gkd.app.matching.ForegroundRuleSnapshot
 import li.gkd.app.matching.MatchWork
@@ -21,6 +22,44 @@ class GkdNativeDocumentExecutionTest {
     private fun loaded() = GkdRuleDocument.load(GkdRuleDocument.parse(raw))
     private fun catalog(document: GkdRuleDocument.Loaded = loaded()) = GkdExecutionCatalog(emptyList(), emptyList(),
         RuleRuntime(now = { 10000 }), { null }, { _, _ -> true }, nativeDocuments = listOf(document))
+
+    @Test fun localRulesReusePackageActivitySelectionCompilationAndExplicitFastQuery() {
+        val document = GkdRuleDocument.load(GkdRuleDocument.parse("""{id:-2,name:'local',version:1,apps:[
+            {id:'app.test',groups:[{key:1,name:'本机',rules:[
+                {key:0,matches:'[text="close"]',activityIds:['app.test.Page'],fastQuery:true},
+                {key:1,matches:'[text="close"]',activityIds:['app.test.Other']},
+                {key:2,matches:'[desc="close"]',enable:false}]}]},
+            {id:'app.other',groups:[{key:1,name:'另一应用',rules:[{matches:'[text="other"]'}]}]}]}"""))
+        val catalog = GkdExecutionCatalog(emptyList(), emptyList(), RuleRuntime(now = { 10000 }),
+            { null }, { _, model -> model.key != 2 }, nativeDocuments = listOf(document))
+        val summary = catalog.summary("app.test")
+        val page = ForegroundRuleSnapshot(TopActivity("app.test", "app.test.Page"), false, summary)
+        assertEquals(1, page.currentRules.size)
+        val first = page.currentRules.single()
+        val otherPage = ForegroundRuleSnapshot(TopActivity("app.test", "app.test.Other"), false, summary)
+        assertSame(first.matches.single(), otherPage.currentRules.single().matches.single())
+        assertSame(first.matches.single(), document.subscription.apps.first().groups.single().compilation.selector("[text=\"close\"]"))
+        assertTrue(first.matchOptions.fastQuery)
+        assertFalse(otherPage.currentRules.single().matchOptions.fastQuery)
+        assertTrue(first.matches.single().fastQueryList.isNotEmpty())
+        assertEquals(2, summary.appIdToRules.getValue("app.test").size)
+        assertEquals(0, ForegroundRuleSnapshot(TopActivity("app.absent"), false, summary).currentRules.size)
+    }
+
+    @Test fun promotedBuiltinNeverRunsBesideAnExistingOrDisabledLocalIdentity() {
+        fun document(id: Long, action: String) = GkdRuleDocument.load(GkdRuleDocument.parse("""{
+          id:$id,name:'test',version:1,apps:[{id:'app.test',groups:[{key:1,name:'开屏广告',rules:[{
+            key:0,action:'$action',matches:'[text="跳过"]',_sheepskip:{id:'promoted:id',source:'LEARNED',category:'SPLASH',type:'splash'}
+          }]}]}]}"""))
+        val builtin = document(GkdRuleDocument.BUILTIN_ID, "clickCenter")
+        val local = document(GkdRuleDocument.LOCAL_ID, "clickNode")
+        fun rules(docs: List<GkdRuleDocument.Loaded>, enableLocal: Boolean) = GkdExecutionCatalog(emptyList(), emptyList(),
+            RuleRuntime(now={10000L}), {null}, {_,model -> enableLocal || model.nativeSubscriptionId!=GkdRuleDocument.LOCAL_ID},
+            nativeDocuments=docs).summary("app.test").appIdToRules["app.test"].orEmpty()
+        assertEquals(1,rules(listOf(builtin),true).size)
+        assertEquals("clickNode",rules(listOf(builtin,local),true).single().rule.action)
+        assertTrue(rules(listOf(builtin,local),false).isEmpty())
+    }
 
     @Test fun persistedNativeObjectsReachExecutionWithoutRuleReconstruction() {
         val document = loaded()
@@ -73,8 +112,9 @@ class GkdNativeDocumentExecutionTest {
             { null }, { _, _ -> true }, nativeDocuments = listOf(brand, loaded()))
         val summary = catalog.definitions
         val rules = summary.appIdToRules.values.flatten()
-        assertEquals(65, rules.size)
-        assertEquals(62, rules.count { catalog.isSupplement(it) })
+        val brandCount = brand.subscription.apps.sumOf { a -> a.groups.sumOf { it.rules.size } }
+        assertEquals(brandCount + 3, rules.size)
+        assertEquals(brandCount, rules.count { catalog.isSupplement(it) })
         rules.filter { catalog.isSupplement(it) }.forEach { rule ->
             val app = brand.subscription.apps.single { it.id == rule.appId }
             val group = app.groups.single { it.key == rule.g.group.key }
@@ -103,7 +143,14 @@ class GkdNativeDocumentExecutionTest {
         assertFalse(prepare.contains("supplements()"))
         val repository = java.io.File("src/main/java/com/sheepskip/app/engine/RuleRepository.kt").readText()
         val local = repository.substringAfter("private fun loadLocalLayer()").substringBefore("fun localLearned()")
-        assertTrue(local.contains("GkdRuleDocument.load"))
+        val store = java.io.File("src/main/java/com/sheepskip/app/data/Store.kt").readText()
+        assertTrue(local.contains("readLocalRules()"))
+        assertTrue(repository.contains("Store(context).nativeRuleSnapshot()"))
+        assertTrue(store.contains("cache.local.publish(key, GkdRuleDocument.load(root))"))
+        assertTrue(store.substringAfter("fun nativeRuleSnapshot()").substringBefore("private fun readNativeRuleDocument")
+            .contains("validatedLocal()"))
+        assertTrue(local.contains("for (model in next.models)"))
+        assertTrue(local.contains("nativeLocal = next"))
         assertFalse(local.contains("parseGkdText"))
         assertFalse(local.contains("skipDuplicateSelectors"))
     }

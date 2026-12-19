@@ -6,16 +6,27 @@ import android.os.Build
  * 品牌化的一次性配置命令。
  *
  * 2026-12-01 用户定板：一键配置按品牌保留真正用得上的命令 —— 
- *  - **ColorOS（OPPO / 一加 / 真我）**：显示「禁用系统优化」选项 → 解除权限限制 → WSS 授权；
+ *  - **ColorOS（OPPO / 一加 / 真我）**：显示「禁用系统优化」选项 → 解除权限限制 → WSS 授权 → 包名豁免名单；
  *  - **其它品牌**：WSS 授权 + 解除权限限制。
  *
  * 原先的「查安全中心包名」「关掉无障碍提醒页」「dumpsys 电池白名单」等一律取消，
  * 不再出现在应用内的命令卡片上。命令本体是裸 shell（应用内执行用），
  * 展示时由界面补上 `adb shell` 前缀（[SetupCommand.displayCommand]）。
+ * ColorOS 包名豁免命令先读原值、判重追加并回读，不覆盖其它包。
  */
 object BrandSetup {
 
     internal const val SHOW_SYSTEM_OPTIMIZATION = "settings put secure system_opt_enable 1"
+    internal const val EXEMPT_PACKAGE =
+        "key=accessibility_turn_off_skip_package; " +
+        "current=\$(settings --user 0 get secure \"\$key\") || exit 1; " +
+        "[ \"\$current\" != null ] || current=; " +
+        "case \"\$current\" in *[!a-zA-Z0-9_.:]*) echo \"名单读取异常，未修改\" >&2; exit 1;; esac; " +
+        "case \":\$current:\" in *:com.sheepskip.app:*) ;; *) " +
+        "settings --user 0 put secure \"\$key\" \"\${current:+\$current:}com.sheepskip.app\" || exit 1;; esac; " +
+        "current=\$(settings --user 0 get secure \"\$key\") || exit 1; " +
+        "case \":\$current:\" in *:com.sheepskip.app:*) echo \"羊跳跳已在豁免名单中\";; " +
+        "*) echo \"豁免名单回读未通过\" >&2; exit 1;; esac"
 
     /** 只认厂商 ROM 版本，不把 Android 版本当成 ColorOS 版本。 */
     internal fun shouldShowSystemOptimization(colorOs: Boolean, versions: String): Boolean {
@@ -32,8 +43,8 @@ object BrandSetup {
         val command: String,
         val note: String? = null
     ) {
-        /** 电脑上手动执行时显示的完整命令。 */
-        val displayCommand: String get() = "adb shell $command"
+        /** 复合命令整体交给设备 shell，防止分号或变量在电脑端展开。 */
+        val displayCommand: String get() = if (command == EXEMPT_PACKAGE) "adb shell '$command'" else "adb shell $command"
     }
 
     /** 是不是 ColorOS 系（OPPO / 一加 / 真我）。 */
@@ -55,18 +66,23 @@ object BrandSetup {
         SetupCommand(
             title = "显示禁用系统优化",
             command = SHOW_SYSTEM_OPTIMIZATION,
-            note = "让开发者选项里的「禁用系统优化」显示出来；ColorOS 中文界面默认隐藏这一项。\n" +
-                "显示之后，要到开发者选项中，下滑到最后一页，找到禁用系统优化，开启。等执行完下述命令，再关闭本选项。"
+            note = "ColorOS 中文界面默认隐藏这一项，执行后显示。\n\n" +
+                "显示之后，再到开发者选项中，下滑到最后一页，找到禁用系统优化，开启。等执行完下述命令，再关闭本选项。"
         ),
         SetupCommand(
             title = "解除权限限制",
             command = "appops set com.sheepskip.app ACCESS_RESTRICTED_SETTINGS allow",
-            note = "解除系统对羊跳跳的权限限制（ACCESS_RESTRICTED_SETTINGS），所有品牌都适用。"
+            note = "解除系统对羊跳跳的权限限制，才可以开启无障碍服务。"
         ),
         SetupCommand(
             title = "WSS 授权",
             command = "pm grant com.sheepskip.app android.permission.WRITE_SECURE_SETTINGS",
-            note = "前面两条执行完再执行这一条。授予写入系统设置权限（WRITE_SECURE_SETTINGS），用来恢复无障碍启用状态。"
+            note = "授予写入系统设置权限（WRITE_SECURE_SETTINGS），重启掉无障碍也能自愈，保障服务正常运行。（强烈推荐）"
+        ),
+        SetupCommand(
+            title = "加入 ColorOS 豁免名单",
+            command = EXEMPT_PACKAGE,
+            note = "如果不在豁免名单中，系统会经常弹窗建议用户关闭羊跳跳的无障碍服务。"
         )
     )
 
@@ -74,12 +90,12 @@ object BrandSetup {
         SetupCommand(
             title = "WSS 授权",
             command = "pm grant com.sheepskip.app android.permission.WRITE_SECURE_SETTINGS",
-            note = "授予写入系统设置权限（WRITE_SECURE_SETTINGS），用来恢复无障碍启用状态。"
+            note = "授予写入系统设置权限（WRITE_SECURE_SETTINGS），重启掉无障碍也能自愈，保障服务正常运行。（强烈推荐）"
         ),
         SetupCommand(
             title = "解除权限限制",
             command = "appops set com.sheepskip.app ACCESS_RESTRICTED_SETTINGS allow",
-            note = "解除系统对羊跳跳的权限限制（ACCESS_RESTRICTED_SETTINGS），所有手机都适用；ColorOS 上叫「解除权限限制」。"
+            note = "解除系统对羊跳跳的权限限制（或叫受限制的权限），才可以开启无障碍服务。"
         )
     )
 

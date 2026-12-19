@@ -110,11 +110,27 @@ class AutomationTransportTest {
         }
         assertNull(kotlin.coroutines.coroutineContext[AutomationActions])
     }
+    @Test fun learningTapCoexistsWithAutomationForOneActionOnly() = runBlocking {
+        val durations = mutableListOf<Long>()
+        val owner = AutomationActions({ _, _, ms -> durations.add(ms); false }, { _, _, _, _, _ -> false }, { false })
+        for (tap in listOf(LearnedTap(), LearnedTap(TapRoute.PRIVILEGED, 175))) {
+            withContext(owner + TapContext(tap)) {
+                val context = kotlin.coroutines.coroutineContext
+                assertSame(owner, context[AutomationActions])
+                assertEquals(tap, context[TapContext]?.tap)
+                assertFalse(context[AutomationActions]!!.tap(10f, 20f, context[TapContext]!!.tap.millis))
+            }
+            assertNull(kotlin.coroutines.coroutineContext[TapContext])
+            assertNull(kotlin.coroutines.coroutineContext[AutomationActions])
+        }
+        assertEquals(listOf(120L, 175L), durations)
+    }
+
     @Test fun commonHostReadsInjectedNodesAndPreservesNativeActionChain() {
         val host = File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
         assertTrue(host.contains("private val readRoot:"))
         assertTrue(host.contains("readRoot()?.setGeneratedTime()"))
-        assertTrue(host.contains("} + actionContext)"))
+        assertTrue(host.contains("} + actionContext + (model.learnedTap?.let(::TapContext) ?: kotlin.coroutines.EmptyCoroutineContext)"))
         assertTrue(host.contains("ActionPerformer.getAction(action).perform(node, rule.parameters)"))
         val screen = File("src/main/java/li/gkd/app/util/ScreenUtils.kt").readText()
         assertTrue(screen.contains("AutomationRuntime.contextForScreen()"))

@@ -18,6 +18,47 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GkdExecutionCatalogTest {
+    @Test fun danmuUsesOneActionPerAppWithoutChangingDedicatedSplash() {
+        val pkg = "tv.danmaku.bili"
+        val raw = File("src/main/assets/gkd.json5").readText()
+        var now = 10_000L
+        val runtime = RuleRuntime(now = { now })
+        val graph = catalog(raw, runtime)
+        val rules = graph.definitions.appIdToRules.getValue(pkg)
+        val close = rules.single { graph.identities[it]?.requiresDanmuConsent == true }
+        assertEquals(0, close.index)
+        assertEquals("app", close.parameters.resetMatchType.value)
+        close.trigger()
+        assertEquals(RuleStatus.ActionLimitReached, close.status)
+        now += 5_000L // A manual re-open outlives the 3s cooldown, even after navigating within Bili.
+        close.onActivityTransition(now, previouslyMatched = false)
+        assertEquals(RuleStatus.ActionLimitReached, close.status)
+        val rebuilt = catalog(raw, runtime)
+        rebuilt.definitions.retainUnaffectedExecution(graph.definitions)
+        val restored = rebuilt.definitions.appIdToRules.getValue(pkg).single { rebuilt.identities[it]?.requiresDanmuConsent == true }
+        assertEquals(RuleStatus.ActionLimitReached, restored.status)
+        runtime.onAppChanged(++now)
+        restored.onActivityTransition(now, previouslyMatched = false)
+        assertNotEquals(RuleStatus.ActionLimitReached, restored.status)
+        assertTrue(rules.any { graph.identities[it]?.groupName == "开屏广告" && it.parameters.actionMaximum == 2 })
+    }
+
+    @Test fun globalSplashRequiresRealSkipEvidenceOnBiliAndRejectsPlayerControlsEverywhere() {
+        fun ok(id: String, label: String, page: String = "", cls: String = "View", bili: Boolean = true) =
+            SplashTargetGuard.accepts(bili, page, id, label, "", cls, false, false)
+        assertTrue(ok("skip", "跳过 3s"))
+        assertTrue(ok("tt_splash_skip_btn", ""))
+        assertTrue(ok("", "跳过广告"))
+        assertFalse(ok("", ""))
+        assertFalse(ok("danmaku_switch", "跳过"))
+        assertFalse(ok("skip", "Disable danmu"))
+        assertFalse(ok("skip", "跳过", "com.bilibili.ship.theseus.detail.UnitedBizDetailsActivity"))
+        assertFalse(ok("skip", "跳过片头", bili = false))
+        assertFalse(ok("skip", "01:23", bili = false))
+        assertFalse(ok("skip", "跳过", cls = "android.widget.CheckBox", bili = false))
+        assertTrue(ok("", "", bili = false))
+    }
+
     private fun catalog(raw: String, runtime: RuleRuntime): GkdExecutionCatalog {
         val loaded = GkdNativeLoader.load(raw)
         return GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten() + loaded.global,
@@ -193,6 +234,21 @@ class GkdExecutionCatalogTest {
         assertTrue(graph.summary("app.off").globalRules.isEmpty())
         assertEquals(listOf("[text=\"skip\"]"), loaded.subscription.globalGroups.single().rules.single().anyMatches)
         assertNotNull(graph.identities[rule])
+    }
+
+    @Test fun crossSourceSameNameGroupsBothSurviveInExecutionCatalog() {
+        val main = GkdNativeLoader.load("""{id:667,name:'main',version:1,apps:[{id:'app.x',groups:[
+            {key:0,name:'开屏广告',rules:[{matches:'[text="main"]'}]}]}]}""", "gkd")
+        val aux = GkdNativeLoader.load("""{id:900,name:'aux',version:1,apps:[{id:'app.x',groups:[
+            {key:0,name:'开屏广告',rules:[{matches:'[text="aux"]'}]}]}]}""", "aux:seed-x")
+        val catalog = GkdExecutionCatalog(
+            listOf(RuleRepository.SourceSubscription("main", main.subscription),
+                RuleRepository.SourceSubscription("aux:seed-x", aux.subscription)),
+            main.byApp.values.flatten() + aux.byApp.values.flatten(),
+            RuleRuntime(now = { 10_000L }), { null }, { _, _ -> true })
+        val rules = catalog.definitions.appIdToRules.getValue("app.x")
+        assertEquals(2, rules.size)
+        assertEquals(2, rules.mapNotNull { catalog.identities[it]?.id }.toSet().size)
     }
 
     @Test fun anyMatchesStaysOneExecutionWithOriginalPrerequisite() {

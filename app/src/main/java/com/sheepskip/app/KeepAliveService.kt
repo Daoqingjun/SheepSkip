@@ -3,6 +3,7 @@ package com.sheepskip.app
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -15,6 +16,15 @@ import com.sheepskip.app.data.RunLog
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
+
+private val notificationCountKeys = setOf("today_count", "week_count", "month_count", "total_count",
+    "stat_date", "stat_week", "stat_month", "week_partial")
+
+/** Counts refresh the text, not the installed-app list. Called on the service main lane. */
+internal fun refreshNotificationForPreference(key: String?, invalidateApps: () -> Unit, refresh: () -> Unit) {
+    if (key !in notificationCountKeys) invalidateApps()
+    refresh()
+}
 
 /** User-visible background work; FGS is not immortal or necessarily above an a11y binding. */
 class KeepAliveService : Service() {
@@ -31,8 +41,7 @@ class KeepAliveService : Service() {
     private var statsGeneration = 0L
     private lateinit var preferences: android.content.SharedPreferences
     private val preferencesListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key !in setOf("today_count", "week_count", "month_count", "total_count", "stat_date", "stat_week", "stat_month", "week_partial"))
-            main.post { appCountDirty = true; queueStats() }
+        main.post { refreshNotificationForPreference(key, { appCountDirty = true }, ::queueStats) }
     }
     private val updateStats = Runnable {
         refreshQueued = false
@@ -97,7 +106,7 @@ class KeepAliveService : Service() {
         statsScope.launch {
             kotlinx.coroutines.flow.combine(
                 com.sheepskip.app.data.AppState.rulesLoaded,
-                com.sheepskip.app.data.AppState.ruleCount,
+                com.sheepskip.app.data.AppState.ruleInventory,
                 com.sheepskip.app.data.AppState.learnedRules,
                 com.sheepskip.app.data.AppState.userRules
             ) { _, _, _, _ -> Unit }.collect {
@@ -183,6 +192,10 @@ class KeepAliveService : Service() {
             .setSmallIcon(R.drawable.ic_sheep)
             .setContentTitle("羊跳跳正在守护")
             .setContentText(text)
+            .setContentIntent(PendingIntent.getActivity(
+                this, NOTIFY_ID, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE
+            ))
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setOngoing(true)

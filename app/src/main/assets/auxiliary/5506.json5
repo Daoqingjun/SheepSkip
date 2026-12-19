@@ -1,0 +1,805 @@
+{
+  "id": 5506,
+  "name": "CKy 额外规则",
+  "author": "CKylinMC",
+  "supportUri": "https://github.com/CKylinMC/gkd-rule-extras",
+  "version": 26,
+  "categories": [
+    {
+      "key": 0,
+      "name": "启动广告",
+      "enable": true
+    },
+    {
+      "key": 1,
+      "name": "启动弹窗",
+      "enable": true
+    },
+    {
+      "key": 2,
+      "name": "次要启动弹窗",
+      "enable": false
+    },
+    {
+      "key": 3,
+      "name": "启动广告（不稳定）",
+      "enable": false
+    },
+    {
+      "key": 4,
+      "name": "启动弹窗（不稳定）",
+      "enable": false
+    }
+  ],
+  "apps": [
+    {
+      "id": "com.apkpure.aegon",
+      "name": "APKPure",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            ".main.activity.SplashActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": false,
+              "matches": "TextView[text$=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/i/21175949"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.baidu.searchbox",
+      "name": "百度",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "com.baidu.searchbox.MainActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/i/15389147"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.baidu.BaiduMap",
+      "name": "百度地图",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "com.baidu.baidumaps.MapsActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[vid=\"yellow_banner_close\"]",
+              "snapshotUrls": "https://i.gkd.li/i/21115776"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.baidu.tieba",
+      "name": "百度贴吧",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "com.baidu.tieba.tblauncher.MainTabActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text^=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/i/15389156"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.bankofbeijing.mobilebanking",
+      "name": "北京银行",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "com.yitong.mobile.biz.launcher.app.guide.GuideActivity"
+          ],
+          "rules": [
+            {
+              "fastQuery": true,
+              "matches": "[text=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/import/13028907"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.zuoyou.center",
+      "name": "北通游戏厅",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动弹窗（不稳定）",
+          "activityIds": [
+            "com.zuoyou.center.ui.activity.MainActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 30000,
+              "fastQuery": true,
+              "matches": "FrameLayout > FrameLayout > FrameLayout > RelativeLayout > ImageView[id=`com.zuoyou.center:id/iv_close_icon`]",
+              "snapshotUrls": "https://i.gkd.li/import/12827322"
+            }
+          ]
+        },
+        {
+          "key": 2,
+          "name": "启动广告",
+          "activityIds": [
+            "com.zuoyou.center.ui.activity.SplashActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text^=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/import/13029162"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.bianlifeng.customer.android",
+      "name": "便利蜂",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告-加盟弹窗",
+          "activityIds": [
+            "com.rnx.react.activityfork.RNXActivity1"
+          ],
+          "rules": [
+            {
+              "matchTime": 30000,
+              "fastQuery": true,
+              "matches": "[text^=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/import/12827340"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tv.danmaku.bili",
+      "name": "哔哩哔哩",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "tv.danmaku.bili.MainActivityV2"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text^=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/i/15389013"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "make.more.r2d2.cellular_z",
+      "name": "Cellular-Z",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "make.more.r2d2.cellular_z.activity.SplashGMActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/import/12827258"
+            },
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "@View <4 FrameLayout <2 FrameLayout < [vid=\"splash_container\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24486535"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.kuangxiangciweimao.novel",
+      "name": "刺猬猫阅读",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动弹窗（不稳定）-主页节日弹窗",
+          "activityIds": [
+            "com.kuangxiangciweimao.novel.activity.frame.MainFrameActivity"
+          ],
+          "rules": [
+            {
+              "fastQuery": true,
+              "matchTime": 10000,
+              "matches": "FrameLayout > LinearLayout > FrameLayout > RelativeLayout > FrameLayout > RelativeLayout > RelativeLayout > ImageView[id=`com.kuangxiangciweimao.novel:id/imgclose`]",
+              "snapshotUrls": "https://i.gkd.li/import/12836699"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.coolapk.market",
+      "name": "酷安",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告（不稳定）",
+          "activityIds": [
+            "com.coolapk.market.view.main.MainActivity"
+          ],
+          "rules": [
+            {
+              "fastQuery": true,
+              "matchTime": 10000,
+              "matches": "@ViewGroup < ViewGroup <3 ViewGroup < ViewGroup < FrameLayout < FrameLayout <3 FrameLayout < FrameLayout <2 FrameLayout <2 FrameLayout < FrameLayout < [vid=\"ad_container\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24307722"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.dianping.v1",
+      "name": "大众点评",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动弹窗-红包弹窗广告",
+          "activityIds": [
+            "com.dianping.v1.NovaMainActivity"
+          ],
+          "rules": [
+            {
+              "fastQuery": true,
+              "matches": "[id=\"com.dianping.v1:id/operate_cross_icon\"]",
+              "snapshotUrls": "https://i.gkd.li/i/15389169"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.alibaba.android.rimet",
+      "name": "钉钉",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "com.alibaba.android.rimet.biz.SplashAdvertiseActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[id=\"com.alibaba.android.rimet:id/splash_advertise_pass_text\"]",
+              "snapshotUrls": "https://i.gkd.li/i/15509285"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.wm.dmall",
+      "name": "多点",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "com.wm.dmall.MainActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "matches": "[text=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/import/12827365"
+            }
+          ]
+        },
+        {
+          "key": 2,
+          "name": "启动弹窗-红包弹窗广告",
+          "activityIds": [
+            "com.wm.dmall.MainActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 30000,
+              "fastQuery": true,
+              "matches": "[id=\"com.wm.dmall:id/iv_close\"]",
+              "snapshotUrls": "https://i.gkd.li/import/12827375"
+            }
+          ]
+        },
+        {
+          "key": 3,
+          "name": "启动弹窗-促销广告",
+          "activityIds": [
+            "com.wm.dmall.MainActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 30000,
+              "fastQuery": true,
+              "matches": "[id=\"com.wm.dmall:id/iv_close\"]",
+              "snapshotUrls": "https://i.gkd.li/import/12827375"
+            },
+            {
+              "matchTime": 30000,
+              "fastQuery": true,
+              "matches": "[vid=\"advert_close\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24303637"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.fcbox.hiveconsumer",
+      "name": "丰巢",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "kt.com.fcbox.hiveconsumer.app.business.splashad.SplashActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text^=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/i/15389025"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.ai.obc.cbn.app",
+      "name": "中国广电",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            ".ui.other.activity.SplashActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[vid=\"tvTg\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24308332"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.jd.jrapp",
+      "name": "京东金融",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "com.jd.jrapp.bm.mainbox.main.MainActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text^=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/i/15389036"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cn.kaiheila",
+      "name": "KOOK",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "cn.kaiheila.ad.UbixMaxSplashActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[id=\"cn.kaiheila:id/timerTv\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24307417"
+            },
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[vid=\"ptgSkipLayout\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24308214"
+            },
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text^=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24308264"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.yek.android.kfc.activitys",
+      "name": "肯德基",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "com.yum.android.superkfc.ui.v5.HomeV5Activity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text$=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/i/15389047"
+            }
+          ]
+        },
+        {
+          "key": 2,
+          "name": "启动广告",
+          "activityIds": [
+            "com.yum.brandkfc.ui.SplashProgressNewDialog"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[vid=\"splash_tv_3\"]",
+              "snapshotUrls": "https://i.gkd.li/i/21175781"
+            }
+          ]
+        },
+        {
+          "key": 3,
+          "name": "启动弹窗",
+          "activityIds": [
+            "com.yek.android.kfc.activitys"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[vid=\"common_iv_close\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24303716"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.mcdonalds.gma.cn",
+      "name": "麦当劳",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "com.mcdonalds.gma.cn.activity.LaunchActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[vid=\"tv_skip\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24303646"
+            }
+          ]
+        },
+        {
+          "key": 1,
+          "name": "启动弹窗",
+          "activityIds": [
+            "com.mcdonalds.gma.cn.activity.MainActivity"
+          ],
+          "rules": [
+            {
+              "delayTime": 1000,
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[vid=\"iv_ad_close\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24303687"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.sankuai.meituan",
+      "name": "美团",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "com.meituan.android.pt.homepage.activity.MainActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text^=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/i/15388995"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.sfacg",
+      "name": "菠萝包轻小说",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "com.sf.ui.launcher.LauncherActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 5000,
+              "matchDelay": 100,
+              "matches": "@View <3 FrameLayout <2 FrameLayout < FrameLayout < [vid=\"layoutAdContainer\"]",
+              "snapshotUrls": "https://i.gkd.li/i/27423972"
+            },
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text^=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/i/15388797"
+            },
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[id=\"cj.mobile.wm.allmodules:id/wm_splash_jump_tv\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24486435"
+            }
+          ]
+        },
+        {
+          "key": 2,
+          "name": "启动弹窗",
+          "activityIds": [
+            "com.sf.ui.main.MainActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[vid=\"imgClose\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24303695"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.liuzh.deviceinfo",
+      "name": "设备信息by流舟",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            ".splash.SplashActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24486507"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.taobao.taobao",
+      "name": "淘宝",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动弹窗-弹窗红包广告",
+          "activityIds": [
+            "com.taobao.tao.welcome.Welcome"
+          ],
+          "rules": [
+            {
+              "fastQuery": true,
+              "matchTime": 10000,
+              "matches": "FrameLayout > LinearLayout > FrameLayout > FrameLayout > FrameLayout > FrameLayout > RelativeLayout > FrameLayout > ImageView[desc=`关闭按钮`]",
+              "snapshotUrls": "https://i.gkd.li/import/12827407"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.sina.weibo",
+      "name": "微博",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "com.sina.weibo.SplashActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text=\"跳过\"]",
+              "snapshotUrls": "https://i.gkd.li/i/15389202"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.max.xiaoheihe",
+      "name": "小黑盒",
+      "groups": [
+        {
+          "key": 1,
+          "name": "次要启动弹窗",
+          "activityIds": [
+            ".MainActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[text=\"签到成功!\"] +3 [vid=\"cv_confirm\"] > [text=\"确定\"]",
+              "snapshotUrls": "https://i.gkd.li/i/21175886"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.xiaomi.shop",
+      "name": "小米商城",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动弹窗",
+          "activityIds": [
+            ".activity.MainTabActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[vid=\"skip\"]",
+              "snapshotUrls": "https://i.gkd.li/i/21175911"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.youdao.dict",
+      "name": "有道词典",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            "com.youdao.dict.activity.DictSplashActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[vid=\"skip_top_view\"]",
+              "snapshotUrls": "https://i.gkd.li/i/24307463"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.csii.bj.ui",
+      "name": "掌上京彩",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            ".launcherlibrary.app.activity.MainActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[vid=\"rl_all\"] > [vid=\"window_close\"]",
+              "snapshotUrls": "https://i.gkd.li/i/21175918"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.zhihu.android",
+      "name": "知乎",
+      "groups": [
+        {
+          "key": 1,
+          "name": "启动广告",
+          "activityIds": [
+            ".app.ui.activity.LauncherActivity"
+          ],
+          "rules": [
+            {
+              "matchTime": 10000,
+              "fastQuery": true,
+              "matches": "[vid=\"btn_skip\"]",
+              "snapshotUrls": "https://i.gkd.li/i/21175024"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

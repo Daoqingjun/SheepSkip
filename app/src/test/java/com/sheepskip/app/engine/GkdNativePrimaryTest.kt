@@ -106,13 +106,39 @@ class GkdNativePrimaryTest {
 
     @Test fun allBundledBrandDefinitionsTranslateAndCompileWithoutPerAppPatches() {
         val loaded = GkdRuleDocument.load(GkdRuleDocument.parse(File("src/main/assets/rules_brand.json").readText()), RuleSource.GKD)
-        assertEquals(62, loaded.models.size)
-        assertEquals(62, loaded.subscription.apps.sumOf { a -> a.groups.sumOf { it.rules.size } })
+        val nativeCount = loaded.subscription.apps.sumOf { a -> a.groups.sumOf { it.rules.size } }
+        assertEquals(68, nativeCount)
+        assertEquals(nativeCount, loaded.models.size)
         loaded.subscription.apps.forEach { a -> a.groups.forEach { assertNull(it.validationError) } }
-        assertEquals(62, loaded.models.map { it.id }.distinct().size)
+        assertEquals(nativeCount, loaded.models.map { it.id }.distinct().size)
+        assertEquals("com.shengjingbank.mobile.cust", loaded.models.single { it.id == "brand_shengjingbank_home_fullscreen_ad_close" }.pkg)
         val cmcc = loaded.models.single { it.id == "brand_cmcc_splash_video_pos" }
         assertNotNull(cmcc.position)
         assertEquals("width*0.13", cmcc.position!!.right)
+    }
+
+    @Test fun shengjingHomeRuleUsesFullResourceIdAndRemainsEligibleForLaterPopups() {
+        val loaded = GkdRuleDocument.load(GkdRuleDocument.parse(File("src/main/assets/rules_brand.json").readText()), RuleSource.GKD)
+        val rule = loaded.models.single { it.id == "brand_shengjingbank_home_fullscreen_ad_close" }
+        assertEquals(listOf("com.csii.iap.ui.HomeActivity"), rule.activityIds)
+        assertEquals("[id=\"com.csii:id/im_close_popupwindow\"][visibleToUser=true]", rule.matchSelector)
+        var clock = 30_000L
+        val catalog = GkdExecutionCatalog(emptyList(), emptyList(), RuleRuntime(now = { clock }),
+            { null }, { _, _ -> true }, nativeDocuments = listOf(loaded))
+        fun rulesAt(activity: String) = ForegroundRuleSnapshot(TopActivity(rule.pkg, activity), false,
+            catalog.summary(rule.pkg)).currentRules.filter { catalog.identities[it]?.id == rule.id }
+        assertTrue(rulesAt("com.csii.iap.ui.LoginActivity").isEmpty())
+        val popup = rulesAt("com.csii.iap.ui.HomeActivity").single()
+        clock += 30_000L
+        assertEquals(RuleStatus.Ready, popup.status)
+        popup.trigger()
+        assertEquals(RuleStatus.Cooldown, popup.status)
+        clock += 1500L
+        assertEquals(RuleStatus.Ready, popup.status)
+        assertEquals(1500L, rule.nativeActionCdMs)
+        assertEquals("full_ad", rule.skipType)
+        assertTrue(com.sheepskip.app.SkipService.financialRuleAllowed(
+            com.sheepskip.app.SkipService.PaymentPage.HOME, rule, rule.pkg))
     }
 
     @Test fun duplicateSupplementMatchesDispatchOnlyOneActionPerPass() = runBlocking {

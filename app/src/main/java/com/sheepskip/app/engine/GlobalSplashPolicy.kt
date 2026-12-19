@@ -1,5 +1,28 @@
 package com.sheepskip.app.engine
 
+/** Check the actual matched node, including anyMatches alternatives. No extra tree query. */
+internal object SplashTargetGuard {
+    fun isBili(pkg: String) = pkg == "tv.danmaku.bili" || pkg == "tv.danmaku.bilibilihd"
+    private val control = Regex("(?i)danma?ku|danmu|弹幕|彈幕|player|片[头頭尾]|skip\\s+(intro|credits)|跳[过過](视频|視頻)|搜索|search|[0-9]{1,2}[:：][0-9]{2}")
+    private val explicitSkip = Regex("(?i)跳\\s*[过過]|skip")
+    private val widgets = setOf("Switch", "SwitchCompat", "CheckBox", "RadioButton", "ToggleButton", "EditText", "ProgressBar", "SeekBar")
+    private val playerPage = Regex("(?i)UnitedBizDetails|VideoDetail|VideoPlayer|PlayerActivity|SearchActivity|LiveRoom")
+
+    fun accepts(bili: Boolean, activity: String?, id: String?, text: String?, desc: String?, cls: String?,
+        checkable: Boolean, editable: Boolean): Boolean {
+        if (checkable || editable || cls?.substringAfterLast('.') in widgets) return false
+        val vid = id?.substringAfterLast('/')
+        if (control.containsMatchIn("$vid $text $desc")) return false
+        if (!bili) return true
+        if (playerPage.containsMatchIn(activity.orEmpty())) return false
+        return when (GlobalSplashPolicy.evidence(text, desc, vid)) {
+            GlobalSplashPolicy.Evidence.TEXT -> explicitSkip.containsMatchIn("$text $desc")
+            GlobalSplashPolicy.Evidence.VIEW_ID -> true
+            else -> false
+        }
+    }
+}
+
 internal object NetdiskSplashTarget {
     const val PACKAGE = "com.baidu.netdisk"
     const val VIEW_ID = "$PACKAGE:id/vilon_close_text"
@@ -23,17 +46,20 @@ internal object NetdiskSplashTarget {
     }
 }
 
-/** 已复现误触的开屏宿主只允许稳定、明确的跳过叶节点，不回退触摸或祖先。 */
+/** 道聚城开屏只接受明确的跳过叶节点或直接包裹它的小控件，不回退坐标点击。 */
 internal object SplashNodeClickPolicy {
     // 2026-12-10：用户撤销天猫、迅雷及彩云的额外误触限制，全部走原生动作。
-    // 保留旧验证源码用于历史对照，不再对任何应用启用。
-    private val packages = emptySet<String>()
-    fun applies(pkg: String, category: RuleCategory): Boolean = pkg in packages && category == RuleCategory.SPLASH
+    const val DJCITY = "com.tencent.djcity"
+    fun applies(pkg: String, category: RuleCategory): Boolean = pkg == DJCITY && category == RuleCategory.SPLASH
+
+    fun useNode(action: String?, positioned: Boolean, swipe: Boolean, region: Boolean): Boolean =
+        !positioned && !swipe && !region && action in listOf(null, "click", "clickCenter", "clickNode")
 
     data class Target(val pkg: String?, val windowId: Int, val id: String?, val bounds: GlobalSplashPolicy.Box,
         val text: String?, val desc: String?, val childCount: Int, val visible: Boolean,
         val enabled: Boolean, val clickable: Boolean, val editable: Boolean, val scrollable: Boolean,
-        val supportsClick: Boolean)
+        val supportsClick: Boolean, val className: String? = null, val focusable: Boolean = false,
+        val longClickable: Boolean = false)
 
     fun accepts(before: Target, fresh: Target, pkg: String, windowId: Int, screenWidth: Int, screenHeight: Int): Boolean =
         fresh.pkg == pkg && fresh.windowId == windowId && windowId >= 0 && before.pkg == pkg &&
@@ -45,11 +71,25 @@ internal object SplashNodeClickPolicy {
             fresh.supportsClick && XunleiSplashClick.hasSkipLabel(before.text, before.desc) &&
             XunleiSplashClick.hasSkipLabel(fresh.text, fresh.desc)
 
-    /** 天猫自绘跳过文字不可点时，只接受直接父级的纯跳过/倒计时小胶囊。 */
+    /** 录制可能命中外框本身。前后必须是同一位置的唯一跳过文字，不递归找子孙。 */
+    fun acceptsSelectedCapsule(before: Target, fresh: Target, beforeChildren: List<Target>, children: List<Target>,
+        pkg: String, windowId: Int, screenWidth: Int, screenHeight: Int): Boolean {
+        if (pkg != DJCITY || !before.clickable || !before.supportsClick) return false
+        fun skipIndex(items: List<Target>) = items.indices.singleOrNull {
+            XunleiSplashClick.hasSkipLabel(items[it].text, items[it].desc)
+        }
+        val index = skipIndex(children) ?: return false
+        if (skipIndex(beforeChildren) != index) return false
+        val old = beforeChildren[index]
+        return acceptsCapsule(old, children[index], before, fresh, beforeChildren, children,
+            pkg, windowId, screenWidth, screenHeight)
+    }
+
+    /** 跳过文字不可点时，只接受直接父级的纯跳过/倒计时小胶囊。 */
     fun acceptsCapsule(beforeLeaf: Target, freshLeaf: Target, before: Target, fresh: Target,
         beforeChildren: List<Target>, children: List<Target>, pkg: String, windowId: Int,
         screenWidth: Int, screenHeight: Int): Boolean {
-        if (pkg != "com.alibaba.ailabs.tg" || freshLeaf.clickable ||
+        if ((pkg != "com.alibaba.ailabs.tg" && pkg != DJCITY) || freshLeaf.clickable ||
             !accepts(beforeLeaf.copy(clickable = true, supportsClick = true),
                 freshLeaf.copy(clickable = true, supportsClick = true), pkg, windowId, screenWidth, screenHeight)) return false
         if (fresh.childCount !in 1..3 || children.size != fresh.childCount || beforeChildren.size != children.size ||
@@ -60,10 +100,29 @@ internal object SplashNodeClickPolicy {
             !fresh.bounds.contains(freshLeaf.bounds) || fresh.bounds.width >= screenWidth / 3 ||
             fresh.bounds.height >= screenHeight / 12 || fresh.bounds.area > screenWidth.toLong() * screenHeight / 40) return false
         if (children.none { it == freshLeaf }) return false
-        for ((old, child) in beforeChildren.zip(children)) {
+        // 道聚城的倒计时与跳过文字之间有一根可能被标为不可见的竖线。只认这一个位置，且前后结构一致。
+        fun hasDivider(parent: Target, items: List<Target>, leaf: Target): Boolean {
+            if (parent.className != "android.widget.LinearLayout" || items.size != 3 || items[2] != leaf) return false
+            val (count, line, skip) = items
+            val b = line.bounds
+            return count.visible && count.enabled && !count.clickable && !count.supportsClick &&
+                GlobalSplashPolicy.isCountdown(count.text, count.desc) && skip.visible && skip.enabled &&
+                !skip.clickable && XunleiSplashClick.hasSkipLabel(skip.text, skip.desc) &&
+                line.className == "android.view.View" && line.id == null && line.text.isNullOrBlank() &&
+                line.desc.isNullOrBlank() && !line.clickable && !line.supportsClick && !line.focusable &&
+                !line.longClickable && b.width <= b.height / 4 && b.width <= parent.bounds.width / 20 &&
+                count.bounds.right <= b.left && b.right <= skip.bounds.left &&
+                b.top >= maxOf(count.bounds.top, skip.bounds.top) && b.bottom <= minOf(count.bounds.bottom, skip.bounds.bottom)
+        }
+        for (index in children.indices) {
+            val old = beforeChildren[index]
+            val child = children[index]
             if (old.pkg != pkg || child.pkg != pkg || old.windowId != windowId || child.windowId != windowId ||
-                old.id != child.id || old.bounds != child.bounds || child.childCount != 0 || !child.visible ||
+                old.id != child.id || old.bounds != child.bounds || child.childCount != 0 ||
                 !child.enabled || child.editable || child.scrollable || !fresh.bounds.contains(child.bounds)) return false
+            if (pkg == DJCITY && index == 1 && old == child && hasDivider(before, beforeChildren, beforeLeaf) &&
+                hasDivider(fresh, children, freshLeaf)) continue
+            if (!old.visible || !child.visible) return false
             if ((!XunleiSplashClick.hasSkipLabel(old.text, old.desc) &&
                     !GlobalSplashPolicy.isCountdown(old.text, old.desc)) ||
                 (!XunleiSplashClick.hasSkipLabel(child.text, child.desc) &&

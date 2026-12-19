@@ -12,6 +12,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.sheepskip.app.data.LearnCandidate
 import com.sheepskip.app.data.Settings
 import com.sheepskip.app.data.SkipRecord
@@ -30,8 +31,9 @@ internal object XunleiSplashClick {
     const val PACKAGE = "com.xunlei.downloadprovider"
     private val countdownLabel = Regex("[0-9]{1,2}\\s*[|｜]\\s*跳[过過]")
 
-    // 与原生宿主共用停用入口，旧链也不得重新叠加已撤销的迅雷限制。
-    fun applies(pkg: String, category: RuleCategory): Boolean = SplashNodeClickPolicy.applies(pkg, category)
+    // 旧迅雷限制保持停用；道聚城需先校验不可点击的文字，不能在入口拒绝它。
+    @Suppress("UNUSED_PARAMETER")
+    fun applies(pkg: String, category: RuleCategory): Boolean = false
 
     fun allowsAction(action: ActionKind): Boolean = action == ActionKind.CLICK || action == ActionKind.CLICK_NODE
 
@@ -64,6 +66,29 @@ internal inline fun <W> hasSingleScanWindow(windows: List<W>, rootId: Int?,
     return found
 }
 
+internal fun isRecordingClick(type: Int) = type == AccessibilityEvent.TYPE_VIEW_CLICKED
+
+/** Only the primary display's unambiguous foreground application can own a recording. */
+internal data class RecordingWindow(val id: Int, val application: Boolean, val focused: Boolean, val active: Boolean) {
+    companion object {
+        fun select(windows: List<RecordingWindow>): RecordingWindow? {
+            val foreground = windows.filter { it.focused || it.active }
+            return foreground.singleOrNull()?.takeIf { it.application && it.id >= 0 }
+        }
+    }
+}
+
+internal class RecordingUnavailable(val reason: String, message: String) : IllegalStateException(message)
+
+internal data class RecordingTarget(val pkg: String, val windowId: Int, val pageReady: Boolean) {
+    fun requireReady(previous: RecordingTarget? = null): String {
+        if (previous != null && (previous.windowId != windowId || previous.pkg != pkg))
+            throw RecordingUnavailable("window_changed", "未录制：目标窗口已切换")
+        if (!pageReady) throw RecordingUnavailable("missing_activity", "未录制：系统尚未提供当前页面身份")
+        return pkg
+    }
+}
+
 /**
  * 跳过引擎: 规则匹配 + 动作执行 + 自学习。
  */
@@ -73,7 +98,7 @@ class RuleEngine(
     private val repo: RuleRepository,
     private val store: Store,
     private val onSkip: (SkipRecord, Boolean) -> Unit,
-    private val onLearn: (LearnCandidate) -> Unit,
+    private val onLearn: (LearnCandidate) -> Boolean,
     private val onRuleHit: (SkipRecord) -> Unit = {}
 ) {
     /**
@@ -103,11 +128,13 @@ class RuleEngine(
                 (service as? com.sheepskip.app.SkipService)?.directMarkActive != true },
             // Native GKD filters IME event metadata; never drop the selected IME's settings app wholesale.
             selectedInputMethod = { imePackages.selectedAppId },
+            operationAllowed = ::manualEventsAllowed,
+            confirmedWindow = ::confirmedCaptureWindow,
             actionAllowed = { rule, node ->
                 val owner = node.packageName?.toString().orEmpty()
                 val financial = service as? com.sheepskip.app.SkipService
                 val permitted = !com.sheepskip.app.SkipService.isFinancialHost(owner) ||
-                    (rule.category == RuleCategory.SPLASH && financial?.financialLaunchAllowed(owner, node.windowId) == true)
+                    financial?.financialActionAllowed(owner, node.windowId, rule) == true
                 /* 2026-12-04: native GKD wins. Retained for comparison, not stacked on native actions:
                 val nodeAction = rule.actionKind.isNodeOnly ||
                     ((rule.actionKind == ActionKind.CLICK || rule.actionKind == ActionKind.LONG_CLICK) && node.isClickable)
@@ -121,7 +148,9 @@ class RuleEngine(
                         node.text?.toString(), node.contentDescription?.toString(), node.viewIdResourceName) == null
                 })
                 */
-                permitted && (service as? com.sheepskip.app.SkipService)?.directMarkActive != true
+                permitted && !(waitingForApp != null && recordable(owner)) &&
+                    !(settings.captureEnabled && settings.capturePkg == owner) &&
+                    (service as? com.sheepskip.app.SkipService)?.directMarkActive != true
             },
             completed = completed@{ rule, top, result, route, recordSession ->
                 // Native `none` acknowledges recognition for prerequisites, not a physical skip.
@@ -149,35 +178,72 @@ class RuleEngine(
     }
 
     private class NativeServiceEvent(val event: AccessibilityEvent,
-        val activity: (String?, String?) -> String?, val captureSince: Long) : AutoCloseable {
+        val activity: (String?, String?) -> String?, val captureSince: Long, val learning: SnapshotWindow?) : AutoCloseable {
         val key = li.gkd.app.matching.input.MatchEventKey(
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
                 li.gkd.app.matching.input.MatchEventKind.Content else li.gkd.app.matching.input.MatchEventKind.WindowState,
             event.packageName?.toString().orEmpty(), event.className?.toString().orEmpty())
         @Suppress("DEPRECATION") override fun close() { event.recycle() }
     }
+    private val snapshotHint = SnapshotPageHint()
     private val nativeIngress = GkdServiceEventQueue<NativeServiceEvent>(64, { it.key }, { it.close() },
         post = { handler.post(it) },
         consume = { owned, current ->
-            if (current() && !disposed && !paymentSuspended && !settings.silentMode && screenWorkAllowed()) {
-                if (owned.event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            if (current() && manualEventsAllowed()) {
+                if (isRecordingClick(owned.event.eventType)) {
+                    gkdHost.operation(owned.event)
                     onUserClick(owned.event) { current() && settings.captureSince == owned.captureSince }
                 } else {
                     val activity = if (owned.event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
                         owned.activity(owned.key.appId, owned.key.name) else null
-                    if (current()) gkdHost.event(owned.event, activity)
+                    if (current()) {
+                        val learning = owned.learning
+                        if (owned.event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                            owned.key.appId != service.packageName && owned.key.appId != "com.android.systemui" &&
+                            !isLauncher(owned.key.appId) && !isSelectedInputMethod(owned.key.appId) &&
+                            (android.os.Build.VERSION.SDK_INT < 33 || owned.event.displayId == android.view.Display.DEFAULT_DISPLAY)) {
+                            snapshotHint.observe(owned.event.windowId, owned.key.appId, activity, owned.event.eventTime,
+                                li.gkd.app.util.monotonicTimeMillis())
+                        }
+                        if (learning != null) {
+                            if (learning === (service as? com.sheepskip.app.SkipService)?.snapshotWindow &&
+                                owned.event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                                owned.key.appId != service.packageName &&
+                                (android.os.Build.VERSION.SDK_INT < 33 || owned.event.displayId == android.view.Display.DEFAULT_DISPLAY)) {
+                                learning.observe(owned.event.windowId, owned.key.appId, activity, owned.event.eventTime,
+                                    launcher = isLauncher(owned.key.appId))
+                            }
+                        } else if (!paymentSuspended) gkdHost.event(owned.event, activity)
+                    }
                 }
             }
         },
         onFailure = { RunLog.w("GKD ingress failed: ${it.javaClass.simpleName}") })
 
+    /** Invalidate pending actions even if there is no further accessibility event during learning. */
+    internal fun pauseForSnapshot() {
+        nativeIngress.invalidate()
+        if (disposed) return
+        val confirmed = if (gkdHostDelegate.isInitialized()) {
+            gkdHost.pause()
+            gkdHost.takeSnapshotRoot()
+        } else null
+        val evidence = snapshotHint.current(confirmed)
+        (service as? com.sheepskip.app.SkipService)?.snapshotWindow?.attach(evidence, snapshotHint.current())
+    }
+
+    private fun manualEventsAllowed() = !disposed && !settings.silentMode && screenWorkAllowed() &&
+        (!paymentSuspended || (service as? com.sheepskip.app.SkipService)?.manualInputRequested() == true)
+
     /** One bounded queue before handler.post; recording source reads use the same background lane. */
     @Suppress("DEPRECATION")
     fun enqueueNativeEvent(event: AccessibilityEvent, activity: (String?, String?) -> String?) {
-        if (!GkdExecutionHost.READY_FOR_DEVICE || disposed || paymentSuspended ||
-            settings.silentMode || !screenWorkAllowed()) return
-        nativeIngress.offer(accept = { !disposed && !paymentSuspended && !settings.silentMode && screenWorkAllowed() }) {
-            NativeServiceEvent(AccessibilityEvent.obtain(event), activity, settings.captureSince)
+        if (!GkdExecutionHost.READY_FOR_DEVICE || !manualEventsAllowed()) return
+        val learning = (service as? com.sheepskip.app.SkipService)?.snapshotWindow
+        if (learning != null && event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        nativeIngress.offer(accept = ::manualEventsAllowed) {
+            val batch = if (finishingBatch != 0L) 0L else settings.captureSince
+            NativeServiceEvent(AccessibilityEvent.obtain(event), activity, batch, learning)
         }
     }
     private val mergedScanWake = RuleScanRequests(System::currentTimeMillis,
@@ -281,8 +347,11 @@ class RuleEngine(
     fun setPaymentQuiet(on: Boolean) {
         if (paymentSuspended == on) return
         paymentSuspended = on
-        if (on) nativeIngress.invalidate()
-        if (on && gkdHostDelegate.isInitialized()) gkdHost.pause()
+        if (on && (service as? com.sheepskip.app.SkipService)?.manualInputRequested() != true) nativeIngress.invalidate()
+        if (on && gkdHostDelegate.isInitialized()) {
+            gkdHost.pause()
+            gkdHost.forgetSnapshotRoot()
+        }
         post {
             if (paymentSuspended) cancelRuleWork()
             else if (!paused && !disposed) {
@@ -296,7 +365,11 @@ class RuleEngine(
     fun onSilentModeChanged() {
         if (settings.silentMode) {
             nativeIngress.invalidate()
-            if (!disposed && gkdHostDelegate.isInitialized()) gkdHost.pause()
+            snapshotHint.clear()
+            if (!disposed && gkdHostDelegate.isInitialized()) {
+                gkdHost.pause()
+                gkdHost.forgetSnapshotRoot()
+            }
         }
         post {
             if (disposed) return@post
@@ -354,6 +427,8 @@ class RuleEngine(
     }
 
     fun dispose() {
+        waitingForApp = null
+        if (settings.captureEnabled) stopCapture("服务断连")
         synchronized(gkdHostDelegate) {
             disposed = true
             if (gkdHostDelegate.isInitialized()) gkdHostDelegate.value.close()
@@ -1331,8 +1406,6 @@ class RuleEngine(
         const val POWER_CHECK_MS = 2_000L
             /** 拦截请求汇总的最短打印间隔 */
         const val HOLD_LOG_MS = 12_000L
-        /** 截屏后静默多久 (截图存盘 + 浮窗显示) */
-        const val SCREENSHOT_QUIET_MS = 2_500L
         /**
          * 多久之内再次见到同一个包, 就算「从后台切回来」而不是冷启动。
          *
@@ -1644,7 +1717,11 @@ class RuleEngine(
     fun setScreenOn(on: Boolean) {
         if (!disposed) screenTransitions.submit(on)
         if (!on) nativeIngress.invalidate()
-        if (!on && !disposed && gkdHostDelegate.isInitialized()) gkdHost.pause()
+        if (!on) snapshotHint.clear()
+        if (!on && !disposed && gkdHostDelegate.isInitialized()) {
+            gkdHost.pause()
+            gkdHost.forgetSnapshotRoot()
+        }
     }
 
     /** Coalesced screen work; the native host applies GKD ScreenOn resets after confirmation. */
@@ -1658,10 +1735,10 @@ class RuleEngine(
         stopSplashScan()
         // Retain legacy bookkeeping; native ScreenOn owns its rule-state reset below.
         idleSince = 0L
-        screenshotQuietUntil = 0L
         // A real screen transition must not reuse a pre-transition power sample.
         lastPowerCheck = 0L
         if (!on) {
+            if (settings.captureEnabled) stopCapture("息屏")
             RunLog.i("SCREEN off 息屏, 停止全部扫描 rev=$revision")
             return
         }
@@ -2528,8 +2605,7 @@ class RuleEngine(
         val session = sessionStart
         if (session == 0L || currentPkg != owner || lastForegroundPkg != owner) return
         fun current() = !disposed && screenWorkAllowed() && !paymentSuspended && !settings.silentMode &&
-            currentPkg == owner && sessionPkg == owner && sessionStart == session && lastForegroundPkg == owner &&
-            !screenshotQuiet(System.currentTimeMillis())
+            currentPkg == owner && sessionPkg == owner && sessionStart == session && lastForegroundPkg == owner
         deferredScan.requestWhenReady(
             readyAt = { maxOf(now + 200L, lastUserInputAt + INPUT_QUIET_MS + 120L) },
             stillCurrent = ::current,
@@ -2641,11 +2717,6 @@ class RuleEngine(
          */
         if (pkg != null && isSystemUiOverlay(pkg) && activeWindowIsSystemUi()) {
             noteHold(now, "系统界面覆盖")
-            return
-        }
-        if (screenshotQuiet(now)) {
-            blockedDuringShot++
-            noteHold(now, "截屏静默")
             return
         }
         if (isMuted(currentPkg)) return
@@ -2800,10 +2871,6 @@ class RuleEngine(
             }
             if (debugDump) RunLog.i("WIN-UPD pkg=$pkg act=$activity (from windows-changed)")
         }
-        if (screenshotQuiet(now)) {
-            blockedDuringShot++
-            return
-        }
         /*
          * 小窗 / 分屏：没有 Activity 切换, 只有窗口尺寸和层级在变。
          *
@@ -2854,11 +2921,6 @@ class RuleEngine(
      * 所以每次都直接问一句"现在最上层的是谁": 一次根节点读取, 换来的是永远准确的判断,
      * 而且不需要任何超时兜底。
      */
-
-    /** 截屏静默期间挡掉的扫描次数 */
-    private var blockedDuringShot = 0
-    /** 截屏静默截止时刻: 这之前不抓界面树 */
-    @Volatile private var screenshotQuietUntil = 0L
 
     /**
      * 系统界面自己的包名。
@@ -2912,31 +2974,6 @@ class RuleEngine(
             }
         } == true && !paused && !paymentSuspended && !disposed && !settings.silentMode &&
             financialWindowAllowsScan(pkg, windowId)
-    }
-
-    /**
-     * 截屏 / 录屏。
-     *
-     * 截屏的瞬间不应该有跳过动作: 用户想要的是眼前这一屏, 不是被点掉之后的下一屏。
-     * 这里只做短暂静默 (截屏落盘 + 系统浮窗的时间足够), 过后自动恢复。
-     */
-    fun onScreenshot() {
-        val now = System.currentTimeMillis()
-        if (now < screenshotQuietUntil) return
-        screenshotQuietUntil = now + SCREENSHOT_QUIET_MS
-        RunLog.i("SHOT 检测到截屏, 静默 ${SCREENSHOT_QUIET_MS}ms")
-    }
-
-    private fun screenshotQuiet(now: Long): Boolean {
-        if (now >= screenshotQuietUntil) {
-            if (blockedDuringShot > 0) {
-                RunLog.i("SHOT off 截屏静默结束, 期间拦下 $blockedDuringShot 次扫描"
-                )
-                blockedDuringShot = 0
-            }
-            return false
-        }
-        return true
     }
 
     private fun noteHold(now: Long, why: String) {
@@ -3456,10 +3493,13 @@ class RuleEngine(
 
     /** 用户手动点击 (自学习入口) */
     fun onUserClick(event: AccessibilityEvent, current: () -> Boolean = { true }) {
-        if (!current()) return
+        if (!isRecordingClick(event.eventType) || !current()) return
+        val pkg = event.packageName?.toString() ?: return
+        if (settings.captureEnabled && pkg == settings.capturePkg)
+            RunLog.event("recording.click_received", "pkg" to pkg,
+                "eventType" to event.eventType, "windowId" to event.windowId)
         val now = System.currentTimeMillis()
         if (ActionFeedbackPolicy.isAutomaticClickEcho(now, lastAutoActionAt)) return
-        val pkg = event.packageName?.toString() ?: return
         if (pkg == service.packageName) return
 
         /*
@@ -3478,28 +3518,195 @@ class RuleEngine(
 
     // ---------- 录制式学习 ----------
 
-    /**
-     * 开始录制。
-     *
-     * @param pkg 目标应用；空串表示不限（录所有前台应用里的点击）
-     */
-    fun startCapture(pkg: String) {
+    private fun recordable(pkg: String) = pkg.isNotBlank() && pkg != service.packageName &&
+        !isLauncher(pkg) && !isNoRuleTarget(pkg) && !isSystemUiPkg(pkg) && !isSystemWindow(pkg) &&
+        !isSelectedInputMethod(pkg) &&
+        !settings.isWhitelisted(pkg)
+
+    /** Read only live window metadata and, if needed, one root identity. Never walk a tree here. */
+    @Suppress("DEPRECATION")
+    internal fun captureTarget(): RecordingTarget? {
+        val result = readNodeWithTimeout("recording-window", timeoutMs = 280L) {
+            runCatching {
+                val windows = service.windows
+                try {
+                    val primary = windows.filter { android.os.Build.VERSION.SDK_INT < 30 ||
+                        it.displayId == android.view.Display.DEFAULT_DISPLAY }
+                    val selected = RecordingWindow.select(primary.map { RecordingWindow(it.id,
+                        it.type == AccessibilityWindowInfo.TYPE_APPLICATION, it.isFocused, it.isActive) })
+                        ?: throw RecordingUnavailable(when {
+                            primary.isEmpty() -> "no_windows"
+                            primary.count { it.isFocused || it.isActive } > 1 -> "window_conflict"
+                            primary.any { (it.isFocused || it.isActive) && it.type != AccessibilityWindowInfo.TYPE_APPLICATION } -> "non_app_window"
+                            else -> "no_app_window"
+                        }, "未录制：系统未提供可确认的前台应用窗口")
+                    val id = selected.id
+                    val known = gkdHost.capturePackage(id)
+                    val pkg = if (selected.focused && known != null) known else {
+                        val window = primary.single { it.id == id }
+                        val root = window.root ?: service.rootInActiveWindow
+                            ?: throw RecordingUnavailable("root_unavailable", "未录制：当前窗口无法读取")
+                        try {
+                            check(root.windowId == id) { "窗口已切换，未录制" }
+                            val live = root.packageName?.toString()?.takeIf { it.isNotBlank() }
+                            if (live == null || known != null && known != live)
+                                throw RecordingUnavailable("owner_conflict", "未录制：无法确认当前应用")
+                            live
+                        } finally { root.recycle() }
+                    }
+                    Triple(id, pkg, selected.focused)
+                } finally { windows.forEach { it.recycle() } }
+            }
+        } ?: throw RecordingUnavailable("window_timeout", "未录制：读取前台窗口超时")
+        val (id, pkg, focused) = result.getOrThrow()
+        if (isLauncher(pkg)) return null
+        if (!recordable(pkg)) throw RecordingUnavailable("excluded_app", "系统界面或白名单应用不参与录制")
+        val activity = gkdHost.captureActivity(pkg, id) ?: snapshotActivity(pkg, id)
+        val ready = com.sheepskip.app.SkipService.learningPageAllowed(pkg, activity, service.packageName)
+        RunLog.event("recording.target", "pkg" to pkg, "windowId" to id,
+            "route" to if (focused) "focused" else "active_root",
+            "reason" to if (ready) "identified" else "missing_activity")
+        return RecordingTarget(pkg, id, ready)
+    }
+
+    // 常规路径直接复用原生引擎的确认；窗口切换时悬浮控制器另有一次合并复核。
+    @Volatile internal var waitingForApp: ((String) -> Unit)? = null
+    private fun confirmedCaptureWindow(pkg: String, windowId: Int) {
+        val waiting = waitingForApp ?: return
+        val activity = gkdHost.captureActivity(pkg, windowId) ?: return
+        if (!recordable(pkg) || !com.sheepskip.app.SkipService.learningPageAllowed(pkg, activity, service.packageName)) return
+        gestureCallbackHandler.post {
+            if (waitingForApp === waiting && !disposed && gkdHost.captureActivity(pkg, windowId) == activity) waiting(pkg)
+        }
+    }
+
+    internal fun snapshotActivity(pkg: String, windowId: Int): String? =
+        snapshotHint.forWindow(pkg, windowId, li.gkd.app.util.monotonicTimeMillis())?.activity
+
+    internal fun markedActivity(pkg: String, windowId: Int, learning: SnapshotWindow): String? {
+        require(recordable(pkg) && learning === (service as? com.sheepskip.app.SkipService)?.snapshotWindow) {
+            "目标窗口已变化，请重新录制"
+        }
+        fun focused(id: Int): Boolean {
+            val windows = service.windows
+            return try {
+                windows.any { it.id == id && it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    it.isActive && it.isFocused && (android.os.Build.VERSION.SDK_INT < 30 ||
+                    it.displayId == android.view.Display.DEFAULT_DISPLAY) }
+            } finally {
+                @Suppress("DEPRECATION")
+                windows.forEach { it.recycle() }
+            }
+        }
+        val activity = learning.confirm(pkg, windowId, ::focused) ?: snapshotHint.forWindow(pkg,windowId,
+            li.gkd.app.util.monotonicTimeMillis())?.takeIf {
+                focused(windowId)
+            }?.activity ?: if (gkdHostDelegate.isInitialized() && focused(windowId))
+                gkdHost.snapshotActivity(pkg,windowId)?.takeIf {
+                    com.sheepskip.app.SkipService.learningPageAllowed(pkg,it,service.packageName)
+                } else null
+        if (activity == null && RunLog.isEnabled()) RunLog.event("snapshot.page", "pkg" to pkg,
+            "windowId" to windowId, "reason" to learning.rejection)
+        // A focused app may supply controls without an Activity. This fallback never
+        // supplies an executable page identity, including on financial pages.
+        if (activity == null &&
+            learning.rejection in setOf("missing_activity", "previous_window_expired", "window_changed", "previous_window_mismatch") &&
+            focused(windowId)) return null
+        return checkNotNull(activity) {
+            when (learning.rejection) {
+                "focus_unconfirmed" -> "目标窗口未获得焦点，请收起通知栏后再点快照"
+                "window_changed", "previous_window_mismatch" -> "窗口已切换，请等当前页面稳定后再点快照"
+                "activity_namespace" -> "页面受保护或无法确认归属，未采集"
+                "previous_window_expired" -> "页面信息已过期，未采集"
+                else -> "系统未提供可确认的页面信息，未采集"
+            }
+        }
+    }
+
+    private var captureScene = SkipType.FULL_AD.key
+    private var captureStartUptime = 0L
+    @Volatile private var selectingRecordingBatch = 0L
+
+    @Synchronized internal fun beginRecordingSelection(id: Long) {
+        check(!disposed && settings.captureEnabled && settings.captureSince == id && id > 0 && finishingBatch == 0L) { "录制已结束" }
+        check(selectingRecordingBatch == 0L) { "正在选取控件" }
+        selectingRecordingBatch = id
+    }
+
+    @Synchronized internal fun endRecordingSelection(id: Long) {
+        if (selectingRecordingBatch == id) {
+            // Ignore delayed events originating while the frozen picker was on screen.
+            captureStartUptime = android.os.SystemClock.uptimeMillis()
+            selectingRecordingBatch = 0L
+        }
+    }
+
+    @Synchronized internal fun saveRecordingSelection(candidate: LearnCandidate, id: Long): Boolean {
+        check(!disposed && selectingRecordingBatch == id && settings.captureEnabled &&
+            settings.captureSince == id && finishingBatch == 0L) { "录制已结束，请重新选取" }
+        check(System.currentTimeMillis() - id in 0..CAPTURE_TIMEOUT_MS) { "录制已超时" }
+        val item = LearnedRuleFactory.recordingStep(candidate, id, settings.capturePkg, settings.captureCount)
+        val added = onLearn(item)
+        check(added || com.sheepskip.app.data.AppState.pendingLearns.value.any { it.sameSample(item) }) { "草稿未保存，请重试" }
+        if (added) settings.captureCount = item.step
+        RunLog.event("recording.selection", "pkg" to item.pkg, "session" to id,
+            "count" to settings.captureCount, "reason" to if (added) "saved" else "duplicate")
+        if (settings.captureCount >= CAPTURE_MAX_ITEMS) stopCapture("已录满")
+        return added
+    }
+    private val captureTimeout = Runnable { stopCapture("超时") }
+
+    @Synchronized
+    fun startCapture(pkg: String, scene: String = SkipType.FULL_AD.key) {
+        check(!settings.captureEnabled) { "录制正在进行" }
+        require(recordable(pkg)) {
+            "请选择非系统、非白名单的目标应用"
+        }
+        require(SkipType.of(scene) in setOf(SkipType.SPLASH, SkipType.FULL_AD, SkipType.LOCAL_AD, SkipType.SEGMENT_AD))
+        require(!disposed && !settings.silentMode && screenWorkAllowed()) { "服务暂不可录制" }
+        handler.removeCallbacks(captureTimeout)
+        captureScene = scene
         settings.capturePkg = pkg
         settings.captureSince = System.currentTimeMillis()
         settings.captureCount = 0
+        captureStartUptime = android.os.SystemClock.uptimeMillis()
         settings.captureEnabled = true
-        RunLog.i("CAPTURE start pkg=${if (pkg.isEmpty()) "*" else pkg}")
+        handler.postDelayed(captureTimeout, CAPTURE_TIMEOUT_MS)
+        RunLog.i("CAPTURE start pkg=$pkg")
+        RunLog.event("recording.started", "pkg" to pkg, "session" to settings.captureSince)
     }
 
-    /** 停止录制。reason 只用来打日志，界面会按 [settings.captureEnabled] 自己复位 */
+    @Volatile private var finishingBatch = 0L
+
+    // 与事件消费使用同一 Handler，先处理停止之前已入队的点击。保护性取消仍直接 stopCapture。
+    @Synchronized
+    internal fun finishCapture(id: Long): Boolean {
+        if (disposed || !settings.captureEnabled || id <= 0L || settings.captureSince != id) return false
+        if (finishingBatch == id) return true
+        finishingBatch = id
+        return handler.post {
+            synchronized(this) {
+                if (!disposed && finishingBatch == id && settings.captureSince == id && settings.captureEnabled)
+                    stopCapture("用户停止")
+            }
+        }
+    }
+
+    @Synchronized
     fun stopCapture(reason: String = "") {
+        finishingBatch = 0L
+        selectingRecordingBatch = 0L
+        val id = settings.captureSince
+        handler.removeCallbacks(captureTimeout)
         if (settings.captureEnabled) {
+            RunLog.event("recording.stopped", "pkg" to settings.capturePkg, "count" to settings.captureCount, "reason" to reason)
             RunLog.i("CAPTURE stop count=${settings.captureCount}${if (reason.isEmpty()) "" else " ($reason)"}"
             )
         }
         settings.captureEnabled = false
         settings.captureSince = 0L
         settings.capturePkg = ""
+        (service as? com.sheepskip.app.SkipService)?.learning?.ended(id, reason)
     }
 
     /**
@@ -3510,20 +3717,12 @@ class RuleEngine(
      * 相机、相册里点一下就被记成"跳过按钮"，确认之后会在看照片时乱点。
      */
     private fun captureClick(pkg: String, event: AccessibilityEvent, current: () -> Boolean) {
-        if (!current()) return
+        if (!isRecordingClick(event.eventType)) return
+        // 系统可能延迟投递「录制」之前的点击，不能只看事件到达时的开关。
+        if (!current() || selectingRecordingBatch != 0L || event.eventTime < captureStartUptime) return
         if (isLauncher(pkg) || isSystemUiPkg(pkg)) return
         if (settings.isWhitelisted(pkg)) return
-        /*
-         * 目标应用在「第一次有效点击」时锁定，而不是在窗口切换时。
-         *
-         * 用户点「开始」的时候人在羊跳跳里，让他先挑一个应用是多此一举；
-         * 而按「第一个出现的前台应用」来锁会把桌面、通知栏、乃至一个误触的跳转算进去。
-         * 以「最先点了东西的那个应用」为准，正好等于用户心里那句话：我要教的就是这个。
-         *
-         * 锁定后不再更改 —— 录到一半切去微信看一眼消息，不该把目标换掉。
-         */
-        val target = settings.capturePkg
-        if (target.isNotEmpty() && target != pkg) return
+        if (pkg.isBlank() || settings.capturePkg != pkg) return
 
         val since = settings.captureSince
         val now = System.currentTimeMillis()
@@ -3536,48 +3735,109 @@ class RuleEngine(
             return
         }
 
-        val src = try { event.source } catch (_: Exception) { null } ?: return
-        try {
-            if (!current() || !settings.captureEnabled || settings.captureSince != since ||
-                src.packageName?.toString() != pkg || src.windowId != event.windowId) return
-            /*
-             * 场景归类以**引擎自己认出来的**为准，认不出来就当弹窗。
-             *
-             * 一开始这里写的是「启动 8 秒内算开屏，其余算弹窗」，实测第一轮就露馅：
-             * 用户点开小红书、6 秒后点了底部 tab，被归成「开屏广告」。
-             * 而开屏类规则只在启动窗口内评估，用户明明想教的是信息流里的东西，
-             * 生成出来的规则却永远不会触发。
-             *
-             * 现在只有布防还在有效期内（说明 detectLearnScene 真的认出了开屏 / 青少年场景）
-             * 才沿用那个归类，否则一律按「全屏广告」（弹窗类）处理 ——
-             * 弹窗类不受启动窗口限制，在任意时刻都会评估，宁可宽一点，也不能让规则变成死条。
-             */
-            val armedValid = armedAt != 0L && (now - armedAt) < LEARN_MAX_AGE
-            val scene = if (armedValid && armedSceneType.isNotEmpty()) {
-                armedSceneType
-            } else {
-                SkipType.FULL_AD.key
-            }
-            val cand = buildCandidate(pkg, src, scene) ?: return
-            if (!current() || !settings.captureEnabled || settings.captureSince != since) return
-            if (target.isEmpty()) {
-                settings.capturePkg = pkg
-                RunLog.i("CAPTURE lock target=$pkg")
-            }
-            /*
-             * 给这一下打上「第几步」。
-             *
-             * 录制一批候选时，用户是按顺序点的；以前这个顺序只体现在文件里的先后，
-             * 生成规则后两条就彼此无关了。现在把顺序写进候选，再由 candidateToRule
-             * 变成规则的 key / preKeys，第 2 步必须等第 1 步成功过才会执行。
-             */
+        if (event.isPassword) return
+        @Suppress("DEPRECATION")
+        val copy = AccessibilityEvent.obtain(event)
+        val owned = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cand = readNodeWithTimeout("recording-click-target", timeoutMs = 200L) {
+            if (!owned.compareAndSet(false, true)) return@readNodeWithTimeout null
+            try {
+                val src = runCatching { copy.source }.getOrNull() ?: return@readNodeWithTimeout null
+                try {
+                    if (!current() || !settings.captureEnabled || settings.captureSince != since ||
+                        src.packageName?.toString() != pkg || src.windowId != copy.windowId ||
+                        src.isPassword || src.isEditable) return@readNodeWithTimeout null
+                    buildCandidate(pkg, src, captureScene)
+                } finally { @Suppress("DEPRECATION") src.recycle() }
+            } finally { @Suppress("DEPRECATION") copy.recycle() }
+        }
+        // A timed-out queued task must not own an event that the caller releases.
+        if (owned.compareAndSet(false, true)) { @Suppress("DEPRECATION") copy.recycle() }
+        if (cand == null) return RunLog.event("recording.rejected", "pkg" to pkg,
+            "reason" to "target_unavailable", "windowId" to event.windowId)
+        if (!current() || !settings.captureEnabled || settings.captureSince != since) return
+        run {
+            // 只有成功写入的新草稿才占用步骤序号。
             val step = settings.captureCount + 1
-            onLearn(cand.copy(step = step, batch = since))
-            settings.captureCount = step
-            if (step >= CAPTURE_MAX_ITEMS) stopCapture("已录满")
-        } finally {
-            @Suppress("DEPRECATION")
-            src.recycle()
+            val previousTime = com.sheepskip.app.data.AppState.pendingLearns.value.maxOfOrNull { it.time } ?: 0L
+            val item = cand.copy(step = step, batch = since, time = maxOf(cand.time, previousTime + 1),
+                clickEventTime = event.eventTime, clickWindowId = event.windowId,
+                skipType = LearnedRuleFactory.guessType(cand.text, cand.viewId, cand.desc, captureScene),
+                actionKind = ActionKind.CLICK)
+            if (!onLearn(item)) return
+            synchronized(this) {
+                if (!settings.captureEnabled || settings.captureSince != since) return
+                settings.captureCount = step
+            }
+            // Already on the serial engine worker. One bounded tree per accepted real click;
+            // no screenshot, overlay selection, gesture injection or background polling.
+            captureRecordingNodes(item, event.windowId, event.eventTime, current)
+            synchronized(this) {
+                if (settings.captureEnabled && settings.captureSince == since && step >= CAPTURE_MAX_ITEMS)
+                    stopCapture("已录满")
+            }
+        }
+    }
+
+    private fun captureRecordingNodes(candidate: LearnCandidate, windowId: Int, eventTime: Long,
+        current: () -> Boolean) {
+        val archive = LearningSnapshotStore(service.noBackupFilesDir)
+        val deadline = android.os.SystemClock.uptimeMillis() + 500L
+        fun allowed() = current() && !disposed && screenWorkAllowed() && !settings.silentMode &&
+            settings.captureEnabled && settings.captureSince == candidate.batch &&
+            settings.capturePkg == candidate.pkg && !settings.isWhitelisted(candidate.pkg)
+        val snapshot = readNodeWithTimeout("recording-after-click", timeoutMs = 500L,
+            diagnostic = DiagnosticWork.SNAPSHOT_SUBMITTED) {
+            val windows = service.windows
+            var root: AccessibilityNodeInfo? = null
+            try {
+                val window = windows.singleOrNull {
+                    it.id == windowId && it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION &&
+                        (android.os.Build.VERSION.SDK_INT < 30 || it.displayId == android.view.Display.DEFAULT_DISPLAY)
+                } ?: return@readNodeWithTimeout null
+                root = window.root ?: return@readNodeWithTimeout null
+                val activity = gkdHost.captureActivity(candidate.pkg, windowId)
+                    ?: snapshotHint.forWindow(candidate.pkg, windowId, li.gkd.app.util.monotonicTimeMillis())?.activity
+                    ?: return@readNodeWithTimeout null
+                if (!current() || !settings.captureEnabled || settings.captureSince != candidate.batch ||
+                    settings.capturePkg != candidate.pkg || root.packageName?.toString() != candidate.pkg ||
+                    root.windowId != windowId || settings.isWhitelisted(candidate.pkg) || isSystemWindow(candidate.pkg))
+                    return@readNodeWithTimeout null
+                val ownedRoot = checkNotNull(root)
+                root = null
+                com.sheepskip.app.ai.captureAiNodes(candidate.pkg, activity,
+                    com.sheepskip.app.ai.AndroidAiCaptureNode(ownedRoot),
+                    { allowed() && android.os.SystemClock.uptimeMillis() <= deadline },
+                    System::nanoTime, maskSensitive = true)
+            } finally {
+                @Suppress("DEPRECATION")
+                root?.recycle()
+                @Suppress("DEPRECATION")
+                windows.forEach { it.recycle() }
+            }
+        } ?: run {
+            RunLog.event("recording.nodes", "pkg" to candidate.pkg, "index" to candidate.step,
+                "count" to settings.captureCount, "reason" to "unavailable")
+            return
+        }
+        val capturedAt = System.currentTimeMillis()
+        if (!allowed() || snapshot.appId != candidate.pkg ||
+            !com.sheepskip.app.SkipService.learningPageAllowed(candidate.pkg, snapshot.activityId, service.packageName)) {
+            RunLog.event("recording.nodes", "pkg" to candidate.pkg, "index" to candidate.step,
+                "count" to settings.captureCount, "reason" to "stale_or_disallowed")
+            return
+        }
+        val target = com.sheepskip.app.engine.RecordingNodeEvidence.target(snapshot, candidate)
+        val evidence = com.sheepskip.app.engine.RecordingNodeEvidence(candidate.batch, candidate.step,
+            candidate.time, windowId, eventTime.coerceAtLeast(0), capturedAt, snapshot, target)
+        runCatching { archive.saveRecordingNodes(evidence) }.onSuccess {
+            RunLog.event("recording.nodes", "pkg" to candidate.pkg, "index" to candidate.step,
+                "count" to settings.captureCount, "nodeCount" to snapshot.nodes.size,
+                "valid" to snapshot.complete, "matched" to (target != null),
+                "durationMs" to (capturedAt - candidate.time), "reason" to if (target != null) "saved" else "saved_target_unmatched")
+        }.onFailure {
+            RunLog.event("recording.nodes", "pkg" to candidate.pkg, "index" to candidate.step,
+                "count" to settings.captureCount, "reason" to it.javaClass.simpleName)
         }
     }
 
@@ -3686,7 +3946,6 @@ class RuleEngine(
         val eventNow = System.currentTimeMillis()
         // requestScan已保证唯一合并任务可达；所有来源共用本次执行时间。
         lastEventRunAt = eventNow
-        if (screenshotQuiet(eventNow)) return
         running = true
         // 提前记录本轮开始：根不可用/候选为空也消耗一次读取，不能让排队事件连续重扫。
         lastRunAt = eventNow
@@ -7061,11 +7320,6 @@ class RuleEngine(
                     handler.postDelayed(this, SPLASH_SCAN_MID_MS)
                     return
                 }
-                if (screenshotQuiet(now)) {
-                    // 截屏只是短暂静默: 静默结束后接着扫, 不要白丢剩下的开屏窗口
-                    handler.postDelayed(this, (screenshotQuietUntil - now).coerceAtLeast(200L))
-                    return
-                }
                 // 本会话已经跳过开屏, 不用再高频重扫
                 // 例外: 有「阅读页插页广告」规则的应用（夸克），开屏跳完之后广告还会来
                 if (splashDone && !hasInappBrandRule(sessionPkg ?: "")) {
@@ -9269,7 +9523,8 @@ class RuleEngine(
     private var actionScanPending = false
 
     private fun isSubscriptionRule(rule: Rule): Boolean =
-        rule.source == RuleSource.GKD && rule.id.startsWith("gkd:")
+        rule.source == RuleSource.GKD && (rule.id.startsWith("gkd:") ||
+            (rule.id.startsWith("history:") && rule.legacyDisableId?.startsWith("gkd:") == true))
 
     private fun nativeDomain(rule: Rule, pkg: String): List<Rule> =
         if (rule.pkg.isEmpty()) globalRulesWithLabels() else repo.gkdByApp[pkg].orEmpty()
@@ -11797,19 +12052,8 @@ class RuleEngine(
         val splashCenter = rule === globalSplashCenterRule
         val netdiskSplashId = rule === netdiskSplashRule
         val globalSplash = rule === globalSplashRule || splashCenter || netdiskSplashId
-        val financialHost = owner != com.sheepskip.app.SkipService.BESTPAY_PACKAGE &&
-            com.sheepskip.app.SkipService.isFinancialHost(owner)
-        if (financialHost) {
-            // 新放行的只有已验证启动窗里的明确广告跳过控件，不接纯坐标、容器或其它操作。
-            val hit = target ?: return ActionDispatch.REJECTED
-            if (rule.category != RuleCategory.SPLASH || !financialWindowAllowsScan(owner, windowId) ||
-                (rule.actionKind != ActionKind.CLICK && rule.actionKind != ActionKind.CLICK_NODE) ||
-                rule.position != null || rule.actionSelector != null || rectHit != null ||
-                hit.info == null || hit.childCount != 0 || !hit.visibleToUser || !hit.enabled ||
-                GlobalSplashPolicy.evidence(hit.text, hit.desc, null) != GlobalSplashPolicy.Evidence.TEXT ||
-                (snap != null && looksLikePaymentScreen(snap, ""))
-            ) return ActionDispatch.REJECTED
-        }
+        val financialHost = com.sheepskip.app.SkipService.isFinancialHost(owner)
+        if (financialHost && !financialWindowAllowsScan(owner, windowId)) return ActionDispatch.REJECTED
         val xunleiNodeOnly = XunleiSplashClick.applies(owner, rule.category)
         if (xunleiNodeOnly) {
             if (target?.info == null || windowId == null || windowId < 0 || !XunleiSplashClick.allowsAction(rule.actionKind) ||
@@ -12007,7 +12251,6 @@ class RuleEngine(
                 gestureAt(bounds, tap = tap, windowId = id, requireTargetWindow = true) { windows ->
                     currentPkg == owner && sessionPkg == owner && lastForegroundPkg == owner &&
                         lastUserInputAt == 0L && System.currentTimeMillis() - sessionStart in 0 until fallbackWindowMs &&
-                        System.currentTimeMillis() >= screenshotQuietUntil &&
                         settings.canUseBrandFallback(owner) && !settings.isWhitelisted(owner) &&
                         centerTargetUncovered(windows, id, geometry.target, bounds)
                 }
@@ -12041,11 +12284,9 @@ class RuleEngine(
                 } == true
                 refreshed && !fallbackReadUnavailable && windowId != null && currentPkg == owner &&
                     sessionPkg == owner && lastForegroundPkg == owner &&
-                    System.currentTimeMillis() >= screenshotQuietUntil &&
                     (!netdiskSplashId || (lastForegroundPkg == owner &&
                         NetdiskSplashTarget.isMainPage(currentActivityPkg, currentActivity) &&
-                        !settings.isRuleDisabled(owner, rule.id) && !searchPageActive() &&
-                        System.currentTimeMillis() >= screenshotQuietUntil)) &&
+                        !settings.isRuleDisabled(owner, rule.id) && !searchPageActive())) &&
                     lastUserInputAt == 0L && System.currentTimeMillis() - sessionStart in 0 until fallbackWindowMs &&
                     settings.canUseBrandFallback(owner) && !settings.isWhitelisted(owner) &&
                     !settings.silentMode && !paymentSuspended && !disposed && screenActionCurrent() &&
@@ -12146,7 +12387,7 @@ class RuleEngine(
                 Rect().also(info::getBoundsInScreen) == hit.bounds
         } == true
         if (!ready || !screenActionCurrent() || paymentSuspended || disposed || settings.silentMode ||
-            currentPkg != owner || lastUserInputAt != inputAt || System.currentTimeMillis() < screenshotQuietUntil
+            currentPkg != owner || lastUserInputAt != inputAt
         ) return false
         val ok = info.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         if (debugDump) RunLog.i("XUNLEI-SPLASH node_click=${if (ok) "accepted" else "rejected"} window=$windowId")
@@ -13275,9 +13516,16 @@ class RuleEngine(
             val desc = info.contentDescription?.toString()
             val className = info.className?.toString()
             val parent = info.parent
-            val parentViewId = parent?.viewIdResourceName
+            val parentViewId: String?
+            val index: Int
+            try {
+                parentViewId = parent?.viewIdResourceName
+                index = parent?.let { p -> (0 until p.childCount.coerceAtMost(600)).firstOrNull { childIndex ->
+                    val child = p.getChild(childIndex) ?: return@firstOrNull false
+                    try { child == info } finally { @Suppress("DEPRECATION") child.recycle() }
+                } } ?: 0
+            } finally { @Suppress("DEPRECATION") parent?.recycle() }
             val parentVid = parentViewId?.substringAfterLast('/')
-            val index = parent?.let { p -> (0 until p.childCount).firstOrNull { p.getChild(it) == info } } ?: 0
             if (rect.width() <= 0 || rect.height() <= 0) return null
             /*
              * 容器不能当按钮学。
@@ -13298,14 +13546,11 @@ class RuleEngine(
                 return null
             }
             // 命中的常是容器节点: 向下找带文案/ID 的子节点, 才能生成可复用的规则
-            if (text.isNullOrEmpty() && vid == null) {
+            if (text.isNullOrBlank() && vid == null && desc.isNullOrBlank()) {
                 val child = findMeaningfulChild(info, 0)
                 if (child != null) {
-                    text = child.text?.toString()
-                    if (child.viewIdResourceName != null) {
-                        viewId = child.viewIdResourceName
-                        vid = viewId?.substringAfterLast('/')
-                    }
+                    try { return buildCandidate(pkg, child, skipType) }
+                    finally { @Suppress("DEPRECATION") child.recycle() }
                 }
             }
             // 随机文案探测: 含中日韩汉字视为稳定文案
@@ -13328,13 +13573,15 @@ class RuleEngine(
             val usableVid = if (obfuscatedVid) null else vid
             val strategy = when {
                 usableVid != null -> LearnStrategy.VIEW_ID
-                stable -> LearnStrategy.TEXT
+                !text.isNullOrBlank() -> LearnStrategy.TEXT
+                !desc.isNullOrBlank() -> LearnStrategy.AUTO
                 else -> LearnStrategy.REGION
             }
             LearnCandidate(
                 pkg = pkg,
                 appName = AppNames.get(service, pkg),
                 activity = if (GkdExecutionHost.READY_FOR_DEVICE) gkdHost.captureActivity(pkg, info.windowId)
+                    ?: snapshotHint.forWindow(pkg, info.windowId, li.gkd.app.util.monotonicTimeMillis())?.activity
                     else currentActivity.takeIf { currentActivityPkg == pkg },
                 text = text?.ifEmpty { null },
                 viewId = viewId?.ifEmpty { null },
@@ -13345,7 +13592,7 @@ class RuleEngine(
                 parentViewId = parentVid?.ifEmpty { null } ?: parentViewId?.ifEmpty { null },
                 index = index,
                 time = System.currentTimeMillis(),
-                strategy = strategy,
+                strategy = if (strategy == LearnStrategy.REGION) strategy else LearnStrategy.AUTO,
                 skipType = skipType
             )
         } catch (_: Exception) {
@@ -13362,11 +13609,17 @@ class RuleEngine(
         val count = try { info.childCount } catch (_: Exception) { 0 }
         for (i in 0 until count) {
             val child = try { info.getChild(i) } catch (_: Exception) { null } ?: continue
+            if (child.isPassword || child.isEditable || child.packageName?.toString() != settings.capturePkg ||
+                child.windowId != info.windowId) {
+                @Suppress("DEPRECATION") child.recycle()
+                continue
+            }
             val t = try { child.text?.toString() } catch (_: Exception) { null }
             if (!t.isNullOrEmpty()) return child
             val vid = try { child.viewIdResourceName } catch (_: Exception) { null }
             if (vid != null) return child
-            val deeper = findMeaningfulChild(child, depth + 1)
+            val deeper = try { findMeaningfulChild(child, depth + 1) }
+                finally { @Suppress("DEPRECATION") child.recycle() }
             if (deeper != null) return deeper
         }
         return null

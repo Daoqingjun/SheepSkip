@@ -12,24 +12,18 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * 运行日志：统一日志入口 + 有界环形缓冲 + 一键导出分享。
- *
- * 结构参考 GKD 的 LogUtils / FileLogWriter（统一入口、有界队列、导出归档、
- * FileProvider + ACTION_SEND），按羊跳跳的约束做了三处收敛：
- *  1. 只留内存，不常驻写文件 —— 静止时零 IO，符合「静止零扫描」；
- *     只有用户主动点「分享」才在 cache 落一份临时 zip。
- *  2. 结构化日志只收白名单字段；旧文本日志仅按 [sanitize] 处理特定格式。
- *  3. 出口只有系统分享控件，应用不申请网络权限。
+ * 统一日志入口；内存按最近五分钟、容量与条数裁剪，无周期任务。
+ * 用户保存时后台独立归档；分享仅授予所选文件的临时读取权。
+ * 结构化摘要按字段白名单；已读节点另走有界 RunEvidence，旧文本仅局部脱敏。
  */
 object RunLog {
     private const val MAX_LINES = 3000
     private const val MAX_CHARS = 900
 
     private val lock = Any()
-    private val lines = ArrayDeque<String>()
-    private val structured = StructuredRunLog()
+    private val lines = RollingLogBuffer<String>(3_000, 2 * 1024 * 1024, ::logElapsedMs)
+    private val structured = StructuredRunLog(monotonicMs = ::logElapsedMs)
     private var dropped = 0L
-    private val startedAt = System.currentTimeMillis()
     // append始终在lock内；复用格式器，避免每条日志构造Locale/Calendar等对象。
     private val lineFormatter = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.CHINA)
     private val lineDate = Date()
@@ -55,14 +49,28 @@ object RunLog {
     private val matchFields = Regex("""\b(text|desc)=([^\s,]+)""")
     private val labelField = Regex("""label=.*?(?=\s@|$)""")
 
-    fun setEnabled(v: Boolean) {
-        synchronized(lock) {
-            enabled = v
-            structured.setEnabled(v)
-            if (!v) {
-                lines.clear()
-                dropped = 0
-            }
+    private var requested = true
+    private var diagnostic = false
+
+    fun setEnabled(v: Boolean) = synchronized(lock) {
+        requested = v
+        applyEnabled()
+    }
+
+    internal fun setDiagnosticEnabled(v: Boolean) = synchronized(lock) {
+        diagnostic = v
+        applyEnabled()
+    }
+
+    private fun applyEnabled() {
+        RunEvidence.useElapsedClock()
+        val value = requested || diagnostic
+        enabled = value
+        structured.setEnabled(value)
+        RunEvidence.setEnabled(value)
+        if (!value) {
+            lines.clear()
+            dropped = 0
         }
     }
 
@@ -87,7 +95,7 @@ object RunLog {
         verbose = v
     }
 
-    fun lineCount(): Int = synchronized(lock) { lines.size }
+    fun lineCount(): Int = synchronized(lock) { lines.values().size }
 
     /** 启动方把此 ID 传给其他进程，并在各进程首条结构化事件前调用 [bindRunId]。 */
     fun runId(): String = synchronized(lock) { structured.runId }
@@ -163,11 +171,9 @@ object RunLog {
             val one = if (clean.length > MAX_CHARS) clean.take(MAX_CHARS) + "…" else clean
             lineDate.time = System.currentTimeMillis()
             val stamp = lineFormatter.format(lineDate)
-            lines.addLast("$stamp $level $one")
-            while (lines.size > MAX_LINES) {
-                lines.removeFirst()
-                dropped++
-            }
+            val line = "$stamp $level $one"
+            lines.add(line, line.length * 2 + 96)
+            dropped = lines.dropped
         }
     }
 
@@ -188,40 +194,68 @@ object RunLog {
         }
     }
 
-    private data class ExportSnapshot(
+    internal data class ExportSnapshot(
         val lines: List<String>,
         val dropped: Long,
         val structured: StructuredRunLog.Snapshot,
+        val evidence: RunEvidence.Snapshot,
+        val capturedAt: Long,
+        val startedAt: Long,
     )
 
-    /** 三条流在同一锁下取内存快照，释放锁后才写临时 ZIP。 */
+    /** Freeze before launching an IO coroutine; subsequent records cannot change this selection. */
+    internal fun freeze(): ExportSnapshot = synchronized(lock) {
+        val text = lines.values()
+        val streams = structured.snapshot()
+        val evidence = RunEvidence.snapshot()
+        val at = System.currentTimeMillis()
+        ExportSnapshot(text, lines.dropped, streams, evidence, at,
+            minOf(at - lines.ageMs(), at - streams.events.ageMs, at - streams.diagnostics.ageMs,
+                at - evidence.ageMs))
+    }
+
     fun export(context: Context): File {
-        val snapshot = synchronized(lock) {
-            ExportSnapshot(lines.toList(), dropped, structured.snapshot())
-        }
-        val dir = File(context.cacheDir, "logs").apply { mkdirs() }
-        dir.listFiles()?.forEach { runCatching { it.delete() } }
-        val stamp = SimpleDateFormat("MMdd_HHmmss", Locale.CHINA).format(Date())
-        val zip = File(dir, "羊跳跳_运行日志_$stamp.zip")
-        ZipOutputStream(zip.outputStream().buffered()).use { z ->
+        val snapshot = freeze()
+        val meta = LogArchive(java.util.UUID.randomUUID().toString(), "run", snapshot.startedAt, snapshot.capturedAt)
+        return LogArchiveFiles.exportFile(context.cacheDir, meta) { writeArchive(context, snapshot, it) }
+    }
+
+    internal fun writeArchive(context: Context, snapshot: ExportSnapshot, zip: File) {
+        ZipOutputStream(zip.outputStream().buffered()).use { z -> writeEntries(context, snapshot, z) }
+    }
+
+    internal fun writeEntries(context: Context, snapshot: ExportSnapshot, z: ZipOutputStream) {
             z.writeText("运行日志.txt", buildString {
                 append("羊跳跳 运行日志\n")
-                append("采集起点: ${fmt(startedAt)}\n")
-                append("本次进程共 ${snapshot.lines.size} 行，溢出丢弃 ${snapshot.dropped} 行\n")
-                append("说明: 日志在本机缓存，点击分享时导出；旧文本日志对 MATCH / TOAST-CALL 的 text、desc 字段及 INDEX-SKIP 的 label 字段进行脱敏\n\n")
+                append("实际起点: ${fmt(snapshot.startedAt)}\n")
+                append("封存时间: ${fmt(snapshot.capturedAt)}\n")
+                append("采集窗口: 最多 5 分钟；实际覆盖 ${(snapshot.capturedAt - snapshot.startedAt).coerceAtLeast(0) / 1000} 秒\n")
+                append("条数上限: $MAX_LINES；容量上限: 2 MiB；因容量/条数丢弃 ${snapshot.dropped} 行\n")
+                append("\n说明: 只保留已有事件、已有节点读取和用户操作目标元数据，不保存键盘输入、截图或整树。\n")
+                append("旧文本格式仅按已知字段脱敏，报告分享前请自行检查。\n\n")
                 snapshot.lines.forEach { append(it).append('\n') }
             })
             z.writeText("诊断信息.txt", diagnose(context))
             z.writeText("关键事件.jsonl", snapshot.structured.events.jsonl())
             z.writeText("匹配诊断.jsonl", snapshot.structured.diagnostics.jsonl())
+            z.writeText("节点与操作.jsonl", snapshot.evidence.entries.joinToString("\n", postfix = "\n") {
+                li.gkd.app.util.JsonUtils.default.encodeToString(RunEvidenceEntry.serializer(), it)
+            })
+            z.writeText("回溯边界.json", kotlinx.serialization.json.buildJsonObject {
+                put("windowMs", kotlinx.serialization.json.JsonPrimitive(300_000))
+                put("capturedAt", kotlinx.serialization.json.JsonPrimitive(snapshot.capturedAt))
+                put("startedAt", kotlinx.serialization.json.JsonPrimitive(snapshot.startedAt))
+                put("nodeDropped", kotlinx.serialization.json.JsonPrimitive(snapshot.evidence.dropped))
+                put("nodeRepeated", kotlinx.serialization.json.JsonPrimitive(snapshot.evidence.suppressed))
+                put("nodeValueTruncated", kotlinx.serialization.json.JsonPrimitive(snapshot.evidence.truncated))
+                put("persistentRolling", kotlinx.serialization.json.JsonPrimitive(false))
+            }.toString())
             z.writeText("无障碍状态.jsonl", com.sheepskip.app.A11yRestore.exportLedger(context))
             z.writeText("进程服务历史.jsonl", com.sheepskip.app.KeepAliveDiagnostics.export(context))
             z.writeText("进程退出原因.jsonl", com.sheepskip.app.KeepAliveDiagnostics.exits(context))
             z.writeText("日志元数据.json", snapshot.structured.metadata(
                 snapshot.lines.size, snapshot.dropped, MAX_LINES,
             ))
-        }
-        return zip
     }
 
     private fun ZipOutputStream.writeText(name: String, text: String) {
@@ -240,12 +274,13 @@ object RunLog {
         val activeSub = (context.applicationContext as? com.sheepskip.app.SkipApp)
             ?.repo?.activeSubscription?.value
         return buildString {
+            append("状态读取时间: ${fmt(System.currentTimeMillis())}（后台归档时读取，不是故障瞬间的原子状态）\n")
             append("版本: ${ver?.versionName} (${ver?.versionCode})\n")
             append(
                 "设备: ${Build.MANUFACTURER} ${Build.MODEL} / " +
                     "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n"
             )
-            append("内置规则库: v${AppState.gkdVersion.value} · 生效规则合计 ${AppState.ruleCount.value} 条\n")
+            append("内置规则库: v${AppState.gkdVersion.value} · 规则总数 ${AppState.ruleInventory.value.total} 条\n")
             append("生效下载订阅: ${activeSub?.let { "id=${it.id} · v${it.version}" } ?: "无"}\n")
             append("工作模式: ${if (com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) "自动化" else "无障碍"}\n")
             append("自动化会话: ${com.sheepskip.app.priv.AutomationRuntime.status.value}\n")

@@ -84,22 +84,7 @@ object Privilege {
     @Volatile private var grantInFlight = false
     private var lastGrantChannel = Channel.NONE
 
-    /**
-     * Shizuku 已授权、或设备有 root、但仍没拿到 WRITE_SECURE_SETTINGS 时，自动补授一次。
-     *
-     * 为什么要自动：这一步只是给羊跳跳自己加一个已经写进清单的权限，不改别的应用、
-     * 不碰用户数据。少了这一步，用户还得先找到「特权服务」页再点一次按钮，
-     * 同类应用（GKD）在授权后就直接做了。
-     *
-     * 通道选择：已连接 ADB 优先，其次已授权 Shizuku，最后仅使用已明确授权的 root。
-     * 补授不受无障碍/自动化模式或局部关闭影响；模式专属恢复放在授权之后。
-     * ColorOS 16+ 仅显示「禁用系统优化」入口，实际开关仍由用户手动确认。
-     *
-     * 边界（不可破）：
-     *  - 命令是硬编码常量，不吃任何外部输入；规则引擎 / 订阅 / 网络层到不了这里；
-     *  - 绝不主动触发 Shizuku 授权弹窗（那必须由用户在 Activity 里点）；
-     *  - 失败隔 10 分钟才重试，不轮询、不常驻。
-     */
+    /** 保留旧调用入口，只同步已有通道，不再自动授予写安全设置权限。 */
     fun autoGrantWriteSecure(context: Context, reason: String) {
         val app = context.applicationContext
         synchronized(this) {
@@ -122,26 +107,7 @@ object Privilege {
                 if (channel == Channel.NONE && !SkipService.canWriteSecure(app)) return@Thread
                 lastAutoGrantAt = now
                 lastGrantChannel = channel
-                if (!SkipService.canWriteSecure(app) && channel != Channel.NONE) {
-                    if (BrandSetup.isColorOs()) {
-                        val rom = exec(app, channel,
-                            "getprop ro.build.version.oplusrom; getprop ro.build.oplusrom; getprop ro.build.version.opporom", 5_000L)
-                        if (rom.ok && BrandSetup.shouldShowSystemOptimization(true, rom.output)) {
-                            val shown = exec(app, channel, BrandSetup.SHOW_SYSTEM_OPTIMIZATION, 5_000L)
-                            PrivilegeService.log(if (shown.ok)
-                                "已执行显示「禁用系统优化」入口，实际开关仍需手动开启" else
-                                "显示「禁用系统优化」入口失败：${shown.error ?: shown.output}")
-                        }
-                    }
-                    val r = exec(app, channel,
-                        "pm grant ${app.packageName} android.permission.WRITE_SECURE_SETTINGS", 5_000L)
-                    val ok = r.ok && SkipService.canWriteSecure(app)
-                    val error = r.error ?: r.output.takeIf { it.isNotBlank() }
-                    A11yRestore.recordAutoGrant(app, ok, error, channel.name)
-                    PrivilegeService.log(if (ok) "已授予写系统设置权限（WSS）" else
-                        "WSS 自动授权未成功，请检查系统权限监控或「禁用系统优化」设置：${error ?: "权限回读未通过"}")
-                    // 授权失败不停止已有自动化，后续仍走原模式检查。
-                }
+                // Background events must never request or re-grant revoked permissions.
                 if (AutomationRuntime.isSelected(app)) {
                     AutomationRuntime.checkEvent(app, reason)
                     return@Thread
@@ -151,18 +117,7 @@ object Privilege {
                 if (ScopedServiceController.blocks(app)) return@Thread
                 if (SkipService.canWriteSecure(app)) {
                     if (!A11yRestore.shouldRun(app)) return@Thread
-                    A11yRestore.ensureExempt(app)
-                    com.sheepskip.app.AccessibilityShortcut.ensureAutomatic(app)
-                    if (channel != Channel.NONE && A11yRestore.shouldRun(app)) {
-                        val result = exec(app, channel,
-                            "cmd deviceidle whitelist +${app.packageName}", 5_000L)
-                        val verified = app.getSystemService(android.os.PowerManager::class.java)
-                            ?.isIgnoringBatteryOptimizations(app.packageName) == true
-                        com.sheepskip.app.KeepAliveDiagnostics.record(app, "battery_exemption", channel.name,
-                            "exit=${result.exitCode},verified=$verified")
-                    }
                     if (A11yRestore.shouldRun(app)) PrivilegedKeepAlive.sync(app, channel)
-                    if (channel == Channel.ROOT && A11yRestore.shouldRun(app)) A11yRestore.installBootScript(app)
                     A11yRestore.restoreAsync(app)
                 }
             } finally { grantInFlight = false }

@@ -16,18 +16,14 @@ internal class RuleActionRecorder(
     private val splashRecords = SplashRecordMerger()
     private var lastToastShownAt = 0L
 
-    fun hit(record: SkipRecord) { AppState.ruleHits.value = store.recordRuleHit(record) }
+    fun hit(record: SkipRecord) { store.recordRuleHit(record) }
 
     fun skip(incoming: SkipRecord, showToast: Boolean) {
         if (!incoming.isAdSkip()) return
         val merged = splashRecords.merge(incoming)
         val record = merged.record
         if (!merged.isNew) {
-            if (settings.recordEnabled) {
-                val list = store.loadRecords()
-                val index = list.indexOfFirst { it.pkg == record.pkg && it.splashSession == record.splashSession }
-                if (index >= 0) { list[index] = record; store.saveRecords(list); AppState.records.value = list }
-            }
+            if (settings.recordEnabled) store.commitRecord(record, merge = true)
             val last = AppState.lastSkip.value
             if (last?.pkg == record.pkg && last.splashSession == record.splashSession) AppState.lastSkip.value = record
             RunLog.event("record.merged", "pkg" to record.pkg, "ruleId" to record.ruleId,
@@ -35,6 +31,7 @@ internal class RuleActionRecorder(
             return
         }
         val now = System.currentTimeMillis()
+        val counts = settings.recordAdSkip(now)
         val tip = settings.toastText.trim()
         if (showToast && (settings.toastEnabled || settings.fluidCloudEnabled) && tip.isNotEmpty()) {
             if (lastToastShownAt > 0L && now - lastToastShownAt < 2_100L) {
@@ -46,18 +43,12 @@ internal class RuleActionRecorder(
                 if (settings.fluidCloudEnabled) FluidCloudNotification.show(context, tip)
             }
         }
-        val counts = settings.recordAdSkip(now)
         AppState.todayCount.value = counts.today
         AppState.monthCount.value = counts.month
         AppState.totalCount.value = settings.totalCount
         com.sheepskip.app.KeepAliveService.refreshStats()
         AppState.lastSkip.value = record
-        if (settings.recordEnabled) {
-            val list = store.loadRecords()
-            list.add(0, record)
-            store.saveRecords(list)
-            AppState.records.value = list
-        }
+        if (settings.recordEnabled) store.commitRecord(record, merge = false)
         RunLog.event("record.committed", "pkg" to record.pkg, "ruleId" to record.ruleId,
             "type" to record.category, "success" to true, "enabled" to settings.recordEnabled)
         if (settings.vibrateEnabled) runCatching {

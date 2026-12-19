@@ -61,8 +61,14 @@ class ScreenServiceIntegrationTest {
             assertTrue(branch.contains("return false"))
         }
         assertTrue(body.contains("if (force || maskPending || info.eventTypes != want || info.flags != flags ||"))
-        assertTrue(body.indexOf("info.notificationTimeout != NOTIFICATION_TIMEOUT_MS") <
-            body.indexOf("info.notificationTimeout = NOTIFICATION_TIMEOUT_MS"))
+        assertTrue(body.contains("val timeout = NOTIFICATION_TIMEOUT_MS"))
+        assertTrue(source.contains("private val NOTIFICATION_TIMEOUT_MS = 0L"))
+        for (name in listOf("accessibility_service_config.xml", "accessibility_service_privileged.xml")) {
+            val xml = File("src/main/res/xml/$name").readText()
+            assertTrue(name, xml.contains("android:notificationTimeout=\"0\""))
+        }
+        assertTrue(body.indexOf("info.notificationTimeout != timeout") in 0 until
+            body.indexOf("info.notificationTimeout = timeout"))
         assertTrue(body.indexOf("serviceInfo = info") < body.indexOf("maskPending = false"))
         assertTrue(body.contains("sleeping -> 0"))
         assertTrue(body.contains("paymentQuiet -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED"))
@@ -125,8 +131,45 @@ class ScreenServiceIntegrationTest {
         val mask = section("private fun applyEventMask(", "private val screenReceiver =")
         assertTrue(mask.indexOf("serviceInfo = info") < mask.indexOf("engine?.setPaymentQuiet(false)"))
         assertTrue(mask.indexOf("maskPending = false") < mask.indexOf("engine?.setPaymentQuiet(false)"))
-        assertTrue(source.contains("if (paymentQuiet || paymentResumePending) return"))
+        assertTrue(source.contains("if ((paymentQuiet || paymentResumePending) && !manualInputRequested()) return"))
         assertEquals(1, Regex("eng.setPaymentQuiet\\(paymentQuiet \\|\\| paymentResumePending\\)").findAll(source).count())
+    }
+
+    @Test fun paymentTransitionsKeepKeyFilteringWithoutRestoringWindowReadFlags() {
+        val mask = section("private fun applyEventMask(", "private val screenReceiver =")
+        val fullFlags = mask.substringAfter("val fullFlags =").substringBefore("val base =")
+        val flags = mask.substringAfter("val flags = when {").substringBefore("else -> fullFlags")
+        val quietFlags = flags.substringAfter("paymentQuiet ->").trim()
+        assertTrue(flags.contains("paymentQuiet && manualInputRequested() -> fullFlags"))
+        // Android 14 rebuilds the input chain when key filtering changes, dropping the rest
+        // of an in-progress swipe. Both directions must keep the same filtering feature.
+        assertTrue(fullFlags.contains("AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS"))
+        assertEquals("AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS", quietFlags)
+        for (flag in listOf("FLAG_INCLUDE_NOT_IMPORTANT_VIEWS", "FLAG_REPORT_VIEW_IDS", "FLAG_RETRIEVE_INTERACTIVE_WINDOWS")) {
+            assertTrue(fullFlags.contains(flag))
+            assertFalse(quietFlags.contains(flag))
+        }
+        assertTrue(mask.contains("paymentQuiet -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or\n                    AccessibilityEvent.TYPE_WINDOWS_CHANGED"))
+        val keyHandler = section("override fun onKeyEvent(", "private fun retireConnection(")
+        assertTrue(keyHandler.contains("return false // System owns"))
+        assertFalse(keyHandler.contains("return true"))
+    }
+
+    @Test fun explicitManualCaptureIsIndependentOfPaymentAndKeepsOwnershipAndMasking() {
+        val capture = section("internal fun captureMarkedPage(", "internal fun captureMarkedFrame(")
+        assertFalse(capture.contains("FinancialHomeSnapshot") || capture.contains("paymentQuiet"))
+        assertTrue(capture.contains("directMarkPageGeneration == generation"))
+        assertTrue(capture.contains("maskSensitive = learningWindow != null"))
+        assertTrue(capture.indexOf("captureAiNodes(") < capture.indexOf("LearningSnapshotStore(noBackupFilesDir).save("))
+        assertTrue(capture.contains("snapshotWindows(targetApp, window, tree"))
+        val frame = section("private fun captureLearningFrame(", "internal fun markedEvidenceAllowed(")
+        assertTrue(frame.contains("takeScreenshot(android.view.Display.DEFAULT_DISPLAY"))
+        assertFalse(frame.contains("takeScreenshotOfWindow"))
+        assertTrue(frame.contains("ERROR_TAKE_SCREENSHOT_SECURE_WINDOW"))
+        val payment = section("private fun setPaymentQuiet(", "private val coreEventTypes:")
+        assertFalse(payment.contains("learning.cancel") || payment.contains("stopDirectMark()"))
+        val reconnect = section("override fun onServiceConnected()", "private var sleepDropAt")
+        assertTrue(reconnect.contains("paymentPage(cur, null, packageName) == PaymentPage.SENSITIVE"))
     }
 
     @Test fun bestPayAndOrdinaryPaymentsKeepTheirExistingProtection() {
@@ -134,11 +177,11 @@ class ScreenServiceIntegrationTest {
         val main = "$pkg.ui.MainActivity"
         val own = "com.sheepskip.app"
         assertEquals(SkipService.PaymentPage.LAUNCH, SkipService.paymentPage(pkg, main, own))
-        for (page in listOf("$pkg.ui.CashierActivity", "$pkg.ui.QrPayActivity", "$pkg.ui.VerifyActivity",
+        for (page in listOf("$pkg.ui.CashierActivity", "$pkg.ui.QrPayActivity", "$pkg.ui.SecureKeyboardActivity",
             "com.sdk.payment.PayActivity")) {
             assertEquals(page, SkipService.PaymentPage.SENSITIVE, SkipService.paymentPage(pkg, page, own))
         }
-        assertEquals(SkipService.PaymentPage.UNKNOWN_FINANCIAL, SkipService.paymentPage(pkg, "$pkg.ui.MainActivityAlias", own))
+        assertEquals(SkipService.PaymentPage.ORDINARY, SkipService.paymentPage(pkg, "$pkg.ui.MainActivityAlias", own))
         assertEquals(SkipService.PaymentPage.UNKNOWN_FINANCIAL, SkipService.paymentPage("com.unionpay", null, own))
         assertEquals(SkipService.PaymentPage.SENSITIVE,
             SkipService.paymentPage("com.tencent.mm", "com.tencent.mm.ui.CashierActivity", own))
@@ -152,17 +195,22 @@ class ScreenServiceIntegrationTest {
         val bank = "cmb.pb"
         val launch = "$bank.app.mainframe.container.PBMainActivity"
         val prev = SkipService.PaymentPage.LAUNCH
-        assertTrue(SkipService.keepPaymentProtection(prev, bank, 7, bank, launch, 7, true, true))
-        assertTrue(SkipService.keepPaymentProtection(prev, bank, 7, bank, launch, 8, false, true))
+        assertFalse(SkipService.keepPaymentProtection(prev, bank, 7, bank, launch, 7, true, true))
+        assertFalse(SkipService.keepPaymentProtection(prev, bank, 7, bank, launch, 8, false, true))
         assertFalse(SkipService.keepPaymentProtection(prev, bank, 7, bank, launch, 8, true, true))
         val best = "com.chinatelecom.bestpayclient"
-        assertTrue(SkipService.keepPaymentProtection(prev, best, 7, best, "$best.ui.MainActivity", 8, true, true))
+        assertFalse(SkipService.keepPaymentProtection(prev, best, 7, best, "$best.ui.MainActivity", 8, true, true))
         val ordinary = SkipService.PaymentPage.ORDINARY
         assertTrue(SkipService.keepPaymentProtection(ordinary, bank, 7, null, null, -1, false, true))
         assertTrue(SkipService.keepPaymentProtection(ordinary, bank, 7, "com.android.systemui", "android.widget.FrameLayout", 9, false, true))
+        val tile = LearningTileActivity::class.java.name
+        assertTrue(SkipService.keepPaymentProtection(ordinary, bank, 7, "com.sheepskip.app", tile, 9, true, true))
+        assertFalse(SkipService.keepPaymentProtection(ordinary, null, -1, "com.sheepskip.app", tile, 9, true, false))
         assertFalse(SkipService.keepPaymentProtection(ordinary, bank, 7, "com.android.launcher", "com.android.launcher.Launcher", 10, true, true))
         assertTrue(source.contains("if ((paymentQuiet || paymentResumePending) && selectedIme) return"))
-        assertTrue(source.contains("if (evPkg == COLOROS_SECUREPAY)"))
+        assertFalse(source.contains("if (evPkg == COLOROS_SECUREPAY)"))
+        assertFalse(SkipService.keepPaymentProtection(SkipService.PaymentPage.UNKNOWN_FINANCIAL,
+            null, -1, bank, null, 15, false, false))
     }
 
     @Test fun bankLaunchIsNotTreatedAsPaymentButSensitiveAndAmbiguousPagesAreBlocked() {
@@ -172,13 +220,46 @@ class ScreenServiceIntegrationTest {
         assertEquals(SkipService.PaymentPage.LAUNCH, SkipService.paymentPage(pkg, launch, own))
         assertEquals(SkipService.PaymentPage.LAUNCH,
             SkipService.paymentPage("com.example.bank", "com.example.bank.SplashActivity", own))
-        for (activity in listOf(null, "android.widget.FrameLayout", "$pkg.UnidentifiedActivity", "other.app.SplashActivity")) {
+        for (activity in listOf(null, "android.widget.FrameLayout", "other.app.SplashActivity")) {
             assertEquals(activity, SkipService.PaymentPage.UNKNOWN_FINANCIAL, SkipService.paymentPage(pkg, activity, own))
         }
+        assertEquals(SkipService.PaymentPage.ORDINARY, SkipService.paymentPage(pkg, "$pkg.UnidentifiedActivity", own))
+        assertEquals(SkipService.PaymentPage.ORDINARY,
+            SkipService.paymentPage(pkg, "$pkg.FileTransferActivity", own))
         for (activity in listOf("$pkg.CashierActivity", "$pkg.TransferActivity", "$pkg.PaymentVerificationActivity",
-            "$pkg.LoginActivity", "$pkg.pay.SplashActivity")) {
+            "$pkg.SafeKeyboardActivity", "$pkg.pay.SplashActivity")) {
             assertEquals(activity, SkipService.PaymentPage.SENSITIVE, SkipService.paymentPage(pkg, activity, own))
         }
+    }
+
+    @Test fun confirmedBankHomeAllowsPopupAdsButNotPaymentPagesOrUnrelatedRules() {
+        val pkg = "com.shengjingbank.mobile.cust"
+        val home = "com.csii.iap.ui.HomeActivity"
+        val own = "com.sheepskip.app"
+        val page = SkipService.paymentPage(pkg, home, own)
+        assertEquals(SkipService.PaymentPage.HOME, page)
+        assertFalse(SkipService.keepPaymentProtection(page, pkg, 5, pkg, home, 5, true, true))
+        assertFalse(SkipService.keepPaymentProtection(page, pkg, 5, pkg, home, 5, false, true))
+        val rule = com.sheepskip.app.engine.Rule("popup", com.sheepskip.app.engine.RuleSource.GKD,
+            com.sheepskip.app.engine.RuleCategory.POPUP, pkg, "[id=\"com.csii:id/im_close_popupwindow\"]", skipType = "full_ad")
+        assertTrue(SkipService.financialRuleAllowed(page, rule, pkg))
+        assertTrue(SkipService.financialRuleAllowed(SkipService.PaymentPage.LAUNCH, rule, pkg))
+        assertTrue(SkipService.financialRuleAllowed(page, rule.copy(skipType = "feature"), pkg))
+        for (activity in listOf("com.csii.iap.ui.TransferActivity", "com.csii.iap.ui.PaymentActivity")) {
+            val sensitive = SkipService.paymentPage(pkg, activity, own)
+            assertEquals(SkipService.PaymentPage.SENSITIVE, sensitive)
+            assertFalse(SkipService.financialRuleAllowed(sensitive, rule, pkg))
+        }
+        assertEquals(SkipService.PaymentPage.UNKNOWN_FINANCIAL, SkipService.paymentPage(pkg, null, own))
+        assertEquals(SkipService.PaymentPage.UNKNOWN_FINANCIAL, SkipService.paymentPage(pkg, "$home.Alias", own))
+        assertEquals(SkipService.PaymentPage.ORDINARY, SkipService.paymentPage(pkg, "$pkg.HomeActivity", own))
+        assertEquals(SkipService.PaymentPage.UNKNOWN_FINANCIAL, SkipService.paymentPage("com.other.bank", home, own))
+        assertTrue(source.contains("page == PaymentPage.LAUNCH || page == PaymentPage.HOME"))
+        val privileged = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        assertTrue(privileged.contains("canMatch() // 支付页由 quiet 统一休眠"))
+        assertTrue(privileged.contains("operationAllowed = ::canObserve"))
+        assertTrue(privileged.contains("page == SkipService.PaymentPage.SENSITIVE"))
+        assertFalse(privileged.contains("financialPage = page"))
     }
 
     @Test fun reconnectUsesSingleReconcileAndRootReadsLeaveMain() {

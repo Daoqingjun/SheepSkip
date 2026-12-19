@@ -40,6 +40,46 @@ class SkipRecordStatsTest {
         assertTrue(com.sheepskip.app.data.hitStatsByType("wrong.pkg", groups).isEmpty())
     }
 
+    @Test fun sameNameCustomStepsNeverBorrowHitsFromOtherStepsAppsOrSubscriptions() {
+        var disk: String? = null
+        val ledger = com.sheepskip.app.data.RuleHitLedger({ disk }, { disk = it })
+        val step = record(type = "segment_ad", ruleId = "learned:com.douban.frodo:chain:9:0")
+            .copy(groupName = "多步录制-信息流广告")
+        val ids = listOf(step.ruleId, "learned:${step.pkg}:chain:9:1", "user:${step.pkg}:20",
+            "learned:${step.pkg}:snapshot:30", "local:${step.pkg}:40:0")
+        ids.forEach { ledger.record(step.copy(ruleId = it)) }
+        ledger.record(step.copy(time = 5000))
+        ledger.record(step.copy(time = 2000))
+        ledger.record(step.copy(pkg = "another.app", time = 9999))
+        ledger.record(step.copy(ruleId = "gkd:${step.pkg}:0:6:0", time = 8000))
+        val hits = com.sheepskip.app.data.RuleHitLedger({ disk }, { error("read only") }).load()
+        val rows = com.sheepskip.app.data.hitStatsByRule(step.pkg, hits)
+        assertEquals(3, rows[step.ruleId]?.count)
+        assertEquals(5000L, rows[step.ruleId]?.lastTime)
+        ids.drop(1).forEach { assertEquals(1, rows[it]?.count) }
+        assertEquals(8, com.sheepskip.app.data.hitStatsByType(step.pkg, hits)["segment_ad"]?.count)
+        assertEquals(1, com.sheepskip.app.data.hitStatsByGroup(step.pkg, hits, emptyList())[step.groupName]?.count)
+    }
+
+    @Test fun legacyNamedTotalsStayInCategoryWithoutBeingAssignedToTheLastStep() {
+        var disk = """{"groups":[{"pkg":"demo","groupName":"共享","ruleId":"user:demo:1","skipType":"segment_ad","count":6,"lastTime":1000},
+            {"pkg":"demo","groupName":"","ruleId":"user:demo:2","skipType":"segment_ad","count":4,"lastTime":900},
+            {"pkg":"demo","groupName":"旧组","ruleId":"user:demo:3","skipType":"segment_ad","count":1,"lastTime":950}]}"""
+        val ledger = com.sheepskip.app.data.RuleHitLedger({ disk }, { disk = it })
+        val before = com.sheepskip.app.data.hitStatsByRule("demo", ledger.load())
+        assertNull(before["user:demo:1"])
+        assertEquals(4, before["user:demo:2"]?.count)
+        assertEquals(1, before["user:demo:3"]?.count)
+        val next = record(pkg = "demo", type = "segment_ad", ruleId = "user:demo:1", time = 2000).copy(groupName = "共享")
+        ledger.record(next)
+        ledger.record(next.copy(groupName = "改名", time = 3000))
+        val hits = com.sheepskip.app.data.RuleHitLedger({ disk }, { error("read only") }).load()
+        val row = com.sheepskip.app.data.hitStatsByRule("demo", hits)[next.ruleId]
+        assertEquals(2, row?.count)
+        assertEquals(3000L, row?.lastTime)
+        assertEquals(13, com.sheepskip.app.data.hitStatsByType("demo", hits)["segment_ad"]?.count)
+    }
+
     @Test fun hitLedgerWriteFailureKeepsPreviousSnapshotAndNeverPretendsSuccess() {
         var disk: String? = null
         var fail = false

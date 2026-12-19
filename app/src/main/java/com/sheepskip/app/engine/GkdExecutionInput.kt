@@ -12,10 +12,12 @@ import li.gkd.app.util.monotonicTimeMillis
 /** AndroidMatchHost's page/window admission boundary. Callers serialize through the host lock. */
 internal class GkdExecutionInput(
     initial: ForegroundIdentity = ForegroundIdentity("com.android.systemui"),
-    now: () -> Long = ::monotonicTimeMillis,
+    private val now: () -> Long = ::monotonicTimeMillis,
+    diagnostics: li.gkd.app.matching.diagnostics.MatchDiagnostics? = null,
     private val invalidate: () -> Unit,
 ) {
-    val inputs = MatchInputStream(initial, now)
+    val inputs = MatchInputStream(initial, now, capture = { diagnostics?.enabled == true },
+        record = { before, input, decision -> diagnostics?.recordInput(before, input, decision) })
     private var windows = ForegroundWindowTracker()
     var page: Any = Any()
         private set
@@ -53,6 +55,11 @@ internal class GkdExecutionInput(
 
     fun windowState(windowId: Int, appId: String, activity: String?, sourceTime: Long,
         policy: MatchTimingPolicy) {
+        // A later transition to the recorder replaces pending; discard conflicting evidence now.
+        snapshotRoot?.let { old ->
+            if ((appId == old.pkg && activity != null && activity != old.activity) ||
+                (windowId == old.window && appId != old.pkg)) forgetSnapshotRoot()
+        }
         latestState = Any()
         latestStateTime = sourceTime
         val foreground = foreground
@@ -63,6 +70,10 @@ internal class GkdExecutionInput(
             ?: ForegroundIdentity(appId)
         val previousPending = foreground.pending
         val windowChanged = windows.observeState(windowId, identity)
+        if (windowId >= 0) {
+            snapshotWindowTimes[windowId] = now()
+            if (snapshotWindowTimes.size > 64) snapshotWindowTimes.remove(snapshotWindowTimes.minBy { it.value }.key)
+        }
         if (windowChanged) invalidatePage()
         if (activity != null) observe(ForegroundSource.Accessibility, identity, windowId, policy, sourceTime)
         if (windowChanged || previousPending != this.foreground.pending) confirmationBoundary = Any()
@@ -77,6 +88,13 @@ internal class GkdExecutionInput(
         windows.isCurrentKnownWindow(windowId, appId)
 
     fun knownWindowApp(windowId: Int): String? = windows.knownAppId(windowId)
+
+    /** Metadata only, for an explicitly captured and focused live window, never match admission. */
+    fun snapshotActivity(appId: String, windowId: Int): String? {
+        val observed = snapshotWindowTimes[windowId] ?: return null
+        return windows.knownIdentity(windowId, appId)?.activityId?.takeIf { now() - observed in 0L..120_000L }
+    }
+    private val snapshotWindowTimes = mutableMapOf<Int,Long>()
 
     /** Only actual active-window metadata can confirm a blocked SystemUI with no readable root. */
     fun acceptBlockedSystemUi(expectedPage: Any, windowId: Int, policy: MatchTimingPolicy): Boolean {
@@ -99,8 +117,22 @@ internal class GkdExecutionInput(
         return decision.pending == null && decision.confirmed.appId == appId
     }
 
+    private var snapshotRoot: SnapshotRoot? = null
+
+    /** One handoff per confirmed root. Pausing the guard must not transfer its pending work. */
+    fun takeSnapshotRoot(recorder: String, launcher: String? = null): SnapshotRoot? {
+        val old = snapshotRoot ?: return null
+        snapshotRoot = null
+        val pending = foreground.pending
+        if (pending != null && pending.appId != recorder && pending.appId != launcher && pending.appId != "com.android.systemui" &&
+            (pending.appId != old.pkg || pending.activityId != old.activity)) return null
+        return old.takeIf { windows.knownIdentity(it.window, it.pkg)?.activityId == it.activity }
+    }
+
+    fun forgetSnapshotRoot() { snapshotRoot = null }
+
     fun acceptRoot(expectedPage: Any, windowId: Int, appId: String,
-        policy: MatchTimingPolicy): Boolean {
+        policy: MatchTimingPolicy, rememberForSnapshot: Boolean = false): Boolean {
         if (page !== expectedPage) return false
         if (windows.observeRoot(windowId, appId, foreground.confirmed)) invalidatePage()
         val identity = windows.identity ?: return false
@@ -108,8 +140,19 @@ internal class GkdExecutionInput(
         // evidence, not repeated content nodes from the application underneath it.
         val source = if (appId == "com.android.systemui") ForegroundSource.ActiveWindow else ForegroundSource.Nodes
         val decision = observe(source, identity, windowId, policy)
-        return decision.pending == null && decision.confirmed.appId == appId
+        val accepted = decision.pending == null && decision.confirmed.appId == appId
+        if (rememberForSnapshot) {
+            val activity = identity.activityId
+            snapshotRoot = if (accepted && windowId >= 0 && identity == decision.confirmed && activity != null)
+                SnapshotRoot(appId, windowId, activity, now()) else null
+        }
+        return accepted
     }
+
+    /** The active application window must also be the one confirmed by the foreground tracker. */
+    fun capturePackage(windowId: Int): String? = foreground.takeIf {
+        it.pending == null && isCurrentWindow(windowId, it.confirmed.appId)
+    }?.confirmed?.appId
 
     /** Recording uses the confirmed window, never the legacy engine's remembered Activity. */
     fun captureActivity(appId: String, windowId: Int): String? =
@@ -122,6 +165,10 @@ internal class GkdExecutionInput(
         latestState = Any()
         // Native AndroidMatchHost keeps associations for its service connection. A screen/
         // payment pause drops node/page ownership, not evidence about already observed windows.
-        if (!retainWindows) windows = ForegroundWindowTracker()
+        if (!retainWindows) {
+            windows = ForegroundWindowTracker()
+            snapshotWindowTimes.clear()
+            forgetSnapshotRoot()
+        }
     }
 }

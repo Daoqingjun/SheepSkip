@@ -21,10 +21,13 @@ internal object PrivilegedTouch {
     @Volatile private var enabled = true
     @Volatile private var generation = 0L
     @Volatile private var ready: Transport? = null
+    @Volatile private var app: Context? = null
+    private fun notifyInputChanged() { app?.let(com.sheepskip.app.A11yRestore::reconcileInputService) }
     private class Transport(val server: PrivilegeServerInfo, val input: PrivilegeInput)
     val available: Boolean get() = enabled && ready?.server?.lifecycleBinder?.isBinderAlive == true
 
-    @Synchronized fun initialize() {
+    @Synchronized fun initialize(context: Context) {
+        app = context.applicationContext
         if (initialized || Build.VERSION.SDK_INT < 26) return
         initialized = true
         scope.launch {
@@ -42,12 +45,13 @@ internal object PrivilegedTouch {
                     ready = Transport(server, input)
             }
         }.onFailure { RunLog.w("PRIV_TOUCH permission unavailable: ${it.javaClass.simpleName}") }
+        notifyInputChanged()
     }
 
     /** Lifecycle/channel event only. No input, permission popup, polling or root discovery. */
     fun prepare(context: Context, channel: Privilege.Channel) {
         if (Build.VERSION.SDK_INT < 26 || channel == Privilege.Channel.NONE) return
-        initialize()
+        initialize(context)
         enabled = true
         val ticket = generation
         scope.launch {
@@ -71,15 +75,16 @@ internal object PrivilegedTouch {
         enabled = false
         generation++
         ready = null
+        notifyInputChanged()
     }
 
     // null: nothing attempted, ordinary accessibility may handle it. false: never replay input.
-    private suspend fun inject(action: String, block: suspend (PrivilegeInput) -> Unit): Boolean? {
+    private suspend fun inject(action: String, vararg fields: Pair<String, Any?>, block: suspend (PrivilegeInput) -> Unit): Boolean? {
         val owner = ready?.takeIf { enabled && it.server.lifecycleBinder.isBinderAlive } ?: return null
         val permitted = runCatching {
             BinderPrivilege.checkServerPermission("android.permission.INJECT_EVENTS") == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
-        if (!permitted) { if (ready === owner) ready = null; return null }
+        if (!permitted) { if (ready === owner) ready = null; notifyInputChanged(); return null }
         checkGkdActionGuard()
         return try {
             withContext(NonCancellable) {
@@ -87,18 +92,22 @@ internal object PrivilegedTouch {
                 if (!enabled || ready !== owner) throw CancellationException("privileged_input_owner_changed")
                 block(owner.input)
             }
-            RunLog.event("input.privileged", "action" to action, "success" to true)
+            RunLog.event("input.privileged", "action" to action, "success" to true, *fields)
             true
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             if (ready === owner) ready = null
-            RunLog.event("input.privileged", "action" to action, "success" to false)
+            notifyInputChanged()
+            RunLog.event("input.privileged", "action" to action, "success" to false, *fields)
             RunLog.w("PRIV_TOUCH input failed: ${error.javaClass.simpleName}")
             false
         }
     }
 
-    suspend fun tap(x: Float, y: Float, duration: Long): Boolean? = inject("tap") { it.tap(x, y, durationMillis = duration) }
+    suspend fun tap(x: Float, y: Float, duration: Long): Boolean? =
+        inject("tap", "x" to x, "y" to y, "durationMs" to duration, "displayId" to android.view.Display.DEFAULT_DISPLAY) {
+            it.tap(x, y, durationMillis = duration)
+        }
     suspend fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, duration: Long): Boolean? =
         inject("swipe") { it.swipe(x1, y1, x2, y2, duration) }
     suspend fun back(): Boolean? = inject("back") { it.keyEvent(android.view.KeyEvent.KEYCODE_BACK) }

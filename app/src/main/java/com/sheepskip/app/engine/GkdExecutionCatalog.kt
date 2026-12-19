@@ -13,7 +13,12 @@ import li.gkd.db.SubsItem
 
 /** One definition graph per configuration, not per foreground package. */
 internal class GkdExecutionCatalog(
-    subscriptions: List<RawSubscription>,
+    /**
+     * 来源感知的原生定义。既兼容既有的 `List<RawSubscription>`（全部当作 sourceKey="main"），
+     * 也接受 `List<RuleRepository.SourceSubscription>`（含辅助源）。
+     * 主来源共享空槽位以保留 features 覆盖同名组的语义；辅助源按 sourceKey 分槽，槽内同名应用组按编号区分。
+     */
+    sources: List<Any>,
     metadata: List<Rule>,
     private val runtime: RuleRuntime,
     private val appInfo: (String) -> AppInfo?,
@@ -27,14 +32,17 @@ internal class GkdExecutionCatalog(
         java.util.IdentityHashMap<ResolvedRule, Boolean>())
     fun isSupplement(rule: ResolvedRule) = rule in supplementRules
     private data class AppEntry(val subscription: RawSubscription, val app: RawSubscription.RawApp,
-        val group: RawSubscription.RawAppGroup)
-    private data class GlobalEntry(val subscription: RawSubscription, val group: RawSubscription.RawGlobalGroup)
-    private val apps = linkedMapOf<Pair<String, String>, AppEntry>()
-    private val globals = linkedMapOf<String, GlobalEntry>()
+        val group: RawSubscription.RawAppGroup, val sourceKey: String)
+    private data class GlobalEntry(val subscription: RawSubscription, val group: RawSubscription.RawGlobalGroup,
+        val sourceKey: String)
+    /** 来源覆盖完成后，同名的不同编号仍是独立分组。 */
+    private val apps = linkedMapOf<Triple<String, String, String>, AppEntry>()
+    private val globals = linkedMapOf<Pair<String, String>, GlobalEntry>()
     private val documentIds = nativeDocuments.mapTo(hashSetOf()) { it.subscription.id }
+    /** 模型索引首段加 sourceKey，防止两个来源 id 相同（如主 667 与用户自建 667）互相污染。 */
     private val modelIndex = (metadata.filter { it.nativeSubscriptionId !in documentIds } +
         nativeDocuments.flatMap { it.models }).filter { it.nativeScopeId != null }.groupBy {
-        listOf(it.nativeSubscriptionId, it.pkg, it.groupKey, it.groupName, it.nativeRuleIndex)
+        listOf(it.nativeSourceKey ?: "main", it.nativeSubscriptionId, it.pkg, it.groupKey, it.groupName, it.nativeRuleIndex)
     }
     private val diagnosticModels = modelIndex.values.flatten().groupBy { it.pkg }
     fun diagnosticModelsFor(pkg: String): List<Rule> = diagnosticModels[pkg].orEmpty()
@@ -42,30 +50,52 @@ internal class GkdExecutionCatalog(
     val identities = java.util.IdentityHashMap<ResolvedRule, Rule>()
 
     init {
-        for (subscription in subscriptions) {
-            for (app in subscription.apps) for (group in app.groups)
-                apps[app.id to group.name] = AppEntry(subscription, app, group)
-            for (group in subscription.globalGroups) globals[group.name] = GlobalEntry(subscription, group)
+        // 归一化：RawSubscription 视为 main；SourceSubscription 原样使用（含辅助源槽位）。
+        val effectiveSources = sources.map { item ->
+            when (item) {
+                is RuleRepository.SourceSubscription -> item
+                is RawSubscription -> RuleRepository.SourceSubscription("main", item)
+                else -> throw IllegalArgumentException("Unsupported source type: ${item?.javaClass}")
+            }
         }
+        for (source in RuleRepository.resolvedSources(effectiveSources)) {
+            val sub = source.subscription
+            val slot = source.sourceKey
+            for (app in sub.apps) for (group in app.groups) {
+                val key = Triple(app.id, "${sub.id}:${group.key}", slot)
+                apps.getOrPut(key) { AppEntry(sub, app, group, slot) }
+            }
+            for (group in sub.globalGroups)
+                globals.getOrPut("${sub.id}:${group.key}" to slot) { GlobalEntry(sub, group, slot) }
+        }
+        // 品牌/本机：沿用 "<subId>:<groupKey>" 作为组名键，主来源空槽位不与之相撞。
         for (document in nativeDocuments) {
             val subscription = document.subscription
             for (app in subscription.apps) for (group in app.groups)
-                apps[app.id to "${subscription.id}:${group.key}"] = AppEntry(subscription, app, group)
+                apps[Triple(app.id, "${subscription.id}:${group.key}", "")] =
+                    AppEntry(subscription, app, group, "main")
             for (group in subscription.globalGroups)
-                globals["${subscription.id}:${group.key}"] = GlobalEntry(subscription, group)
+                globals["${subscription.id}:${group.key}" to ""] = GlobalEntry(subscription, group, "main")
         }
     }
 
-    private fun identify(rule: ResolvedRule, subscription: RawSubscription, pkg: String,
+    private fun identify(rule: ResolvedRule, sourceKey: String, subscription: RawSubscription, pkg: String,
         group: RawSubscription.RawGroupProps, index: Int) {
-        val models = modelIndex[listOf(subscription.id, pkg, group.key, group.name, index)].orEmpty()
+        val models = modelIndex[listOf(sourceKey, subscription.id, pkg, group.key, group.name, index)].orEmpty()
         modelsByRule[rule] = models
         models.firstOrNull()?.let { identities[rule] = it }
         if (subscription.id == GkdRuleDocument.BUILTIN_ID) supplementRules.add(rule)
     }
 
+    // A promoted local rule remains user-owned on this device. Even a disabled local
+    // copy must prevent its bundled counterpart from silently becoming active again.
+    private val localIdentities = nativeDocuments.filter { it.subscription.id == GkdRuleDocument.LOCAL_ID }
+        .flatMap { it.models }.mapTo(hashSetOf()) { it.pkg to it.id }
     private fun selected(pkg: String, rule: ResolvedRule): Boolean =
-        modelsByRule[rule].orEmpty().let { it.isNotEmpty() && it.all { model -> enabled(pkg, model) } }
+        modelsByRule[rule].orEmpty().let { models -> models.isNotEmpty() && models.all { model ->
+            !(model.nativeSubscriptionId == GkdRuleDocument.BUILTIN_ID && pkg to model.id in localIdentities) &&
+                enabled(pkg, model)
+        } }
 
     // The construction/binding order follows GKD RuleSummaryBuilder.build(groups, appInfo, runtime).
     // SheepSkip's existing group-name layer replacement and per-rule switches are UI adapters only.
@@ -83,17 +113,22 @@ internal class GkdExecutionCatalog(
         for ((key, entry) in apps) {
             val pkg = key.first
             if (!entry.group.valid) continue
-            val group = ResolvedAppGroup(entry.group, entry.subscription, SubsItem(entry.subscription.id), null, entry.app, true)
-            val rules = entry.group.rules.mapIndexedNotNull { index, raw ->
+            // Keep the same raw objects for resolution, indexing and shared action state.
+            val limited = entry.sourceKey == "main" && entry.subscription.id == 667L && entry.group.key == 4 &&
+                SplashTargetGuard.isBili(pkg) && entry.group.name == "功能类-自动[关闭]弹幕"
+            // Only supply group defaults. Preserve the original rule identities and selectors.
+            val effective = if (!limited) entry.group else entry.group.copy(actionMaximum = 1, resetMatch = "app")
+            val group = ResolvedAppGroup(effective, entry.subscription, SubsItem(entry.subscription.id), null, entry.app, true)
+            val rules = effective.rules.mapIndexedNotNull { index, raw ->
                 AppRule(raw, group, installed[pkg], runtime).takeIf { it.enable }?.also { rule ->
-                    identify(rule, entry.subscription, pkg, entry.group, index)
+                    identify(rule, entry.sourceKey, entry.subscription, pkg, entry.group, index)
                 }
             }
             appGroups.getOrPut(pkg) { arrayListOf() }.add(group)
             appRules.getOrPut(pkg) { arrayListOf() }.addAll(rules.filter { selected(pkg, it) })
             // Non-selected prerequisites remain bound; disabling a first step must not
             // turn a successor into an unconditional action.
-            domains.getOrPut(entry.subscription to pkg) { linkedMapOf() }[entry.group] = rules
+            domains.getOrPut(entry.subscription to pkg) { linkedMapOf() }[effective] = rules
         }
         for (entry in globals.values) {
             if (!entry.group.valid) continue
@@ -102,7 +137,9 @@ internal class GkdExecutionCatalog(
             val config = manualApps.takeIf { it.isNotEmpty() }?.let { apps ->
                 li.gkd.db.SubsGlobalGroupConfig(exclude = apps.sorted().joinToString("\n") { "!$it" })
             }
-            val labelSelector = if (entry.subscription.id == 667L && entry.group.key == 0 &&
+            // 667 特例护栏：仅主来源（sourceKey == "main"）可命中自定义开屏文案。
+            val labelSelector = if (entry.sourceKey == "main" && entry.subscription.id == 667L &&
+                entry.group.key == 0 &&
                 GkdJson5Converter.ruleType(entry.group.name, "") == SkipType.SPLASH.key)
                 GlobalSplashPolicy.customLabelSelector(customSplashLabels) else null
             // 扩展原规则本身的候选条件，共享同一配额/冷却/排除，不创建第二执行器。
@@ -112,7 +149,9 @@ internal class GkdExecutionCatalog(
                         raw.copy(anyMatches = raw.anyMatches.orEmpty() + labelSelector)
                     else raw.copy(matches = raw.matches.dropLast(1) + "(${raw.matches.last()}) || ($labelSelector)")
                 })
-            val defaultApps = if (GkdJson5Converter.ruleType(entry.group.name, "") == SkipType.SPLASH.key)
+            // 辅助全局组不派生系统应用范围（AC-058）：defaultApps 恒为空，只在用户显式开启的包上生效。
+            val defaultApps = if (entry.sourceKey == "main" &&
+                GkdJson5Converter.ruleType(entry.group.name, "") == SkipType.SPLASH.key)
                 launchableSystemApps.filter { pkg ->
                     GlobalSplashPolicy.defaultSystemAppAllowed(entry.group, pkg, true,
                         entry.subscription.globalGroupAppGroupNameDisableMap[entry.group.key].orEmpty())
@@ -124,7 +163,7 @@ internal class GkdExecutionCatalog(
             val group = ResolvedGlobalGroup(scopedGroup, entry.subscription, SubsItem(entry.subscription.id), config)
             val rules = scopedGroup.rules.mapIndexed { index, raw ->
                 GlobalRule(raw, group, installed, runtime).also { rule ->
-                    identify(rule, entry.subscription, "", entry.group, index)
+                    identify(rule, entry.sourceKey, entry.subscription, "", entry.group, index)
                 }
             }
             globalGroups.add(group)

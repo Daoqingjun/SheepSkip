@@ -65,6 +65,7 @@ class A11yQueryContext(
     private val onNodeUsed: ((AccessibilityNodeInfo, MatchNodeRole) -> Unit)? = null,
     // Host metadata hook: operation kinds only, never node values or additional reads.
     private val onReadOperation: ((NodeReadOperation) -> Unit)? = null,
+    private val onAttributeRead: ((AccessibilityNodeInfo, String, Any?, ResolvedRule?) -> Unit)? = null,
 ) {
     private class RuleMatchInterrupted : CancellationException()
 
@@ -373,7 +374,7 @@ class A11yQueryContext(
 
     private fun getCacheAttr(node: AccessibilityNodeInfo, name: String): Any? {
         metrics?.attribute()
-        return when (name) {
+        val value = when (name) {
             "id" -> node.viewIdResourceName
             "vid" -> getTempVid(node)
 
@@ -406,6 +407,12 @@ class A11yQueryContext(
 
             else -> null
         }
+        if (name == "id" || name == "name" || name == "text" || name == "desc" ||
+            name == "clickable" || name == "editable" || name == "visibleToUser" ||
+            name == "left" || name == "top" || name == "right" || name == "bottom" ||
+            name == "width" || name == "height")
+            onAttributeRead?.invoke(node, name, value, currentRule)
+        return value
     }
 
     private inline fun <T> measure(
@@ -727,6 +734,10 @@ class A11yQueryContext(
                     session,
                     queryRunId,
                     rootOnlySelectors = true,
+                    redactAttribute = { target, name ->
+                        (name == "text" || name == "desc") && target is AccessibilityNodeInfo &&
+                            (target.isPassword || target.isEditable)
+                    },
                 )
             }
             if (
@@ -740,6 +751,7 @@ class A11yQueryContext(
                         queryRunId,
                         rule.matchIdentity(),
                         captureConditions = session.detailed,
+                        redactNode = { it.isPassword || it.isEditable },
                     )
                 return matchRuleSelectorsExplained(
                     rule,

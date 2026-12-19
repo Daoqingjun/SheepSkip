@@ -4,7 +4,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
@@ -152,11 +151,11 @@ private fun AiRuleAssistantContent(store: com.sheepskip.app.data.Store, isCurren
         }
     }
 
-    Column(Modifier.fillMaxSize().background(ls.background)) {
-        SubpageHeader("AI 规则助手", onBack = ::close)
+    val scroll = androidx.compose.foundation.lazy.rememberLazyListState()
+    SubpageHeader("AI 规则助手", ::close, scroll) { top ->
         LazyColumn(
-            modifier = Modifier.fillMaxWidth().weight(1f).navigationBarsPadding().imePadding(),
-            contentPadding = PaddingValues(start = LsSpace.page, end = LsSpace.page, bottom = LsSpace.card)
+            modifier = Modifier.fillMaxSize().navigationBarsPadding().imePadding(), state = scroll,
+            contentPadding = PaddingValues(top = top, start = LsSpace.page, end = LsSpace.page, bottom = LsSpace.card)
         ) {
                     item {
                         SubpageIntro("创建规则后到目标页面点悬浮球，标记确认即自动保存。")

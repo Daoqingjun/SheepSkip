@@ -223,8 +223,9 @@ class GlobalSplashPolicyTest {
         assertTrue(settings.contains("GreenPill(\"点击查看\""))
         assertFalse(settings.contains("GKD 下载 v"))
         val rules = java.io.File("src/main/java/com/sheepskip/app/ui/pages/RulesPage.kt").readText()
-        assertTrue(rules.contains("内置订阅 · id\${it.id} · v\${it.version}"))
-        assertTrue(rules.contains("下载订阅 · id\${it.id} · v\${it.version}"))
+        // 订阅卡片改为只显示一行实际生效的主订阅身份（2026-12-14 用户要求）。
+        assertTrue(rules.contains("主订阅源 · id\${it.id} · v\${it.version}"))
+        assertFalse(rules.contains("内置订阅 · id"))
         assertTrue(settings.contains("开源声明"))
     }
 
@@ -279,6 +280,68 @@ class GlobalSplashPolicyTest {
         assertFalse(SplashNodeClickPolicy.applies(caiyun.pkg, RuleCategory.SPLASH))
         assertFalse(SplashNodeClickPolicy.applies(caiyun.pkg, RuleCategory.POPUP))
         assertFalse(SplashNodeClickPolicy.applies("com.sina.weibo", RuleCategory.SPLASH))
+    }
+
+    @Test fun djcityRecordedDividerIsNotAnExtraAction() {
+        val pkg = "com.tencent.djcity"
+        val leaf = SplashNodeClickPolicy.Target(pkg, 7, null, GlobalSplashPolicy.Box(1258,98,1356,164),
+            "跳过", null, 0, true, true, false, false, false, false, "android.widget.TextView")
+        val count = leaf.copy(text = "4", bounds = GlobalSplashPolicy.Box(1179,98,1209,164))
+        val line = leaf.copy(text = null, className = "android.view.View", visible = false,
+            bounds = GlobalSplashPolicy.Box(1230,108,1237,154))
+        val parent = leaf.copy(text = null, childCount = 3, clickable = true, supportsClick = true,
+            className = "android.widget.LinearLayout", bounds = GlobalSplashPolicy.Box(1137,84,1398,178))
+        val original = listOf(count, line, leaf)
+        val updated = listOf(count.copy(text = "3"), line, leaf)
+        fun accepted(old: List<SplashNodeClickPolicy.Target>, fresh: List<SplashNodeClickPolicy.Target>) =
+            SplashNodeClickPolicy.acceptsCapsule(leaf, leaf, parent, parent, old, fresh, pkg, 7, 1440, 3168)
+        assertTrue(accepted(original, updated))
+        assertTrue(SplashNodeClickPolicy.acceptsSelectedCapsule(parent, parent, original, updated, pkg, 7, 1440, 3168))
+        for (bad in listOf(line.copy(desc = "立即领取"), line.copy(text = "详情"), line.copy(id = "ad"),
+                line.copy(clickable = true), line.copy(supportsClick = true), line.copy(focusable = true),
+                line.copy(longClickable = true), line.copy(className = "android.widget.ImageButton"),
+                line.copy(windowId = 8), line.copy(childCount = 1), line.copy(editable = true),
+                line.copy(bounds = GlobalSplashPolicy.Box(1210,108,1257,154)),
+                line.copy(bounds = GlobalSplashPolicy.Box(1260,108,1267,154)))) {
+            val unsafe = listOf(count, bad, leaf)
+            assertFalse(accepted(unsafe, unsafe))
+            assertFalse(accepted(unsafe, original))
+            assertFalse(accepted(original, unsafe))
+        }
+        assertFalse(accepted(original, listOf(count.copy(visible = false), line, leaf)))
+        assertFalse(accepted(original, listOf(count.copy(text = "查看详情"), line, leaf)))
+        assertFalse(accepted(original, listOf(count, line, leaf.copy(visible = false))))
+    }
+
+    @Test fun djcityUsesOnlyRefreshVerifiedSkipOrItsDirectCountdownCapsule() {
+        val pkg = "com.tencent.djcity"
+        assertTrue(SplashNodeClickPolicy.applies(pkg, RuleCategory.SPLASH))
+        assertFalse(SplashNodeClickPolicy.applies(pkg, RuleCategory.POPUP))
+        assertTrue(SplashNodeClickPolicy.useNode("clickCenter", false, false, false))
+        assertFalse(SplashNodeClickPolicy.useNode("clickCenter", true, false, false))
+        assertFalse(SplashNodeClickPolicy.useNode("back", false, false, false))
+        val leaf = SplashNodeClickPolicy.Target(pkg,7,null,GlobalSplashPolicy.Box(1258,98,1356,164),
+            "跳过",null,0,true,true,false,false,false,false)
+        val count = leaf.copy(text = "3", bounds = GlobalSplashPolicy.Box(1190,98,1209,164))
+        val parent = leaf.copy(text = null, childCount = 2, clickable = true, supportsClick = true,
+            bounds = GlobalSplashPolicy.Box(1148,84,1398,178))
+        fun accept(p: SplashNodeClickPolicy.Target = parent, sibling: SplashNodeClickPolicy.Target = count) =
+            SplashNodeClickPolicy.acceptsCapsule(leaf,leaf,parent,p,listOf(count,leaf),listOf(sibling,leaf),pkg,7,1440,3168)
+        // A recording can select the clickable layout itself, not its text child.
+        fun selected(children: List<SplashNodeClickPolicy.Target>) = SplashNodeClickPolicy.acceptsSelectedCapsule(
+            parent, parent, listOf(count,leaf), children, pkg, 7, 1440, 3168)
+        assertTrue(selected(listOf(count.copy(text = "2"), leaf)))
+        assertFalse(selected(listOf(count, leaf.copy(text = "查看详情"))))
+        assertFalse(selected(listOf(count, leaf.copy(windowId = 8))))
+        assertFalse(selected(listOf(count, leaf.copy(clickable = true))))
+        assertFalse(selected(listOf(count, count)))
+        assertTrue(accept(sibling = count.copy(text = "2")))
+        assertFalse(accept(sibling = count.copy(text = "立即领取")))
+        assertFalse(accept(parent.copy(windowId = 8)))
+        assertFalse(accept(parent.copy(supportsClick = false)))
+        assertFalse(accept(parent.copy(bounds = GlobalSplashPolicy.Box(0,0,1440,3168))))
+        val button = leaf.copy(clickable = true, supportsClick = true, text = "跳过 3")
+        assertTrue(SplashNodeClickPolicy.accepts(button,button.copy(text = "跳过 2"),pkg,7,1440,3168))
     }
 
     @Test fun tmallXunleiAndCaiyunAllRestoreNativeRoute() = kotlinx.coroutines.runBlocking {

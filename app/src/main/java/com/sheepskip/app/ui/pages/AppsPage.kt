@@ -1,6 +1,7 @@
 package com.sheepskip.app.ui.pages
 import com.sheepskip.app.data.RunLog
-import com.sheepskip.app.ui.blend
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeSource
 
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -23,6 +24,8 @@ import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.sync.withLock
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -33,6 +36,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -63,11 +68,10 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.runtime.derivedStateOf
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+
+// slotOffset 相对列表内容起点；占位离屏后始终停在小标题下方。
+internal fun pinnedSearchY(slotOffset: Int?, beforePadding: Int, pinnedTop: Int): Int =
+    if (slotOffset == null) pinnedTop else maxOf(pinnedTop, beforePadding + slotOffset)
 
 /**
  * 列表里一行的全部数据。
@@ -176,7 +180,10 @@ object AppsListHolder {
      * `queryIntentActivities` + 164 次 `getApplicationIcon` —— 两个线程同时解图标，
      * CPU/IO 直接打满，表现出来的就是「一进列表就卡死」。
      */
+    internal val scanLock = kotlinx.coroutines.sync.Mutex()
     var scanning by mutableStateOf(false)
+    var packageRevision by mutableLongStateOf(0L)
+    var scannedRevision by mutableLongStateOf(0L)
 }
 
 /** 与规则无关的那部分应用信息 */
@@ -416,11 +423,13 @@ fun toAppEntries(
     }
 }
 
-/** 规则集合的指纹，只算 id —— 规则对象里还有 actionCount 这类每次跳过都会变的运行时字段 */
-fun appListStamp(): Int {
-    val learned = com.sheepskip.app.data.AppState.learnedRules.value
-    val user = com.sheepskip.app.data.AppState.userRules.value
-    return learned.map { it.id }.hashCode() * 31 + user.map { it.id }.hashCode()
+/** 仅依赖类型索引及本机角标字段，不依赖跳过次数、冷却等执行状态。 */
+fun appListStamp(
+    revision: Long,
+    learned: List<com.sheepskip.app.engine.Rule> = com.sheepskip.app.data.AppState.learnedRules.value,
+    user: List<com.sheepskip.app.engine.Rule> = com.sheepskip.app.data.AppState.userRules.value
+): Int = (learned.asSequence() + user.asSequence()).fold(revision.hashCode()) { acc, r ->
+    ((acc * 31 + r.pkg.hashCode()) * 31 + r.skipType.hashCode()) * 31 + r.category.ordinal
 }
 
 /**
@@ -451,7 +460,7 @@ suspend fun buildAppEntries(
     val t0 = System.currentTimeMillis()
     val learned = com.sheepskip.app.data.AppState.learnedRules.value
     val userRules = com.sheepskip.app.data.AppState.userRules.value
-    val stamp = learned.map { it.id }.hashCode() * 31 + userRules.map { it.id }.hashCode()
+    val stamp = appListStamp(repo.typeRevision.value, learned, userRules)
     val src = base ?: scanAppBases(context)
     val list = toAppEntries(src, settings, repo)
     RunLog.i("APPS types n=${list.size} ${System.currentTimeMillis() - t0}ms"
@@ -479,6 +488,9 @@ fun AppsPage(
     query: String,
     onQueryChange: (String) -> Unit,
     holder: AppsListHolder,
+    title: String,
+    contentHaze: HazeState,
+    backdropHaze: HazeState,
     /**
      * 2.0 共享元素转场：列表里的小图标要与详情页的大图标联动飞行。
      * 两个作用域都由 MainActivity 提供。
@@ -499,16 +511,10 @@ fun AppsPage(
     val apps = holder.data
     // 自学习规则 / 开屏固化规则也算「这个应用有什么」——详情页算了它们, 列表也必须算,
     // 否则同一个应用在两处会显示成不同的状态。
-    val learned by com.sheepskip.app.data.AppState.learnedRules.collectAsState()
-    val userRules by com.sheepskip.app.data.AppState.userRules.collectAsState()
-    /*
-     * 规则版本号: 自学习/自定义规则变了才需要重算列表。
-     * 只用 id 的哈希 —— 规则对象里还有 actionCount 这类运行时字段, 跳过一次就变,
-     * 拿整个对象算哈希会让列表每跳一次广告就重算一遍。
-     */
-    val stamp = remember(learned, userRules) {
-        learned.map { it.id }.hashCode() * 31 + userRules.map { it.id }.hashCode()
-    }
+    val learned by com.sheepskip.app.data.AppState.learnedRules.collectAsStateWithLifecycle()
+    val userRules by com.sheepskip.app.data.AppState.userRules.collectAsStateWithLifecycle()
+    val revision by repo.typeRevision.collectAsStateWithLifecycle()
+    val stamp = remember(revision, learned, userRules) { appListStamp(revision, learned, userRules) }
 
     /*
      * 列表数据一次性准备到位: 应用名、图标位图、跳过类型。
@@ -530,6 +536,7 @@ fun AppsPage(
      */
     var refreshing by remember { mutableStateOf(false) }
     var refreshKey by remember { mutableIntStateOf(0) }
+    var consumedRefresh by remember { mutableIntStateOf(0) }
     var showAppsPermissionDialog by remember { mutableStateOf(false) }
     val appsPermission = remember { com.hjq.permissions.permission.PermissionLists.getGetInstalledAppsPermission() }
     val scope = rememberCoroutineScope()
@@ -582,72 +589,33 @@ fun AppsPage(
         }
     }
 
-    /*
-     * 装 / 卸应用后自动刷新列表，不必杀进程或手动下拉。
-     *
-     * 图标缓存层早就是增量的（指纹变化只重算真正变过的包，装一个新应用约几十毫秒，
-     * 见 scanAppBases 的「增量更新，不是整份重建」）；缺的一直是「数据层什么时候重算」——
-     * 以前只在规则集合变化或下拉刷新时重算，所以装完新应用列表里不会自己冒出来。
-     * 这里补上包变化广播，只让列表重算一次，图标仍走原来的增量路径。
-     */
-    DisposableEffect(context) {
-        val receiver = object : android.content.BroadcastReceiver() {
-            override fun onReceive(c: android.content.Context, i: Intent) {
-                if (i.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
-                val changed = i.data?.schemeSpecificPart
-                if (changed == context.packageName) return
-                refreshKey++
+    val packageRevision = holder.packageRevision
+    LaunchedEffect(lifecycleOwner, refreshKey, stamp, packageRevision) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val request = refreshKey
+            // 预热和页面互斥，等到锁后再判定，避免重复扫描或消费更新中的包变化。
+            holder.scanLock.withLock {
+                val rescan = request != consumedRefresh || packageRevision != holder.scannedRevision
+                if (!rescan && holder.base.isNotEmpty() && holder.data.isNotEmpty() && holder.stamp == stamp) {
+                    refreshing = false
+                    return@withLock
+                }
+                holder.scanning = true
+                try {
+                    val base = if (!rescan && holder.base.isNotEmpty()) holder.base else scanAppBases(context)
+                    val (newStamp, list) = buildAppEntries(context, settings, repo, base)
+                    if (packageRevision != holder.packageRevision || request != refreshKey) return@withLock
+                    holder.base = base
+                    holder.data = list
+                    holder.stamp = newStamp
+                    holder.scannedRevision = packageRevision
+                    consumedRefresh = request
+                    refreshing = false
+                } finally {
+                    holder.scanning = false
+                }
             }
         }
-        val filter = android.content.IntentFilter().apply {
-            addAction(Intent.ACTION_PACKAGE_ADDED)
-            addAction(Intent.ACTION_PACKAGE_REMOVED)
-            addDataScheme("package")
-        }
-        androidx.core.content.ContextCompat.registerReceiver(
-            context, receiver, filter,
-            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
-        )
-        onDispose { runCatching { context.unregisterReceiver(receiver) } }
-    }
-
-    LaunchedEffect(refreshKey, learned, userRules) {
-        // 数据还在、规则也没变 -> 不用重算 (从详情页返回就是这种情况)
-        if (refreshKey == 0 && holder.data.isNotEmpty() && holder.stamp == stamp) {
-            refreshing = false
-            return@LaunchedEffect
-        }
-        /*
-         * 预热正在扫: 等它，别自己再开一遍。
-         *
-         * 两边同时 `queryIntentActivities` + 164 次 `getApplicationIcon`，
-         * 等于把图标解码做两遍、还两个线程抢 IO —— 用户点进列表就是卡死，
-         * 然后几秒后突然好。等它跑完再决定要不要兜底，代价只是这一屏多转半秒。
-         */
-        if (refreshKey == 0 && holder.scanning) {
-            var waited = 0
-            while (holder.scanning && waited < 8_000) {
-                kotlinx.coroutines.delay(120)
-                waited += 120
-            }
-            if (holder.data.isNotEmpty()) {
-                refreshing = false
-                return@LaunchedEffect
-            }
-        }
-        /*
-         * 已有扫描结果就直接复用，不再 `queryIntentActivities` + 解图标。
-         * 下拉刷新（refreshKey != 0）必须重扫 —— 用户拉那一下就是为了看新装的应用。
-         */
-        val base = if (refreshKey == 0 && holder.base.isNotEmpty()) {
-            holder.base
-        } else {
-            scanAppBases(context).also { holder.base = it }
-        }
-        val (newStamp, list) = buildAppEntries(context, settings, repo, base)
-        holder.data = list
-        holder.stamp = newStamp
-        refreshing = false
     }
 
     // 列表与详情读取同一个应用总开关。
@@ -703,7 +671,7 @@ fun AppsPage(
         }
     }
     val sortOrder = AppSortOrder.valueOf(settings.appsSortOrder)
-    val hitSummaries by com.sheepskip.app.data.AppState.ruleHits.collectAsState()
+    val hitSummaries by com.sheepskip.app.data.AppState.ruleHits.collectAsStateWithLifecycle()
     val recentSkips = remember(hitSummaries) { recentAdSkips(hitSummaries) }
     val showSystemApps = settings.appsShowSystem
     val showUserApps = settings.appsShowUser
@@ -736,32 +704,13 @@ fun AppsPage(
     val whitelistCount = remember(rows) { rows.count { it.whitelisted } }
 
     Box(modifier = modifier.fillMaxSize()) {
-        /*
-         * 页面结构按 C17 设置页（用户录屏）定板：
-         *   大标题 → 搜索框 → 计数行 → 列表，**整体一起向上滚**；
-         *   滚到搜索框碰到顶部时它吸附（stickyHeader），标题滚走。
-         * 之前把搜索框直接钉死在最上面、标题放在它下面 —— 顺序是反的。
-         */
         val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-        val stickyTop = statusTop + LsSpace.statusGlass
-        /*
-         * 列表里的搜索区是否已滚出视野（首项 0=让位 Spacer, 1=标题, 2=搜索区）。
-         * 一旦滚过去，顶部固定副本淡入，效果等同于「搜索框吸附在顶部」。
-         */
-        /*
-         * 触发阈值 = 整个搜索区（搜索框 46 + 间距 8 + 计数行 ~46 + 底距 8 ≈ 108dp）都滚出顶部。
-         * 之前用 24px 判断：列表内的搜索区还有大半截露着，固定副本就淡入了 —— 看起来是两份。
-         */
-        val searchAreaPx = with(androidx.compose.ui.platform.LocalDensity.current) {
-            108.dp.toPx().toInt()
-        }
-        val searchScrolledAway by remember(searchAreaPx) {
-            derivedStateOf {
-                listState.firstVisibleItemIndex > 2 ||
-                    (listState.firstVisibleItemIndex == 2 && listState.firstVisibleItemScrollOffset >= searchAreaPx)
-            }
-        }
-
+        val gap = 6.dp
+        val stickyTop = statusTop + compactBarHeight + gap
+        val density = LocalDensity.current
+        var searchHeightPx by rememberSaveable { mutableIntStateOf(0) }
+        val searchHeight = with(density) { searchHeightPx.toDp() }
+        val searchSlot = "apps:search"
 
         PullToRefreshBox(
             isRefreshing = refreshing,
@@ -769,14 +718,15 @@ fun AppsPage(
                 refreshing = true
                 refreshKey++
             },
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.fillMaxSize().hazeSource(contentHaze).background(ls.background)
         ) {
-        if (apps.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = ls.accent)
-            }
-        } else {
-            LazyColumn(
+            LSGradientBackdrop(hazeState = backdropHaze)
+            if (apps.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = ls.accent)
+                }
+            } else LazyColumn(
+                modifier = Modifier.fillMaxSize(),
                 state = listState,
                 // 让位统一：与设置页/规则页同一套（状态栏 + 顶部玻璃区）
                 contentPadding = PaddingValues(
@@ -784,47 +734,22 @@ fun AppsPage(
                     start = 16.dp,
                     end = 16.dp,
                     top = statusTop + LsSpace.statusGlass,
-                    bottom = 112.dp
+                    bottom = LsSpace.navClearance
                 ),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(LsSpace.listGap)
             ) {
 
                 // 页头随列表滚走
                 item {
-                    PageHeader("应用", "用于逐个控制启用哪些App。", insetTop = false,
+                    PageHeader("用于逐个控制启用哪些App。", insetTop = false, itemGap = LsSpace.listGap,
                         trailing = {
                             AppsFilterMenu(sortOrder, { settings.appsSortOrder = it.name },
                                 showSystemApps, { settings.appsShowSystem = it },
                                 showUserApps, { settings.appsShowUser = it })
                         })
                 }
-                /*
-                 * 搜索 + 计数（列表内的原始位置）。
-                 *
-                 * 顶部另有一份固定副本，只有当这一份滚出视野后才淡入 ——
-                 * 等效于 stickyHeader，但不依赖实验性 API、也不会在吸附瞬间跳位。
-                 */
-                item {
-                    AppSearchArea(
-                        query = query,
-                        onQueryChange = onQueryChange,
-                        rowsCount = rows.size,
-                        enabledCount = enabledCount,
-                        whitelistCount = whitelistCount,
-                        onAllOn = {
-                            val targets = rows.filter { it.app.types.isNotEmpty() && it.interactive }
-                            settings.setAllAppsAndTypes(
-                                targets.map { it.app.pkg }, SkipType.entries.map { t -> t.key }, true
-                            )
-                        },
-                        onAllOff = {
-                            val targets = rows.filter { it.app.types.isNotEmpty() && it.interactive }
-                            settings.setAllAppsAndTypes(
-                                targets.map { it.app.pkg }, SkipType.entries.map { t -> t.key }, false
-                            )
-                        }
-                    )
-                }
+                // 搜索控件始终在采样层外，列表只负责留出它的实测高度。
+                item(key = searchSlot) { Spacer(Modifier.height(searchHeight)) }
                 items(rows, key = { it.app.pkg }, contentType = { "app" }) { row ->
                     val app = row.app
                     AppRow(
@@ -841,7 +766,6 @@ fun AppsPage(
                 }
             }
         }
-        }
         if (showAppsPermissionDialog) {
             LsAlertDialog(
                 onDismissRequest = { showAppsPermissionDialog = false; permissionPromptDismissed = true },
@@ -850,46 +774,20 @@ fun AppsPage(
                     fontSize = 13.sp, lineHeight = 19.sp, color = ls.textSecondary) },
                 onConfirm = { requestAppsPermission() },
                 confirmButton = { Text(if (permissionDenied) "去设置" else "允许", color = ls.accentText, fontSize = 15.sp) },
-                dismissButton = { Text("稍后", color = ls.textSecondary, fontSize = 15.sp) }
+                dismissButton = { Text("稍后", fontSize = 15.sp) }
             )
         }
-        AnimatedVisibility(
-            visible = searchScrolledAway,
-            modifier = Modifier.align(Alignment.TopCenter),
-            enter = fadeIn(tween(140)),
-            exit = fadeOut(tween(120))
-        ) {
-            Column(
-                Modifier.fillMaxWidth()
-                    /*
-                     * 固顶区背景（2026-11-22 第三次修「割裂感」）。
-                     *
-                     * 之前是**纯实色**填充，和上方 MainActivity 的顶部玻璃条（模糊 contentHaze）
-                     * 拼在一起，就是两块质感完全不同的区域：上截是模糊的、下截是死的色块，
-                     * 交界处一条横线 —— 用户说的两个区域割裂。
-                     *
-                     * 现在改成**纵向渐变**：顶部用与页面背景完全一致的颜色（和玻璃条下沿无缝），
-                     * 到底部渐隐到透明 —— 列表从下面滚上来时是「渐隐进固顶区」，
-                     * 不是被一块色块硬切。渐变比实色更接近毛玻璃的观感，且不引入新的
-                     * RenderEffect（不会回到黑屏那条路）。
-                     */
-                    .background(
-                        androidx.compose.ui.graphics.Brush.verticalGradient(
-                            0f to com.sheepskip.app.ui.theme.ls.background.blend(
-                                com.sheepskip.app.ui.theme.ls.accent.copy(alpha = 0.16f), 0.45f
-                            ),
-                            0.78f to com.sheepskip.app.ui.theme.ls.background.blend(
-                                com.sheepskip.app.ui.theme.ls.accent.copy(alpha = 0.16f), 0.45f
-                            ),
-                            1f to Color.Transparent
-                        )
-                    )
-                    .padding(top = stickyTop)
-                    .padding(horizontal = 16.dp)
-                    /* 底部留白：统计文字下面再垫一段渐变尾巴，
-                       否则列表里正滚过这一行的卡片会跟统计文字叠在一起（截图实测）。 */
-                    .padding(bottom = 14.dp)
-            ) {
+        CollapsingTitle(title, listState, contentHaze,
+            pinnedHeight = if (apps.isEmpty()) 0.dp else gap + searchHeight)
+        if (apps.isNotEmpty()) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = LsSpace.page)
+                .onSizeChanged { searchHeightPx = it.height }
+                .offset {
+                    // 在布局阶段跟随占位，不在滚动时重组输入框或重算列表。
+                    val layout = listState.layoutInfo
+                    val slot = layout.visibleItemsInfo.firstOrNull { it.key == searchSlot }
+                    IntOffset(0, pinnedSearchY(slot?.offset, layout.beforeContentPadding, stickyTop.roundToPx()))
+                }) {
                 AppSearchArea(
                     query = query,
                     onQueryChange = onQueryChange,
@@ -941,9 +839,10 @@ private fun AppRow(
      * 在这台只剩 400MB 可用内存的机器上把内存压力顶满了 —— 列表慢速拖动每帧 13ms。
      * 现在只有可见的十来行持有位图，其余留在磁盘。
      */
-    var icon by remember(app.pkg) { mutableStateOf(AppIconCache.getCached(app.pkg)) }
+    val iconRevision by AppIconCache.revision.collectAsState()
+    var icon by remember(app.pkg, iconRevision) { mutableStateOf(AppIconCache.getCached(app.pkg)) }
     if (icon == null) {
-        LaunchedEffect(app.pkg) {
+        LaunchedEffect(app.pkg, iconRevision) {
             val loaded = withContext(Dispatchers.IO) { AppIconCache.loadInto(ctx, app.pkg) }
             if (loaded != null) icon = loaded
         }
@@ -1067,15 +966,15 @@ internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: 
     val sortName = settings.scopeSortOrder(true)
     val showSystem = settings.scopeShowsSystem(true)
     val showUser = settings.scopeShowsUser(true)
-    val automation by com.sheepskip.app.priv.AutomationRuntime.status.collectAsState()
+    val automation by com.sheepskip.app.priv.AutomationRuntime.status.collectAsStateWithLifecycle()
     val ordinaryMode = remember(automation, settings.revision.intValue) {
         !com.sheepskip.app.priv.AutomationRuntime.isSelected(context)
     }
-    val hitSummaries by com.sheepskip.app.data.AppState.ruleHits.collectAsState()
+    val hitSummaries by com.sheepskip.app.data.AppState.ruleHits.collectAsStateWithLifecycle()
     val recentSkips = remember(hitSummaries) { recentAdSkips(hitSummaries) }
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val runtime by com.sheepskip.app.priv.ScopedServiceController.status.collectAsState()
+    val runtime by com.sheepskip.app.priv.ScopedServiceController.status.collectAsStateWithLifecycle()
     val title = if (ordinaryMode) "局部关闭" else "暂停伴生"
     val paused = remember(settings, settings.revision.intValue) { settings.serviceScopeApps() }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -1115,10 +1014,10 @@ internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: 
         }
     }
     androidx.activity.compose.BackHandler(enabled = isCurrent) { if (!saving) onBack() }
-    Column(Modifier.fillMaxSize().background(c.background)) {
-        SubpageHeader(title, onBack, backEnabled = !saving)
-        LazyColumn(modifier = Modifier.weight(1f).navigationBarsPadding().imePadding(),
-            contentPadding = PaddingValues(start = LsSpace.page, end = LsSpace.page, bottom = LsSpace.card),
+    val scroll = androidx.compose.foundation.lazy.rememberLazyListState()
+    SubpageHeader(title, onBack, scroll, backEnabled = !saving) { top ->
+        LazyColumn(modifier = Modifier.fillMaxSize().navigationBarsPadding().imePadding(), state = scroll,
+            contentPadding = PaddingValues(top = top, start = LsSpace.page, end = LsSpace.page, bottom = LsSpace.card),
             verticalArrangement = Arrangement.spacedBy(LsSpace.groupAfter)) {
             item {
                 SubpageIntro("两种模式共用同一份应用名单。" + (if (ordinaryMode)

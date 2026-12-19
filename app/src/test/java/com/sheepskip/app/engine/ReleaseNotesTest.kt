@@ -6,6 +6,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReleaseNotesTest {
+    @Test fun approvedBundledNotesPreserveThreeSectionsAndEveryUserItem() {
+        val text = ReleaseNotes.currentBody
+        assertEquals("977494e04975c9dec147e16a6d579dd70887b68b06929545f4d2385909d43deb",
+            MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) })
+        assertEquals(listOf("一、视觉优化", "二、功能优化", "三、问题修复"),
+            text.lines().filter { it.startsWith("一、") || it.startsWith("二、") || it.startsWith("三、") })
+        val sections = text.split(Regex("(?m)^[一二三]、[^\\n]+\\n")).drop(1)
+        assertEquals(listOf(3, 8, 5), sections.map { section -> Regex("(?m)^\\d+\\. ").findAll(section).count() })
+        assertTrue(text.contains("内置7个订阅源"))
+        assertTrue(text.contains("“打开羊跳跳”“快照”“诊断日志”磁贴"))
+        assertTrue(text.contains("同一控件存在多个变种时，优先采用主订阅源规则。"))
+        assertFalse(text.contains("连续录制"))
+    }
+
     @Test fun publishedEntriesPreserveTheArchivedBodyExactly() {
         val publishedBodyDigests = linkedMapOf(
             "2.3.261210.90" to "ca2343b5d74657b1161e850bb55e62a94dc37c164e46bb2d8ba7e3decc3d6adf",
@@ -32,7 +47,9 @@ class ReleaseNotesTest {
             manifest.getValue("versionName"))
         assertEquals(kotlinx.serialization.json.JsonPrimitive(com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_CODE),
             manifest.getValue("versionCode"))
-        assertEquals(kotlinx.serialization.json.JsonPrimitive(ReleaseNotes.currentBody), manifest.getValue("notes"))
+        assertEquals(kotlinx.serialization.json.JsonPrimitive(com.sheepskip.app.BuildConfig.PUBLISHED_RELEASE_NOTES), manifest.getValue("notes"))
+        assertEquals(java.io.File("../update/sheepskip-next-notes.txt").readText().trim(), ReleaseNotes.currentBody)
+        assertEquals(ReleaseNotes.currentBody, com.sheepskip.app.BuildConfig.BUNDLED_RELEASE_NOTES)
         // 构建版本可以领先更新通道，但不能把旧候选误当成新发布版本。
         assertTrue(com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_CODE > 0)
         assertTrue(com.sheepskip.app.BuildConfig.VERSION_CODE.toLong() >= com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_CODE)
@@ -45,15 +62,16 @@ class ReleaseNotesTest {
         // 清单为简版、日志为详版，比较条目编号，不改写用户原文来凑逐字相同。
         fun itemNumbers(text: String) = Regex("(?m)^(\\d+)、").findAll(text).map { it.groupValues[1] }.toList()
         assertTrue(ReleaseNotes.currentBody.isNotBlank())
-        assertEquals(itemNumbers(ReleaseNotes.currentBody), itemNumbers(latestBody))
-        for (header in headers.drop(1))
+        assertEquals(itemNumbers(com.sheepskip.app.BuildConfig.PUBLISHED_RELEASE_NOTES), itemNumbers(latestBody))
+        for (header in headers)
             assertTrue("详细日志历史不能丢失：${header.groupValues[1]}",
                 ReleaseNotes.history.any { it.version == header.groupValues[1] })
         assertEquals(ReleaseNotes.history.size, ReleaseNotes.history.map { it.version }.distinct().size)
     }
 
     @Test fun currentPublishedCopyIsNotDuplicatedInArchivedHistory() {
-        assertFalse(ReleaseNotes.history.any { it.version == com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_NAME })
+        assertFalse(ReleaseNotes.history.any { it.version == com.sheepskip.app.BuildConfig.VERSION_NAME })
+        assertTrue(ReleaseNotes.history.any { it.version == com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_NAME })
         assertFalse(ReleaseNotes.history.any { it.body == ReleaseNotes.currentBody })
     }
 }

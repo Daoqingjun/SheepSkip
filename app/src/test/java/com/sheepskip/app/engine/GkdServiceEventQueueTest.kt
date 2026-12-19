@@ -21,6 +21,23 @@ class GkdServiceEventQueueTest {
         fun drain() { while (tasks.isNotEmpty()) tasks.removeAt(0).run() }
     }
 
+    @Test fun userStopRunsAfterAdmittedClickButProtectionCancelsIt() {
+        for (cancel in listOf(false, true)) {
+            val f = Fixture()
+            f.queue.offer { Event(1, name = "recording_click") }
+            f.tasks.add(Runnable { f.consumed.add(2) })
+            if (cancel) f.queue.invalidate()
+            f.drain()
+            assertEquals(if (cancel) listOf(2) else listOf(1, 2), f.consumed)
+        }
+        val engine = java.io.File("src/main/java/com/sheepskip/app/engine/RuleEngine.kt").readText()
+        val finish = engine.substringAfter("internal fun finishCapture(").substringBefore("fun stopCapture(")
+        assertTrue(finish.contains("handler.post") && finish.contains("settings.captureSince == id"))
+        assertTrue(engine.contains("if (finishingBatch != 0L) 0L else settings.captureSince"))
+        val click = engine.substringAfter("private fun captureClick(").substringBefore("// ---------- 主流程 ----------")
+        assertTrue(click.indexOf("if (!onLearn(") in 0 until click.indexOf("settings.captureCount = step"))
+    }
+
     @Test fun noSourceWorkRunsOnServiceAdmission() {
         val f = Fixture()
         f.queue.offer { Event(1) }
@@ -124,7 +141,8 @@ class GkdServiceEventQueueTest {
         val service = java.io.File("src/main/java/com/sheepskip/app/SkipService.kt").readText()
         val entry = service.substring(service.indexOf("if (com.sheepskip.app.engine.GkdExecutionHost.READY_FOR_DEVICE"),
             service.indexOf("        when (event.eventType)", service.indexOf("if (com.sheepskip.app.engine.GkdExecutionHost.READY_FOR_DEVICE")))
-        assertTrue(entry.contains("TYPE_VIEW_CLICKED && settings.captureEnabled && !keyboard"))
+        assertTrue(entry.contains("TYPE_VIEW_CLICKED && (settings.captureEnabled || RunLog.isEnabled() ||"))
+        assertTrue(entry.contains("LogArchives.status.value.active) && !keyboard"))
         assertTrue(entry.contains("e.enqueueNativeEvent(event)"))
         assertFalse(entry.contains("event.source"))
         assertTrue(engine.contains("settings.captureSince == owned.captureSince"))
@@ -135,7 +153,8 @@ class GkdServiceEventQueueTest {
         assertTrue(capture.indexOf("if (!current()", read) in read until candidate)
         assertTrue(capture.indexOf("if (!current()", candidate) in candidate until commit)
         assertTrue(capture.contains("src.recycle()"))
-        assertTrue(engine.contains("if (on) nativeIngress.invalidate()"))
+        assertTrue(engine.contains("manualInputRequested() != true) nativeIngress.invalidate()"))
+        assertTrue(engine.contains("else if (!paymentSuspended) gkdHost.event"))
         assertTrue(engine.contains("if (!on) nativeIngress.invalidate()"))
         assertTrue(engine.contains("nativeIngress.close()"))
     }

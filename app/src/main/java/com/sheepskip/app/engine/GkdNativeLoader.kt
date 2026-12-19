@@ -16,10 +16,31 @@ object GkdNativeLoader {
         val categoryEnable: Map<String, Boolean>,
         val subscriptionId: Long,
         val subscription: RawSubscription,
-    )
+        /** "main" = 主/内置/功能层；"aux:<sourceKey>" = 辅助源。带默认值以兼容既有调用点。 */
+        val sourceKey: String = "main",
+    ) {
+        internal fun logicalCount(): Int = (byApp.values.asSequence().flatten() + global.asSequence())
+            .filter { it.valid }.distinctBy { it.logicalId() }.count()
+    }
 
-    fun load(raw: String): Loaded {
-        val subscription = RawSubscriptionParser.parse(raw, preservePositions = true)
+    fun load(raw: String): Loaded = load(raw, "gkd")
+
+    fun load(raw: String, namespace: String): Loaded =
+        adapt(RawSubscriptionParser.parse(raw, preservePositions = true), namespace)
+
+    /**
+     * 从已解析（且已按来源过滤）的 [subscription] 派生模型，不重新解析文本。
+     * 这样原生定义层与模型层共用同一份过滤结果，规则组集合与索引逐条对齐。
+     */
+    fun adapt(subscription: RawSubscription, namespace: String): Loaded = adapt(subscription, namespace, null)
+
+    internal data class Origin(val groupId: Int, val ruleIndex: Int, val branches: List<Int>, val legacyGroupId: Int?)
+
+    internal fun adapt(subscription: RawSubscription, namespace: String,
+                       origins: Map<RawSubscription.RawRuleProps, Origin>?): Loaded {
+        // "gkd" → "gkd"（主，行为逐字节不变）；"aux:<key>" → "gkdaux:<key>"
+        val rulePrefix = if (namespace == "gkd") "gkd" else "gkdaux:${namespace.removePrefix("aux:")}"
+        val nativeSourceKey: String? = if (namespace == "gkd") null else namespace
         val byApp = HashMap<String, MutableList<Rule>>()
         val global = ArrayList<Rule>()
         val appIds = HashSet<String>()
@@ -27,21 +48,24 @@ object GkdNativeLoader {
         val loadScope = "${subscription.id}:${java.util.UUID.randomUUID()}"
         for (app in subscription.apps) {
             if (app.id.isBlank() || !appIds.add(app.id)) continue
-            val rules = adaptGroups(app.groups, app.id, "gkd:${app.id}", subscription.id, loadScope)
+            val rules = adaptGroups(app.groups, app.id, "$rulePrefix:${app.id}", subscription.id, loadScope,
+                nativeSourceKey = nativeSourceKey, origins = origins)
             if (rules.isNotEmpty()) byApp[app.id] = rules
         }
-        global.addAll(adaptGroups(subscription.globalGroups, "", "gkd:global", subscription.id, loadScope,
-            subscription.globalGroupAppGroupNameDisableMap))
+        global.addAll(adaptGroups(subscription.globalGroups, "", "$rulePrefix:global", subscription.id, loadScope,
+            subscription.globalGroupAppGroupNameDisableMap, nativeSourceKey, origins))
         return Loaded(
             subscription.version, byApp, global, global.size + byApp.values.sumOf { it.size },
             byApp.size, categoryDefaults(subscription),
             subscription.id, subscription,
+            sourceKey = if (namespace == "gkd") "main" else namespace,
         )
     }
 
     private fun adaptGroups(
         groups: List<RawSubscription.RawGroupProps>, pkg: String, prefix: String, subscriptionId: Long, loadScope: String,
-        excludedAppsByGroup: Map<Int, Set<String>> = emptyMap(),
+        excludedAppsByGroup: Map<Int, Set<String>> = emptyMap(), nativeSourceKey: String? = null,
+        origins: Map<RawSubscription.RawRuleProps, Origin>? = null,
     ): MutableList<Rule> {
         val groupKeys = HashSet<Int>()
         val explicitKeys = groups.mapNotNullTo(HashSet()) { it.key.takeIf { key -> key >= 0 } }
@@ -52,7 +76,7 @@ object GkdNativeLoader {
             val groupId = if (group.key < 0 && index in explicitKeys) group.key else legacyGroupId
             val legacyPrefix = if (groupId != legacyGroupId) "$prefix:$legacyGroupId" else null
             rules.addAll(adaptGroup(group, pkg, "$prefix:$groupId", legacyPrefix, subscriptionId, loadScope, index,
-                excludedAppsByGroup[group.key].orEmpty()))
+                excludedAppsByGroup[group.key].orEmpty(), nativeSourceKey, origins))
         }
         NativeRuleRuntime.bindRules(rules)
         return rules
@@ -61,6 +85,7 @@ object GkdNativeLoader {
     private fun adaptGroup(
         group: RawSubscription.RawGroupProps, pkg: String, prefix: String, legacyPrefix: String?,
         subscriptionId: Long, loadScope: String, groupIndex: Int, excludedApps: Set<String>,
+        nativeSourceKey: String?, origins: Map<RawSubscription.RawRuleProps, Origin>?,
     ): List<Rule> {
         val groupScope = if (pkg.isEmpty()) "$loadScope:global:$groupIndex" else "$loadScope:app:$pkg:$groupIndex"
         val type = GkdJson5Converter.ruleType(group.name, "")
@@ -76,17 +101,25 @@ object GkdNativeLoader {
             val targets = if (matches.isEmpty()) raw.anyMatches.orEmpty() else listOf(matches.last())
             if (targets.isEmpty()) continue
             val ruleIndex = legacyIndex++
-            val id = "$prefix:$ruleIndex"
+            // 历史禁用沿用过滤前的编号；运行时定位仍使用过滤后的 groupIndex/rawIndex。
+            val origin = origins?.getValue(raw)
+            val id = if (origin == null) "$prefix:$ruleIndex"
+                else "${prefix.substringBeforeLast(':')}:${origin.groupId}:${origin.ruleIndex}"
             if (raw.key?.let { !ruleKeys.add(it) } == true) continue
             // Dropping an invalid prerequisite could turn it into an unconditional click.
             if (raw.getAllSelectorStrings().any { it.isBlank() }) continue
             val alternativesId = if (targets.size > 1) "$groupScope:$rawIndex" else null
             for ((branch, target) in targets.withIndex()) {
+                val originalId = "$id:${origin?.branches?.get(branch) ?: branch}"
+                val modelId = if (origin == null) originalId else "history:$subscriptionId:$originalId"
+                val disableId = if (origin != null) originalId else legacyPrefix?.let { "$it:$ruleIndex:$branch" }
                 val rule = toRule(
-                    raw, group, "$id:$branch", pkg, category, type, target, disabledApps,
-                    legacyPrefix?.let { "$it:$ruleIndex:$branch" }, alternativesId,
-                    subscriptionId, loadScope, groupIndex, rawIndex,
-                ).copy(nativeGlobalExcludedApps = excludedApps).also { it.isGlobal = pkg.isEmpty() }
+                    raw, group, modelId, pkg, category, type, target, disabledApps,
+                    disableId, alternativesId,
+                    subscriptionId, loadScope, groupIndex, rawIndex, nativeSourceKey,
+                ).copy(nativeGlobalExcludedApps = excludedApps, historyDisableAlias = origin?.legacyGroupId?.let {
+                    "${prefix.substringBeforeLast(':')}:$it:${origin.ruleIndex}:${origin.branches[branch]}"
+                }).also { it.isGlobal = pkg.isEmpty() }
                 // 未知动作不能冒充 none 前置成功；只有显式 none 可以保留。
                 if (rule.actionKind == ActionKind.NONE && raw.action != "none") continue
                 rule.shareActionState(states)
@@ -111,6 +144,7 @@ object GkdNativeLoader {
         loadScope: String,
         groupIndex: Int,
         rawIndex: Int,
+        nativeSourceKey: String? = null,
     ): Rule {
         val props = raw as? RawSubscription.RawAppRuleProps
         val groupProps = group as? RawSubscription.RawAppRuleProps
@@ -140,8 +174,9 @@ object GkdNativeLoader {
             raw.action == "clickNode" -> ActionKind.CLICK_NODE
             raw.action == "longClickNode" -> ActionKind.LONG_CLICK_NODE
             // 酷安反馈行本身可点。「跳过」文案不是此行的动作依据，只允许节点点击。
+            // 667 特例护栏：仅主订阅（nativeSourceKey == null）可命中，辅助源声明 id=667 也不蹭此特例。
             (raw.action == null || raw.action == "click") && raw.position == null && raw.swipeArg == null &&
-                subscriptionId == 667L && pkg == "com.coolapk.market" && group.key == 0 &&
+                subscriptionId == 667L && nativeSourceKey == null && pkg == "com.coolapk.market" && group.key == 0 &&
                 group.name == "分段广告-信息流广告" && raw.key == 1 &&
                 raw.preKeys == listOf(0, 2) && raw.matches.isNullOrEmpty() &&
                 target == COOLAPK_FEEDBACK_ROW -> ActionKind.CLICK_NODE
@@ -193,6 +228,7 @@ object GkdNativeLoader {
             nativeAlternativesId = alternativesId,
             defaultEnabled = group.enable,
             nativeSubscriptionId = subscriptionId, nativeScopeId = loadScope,
+            nativeSourceKey = nativeSourceKey,
             nativeGroupIndex = groupIndex, nativeRuleIndex = rawIndex,
             scopeKeys = group.scopeKeys,
             order = raw.order ?: group.order,
@@ -214,6 +250,6 @@ object GkdNativeLoader {
         emptyMap()
     }
 
-    private fun categoryDefaults(subscription: RawSubscription): Map<String, Boolean> =
+    internal fun categoryDefaults(subscription: RawSubscription): Map<String, Boolean> =
         subscription.categories.distinctBy { it.key }.associate { it.name to (it.enable ?: false) }
 }

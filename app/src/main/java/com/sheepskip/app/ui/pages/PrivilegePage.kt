@@ -16,6 +16,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -36,7 +38,6 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.sheepskip.app.data.Settings
 import com.sheepskip.app.priv.AdbDiscovery
 import com.sheepskip.app.priv.AdbKey
 import com.sheepskip.app.priv.AdbPairService
@@ -48,7 +49,6 @@ import com.sheepskip.app.ui.LsAlertDialog
 import com.sheepskip.app.ui.*
 import com.sheepskip.app.ui.theme.LsSpace
 import com.sheepskip.app.ui.theme.ls
-import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Info
 import com.sheepskip.app.ui.lsEdge
 import androidx.compose.ui.draw.clip
@@ -97,6 +97,44 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
 
     BackHandler { onBack() }
 
+    fun startRoot() {
+        if (busy || PrivilegeService.adbStarting) return
+        busy = true
+        PrivilegeService.startRoot(context) { main.post { busy = false } }
+    }
+
+    fun startShizuku() {
+        if (busy || PrivilegeService.adbStarting) return
+        if (shizukuState != Privilege.ShizukuState.AUTHORIZED) {
+            PrivilegeService.log("请先在 Shizuku 页签完成启动与授权")
+            return
+        }
+        busy = true
+        Thread {
+            PrivilegeService.startShizuku(context) { main.post { busy = false } }
+        }.apply { name = "privilege-shizuku-start" }.start()
+    }
+
+    val startAdbPermissions = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        if (AdbDiscovery.hasLocalNetworkPermission(context)) PrivilegeService.startAdb(context)
+        else PrivilegeService.log("ADB 所需本地网络权限未允许，请允许后重试")
+    }
+
+    fun startSelectedChannel() {
+        if (busy || PrivilegeService.adbStarting) return
+        when (tab) {
+            0 -> {
+                val missing = adbPermissions(context, pairing = false)
+                if (missing.isEmpty()) PrivilegeService.startAdb(context)
+                else startAdbPermissions.launch(missing.toTypedArray())
+            }
+            1 -> startRoot()
+            2 -> startShizuku()
+        }
+    }
+
     fun runCommand(title: String, command: String, timeoutMs: Long = 20_000L) {
         if (busy) return
         busy = true
@@ -105,8 +143,13 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
             "Root" -> Privilege.Channel.ROOT
             "Shizuku" -> Privilege.Channel.SHIZUKU
             "ADB" -> Privilege.Channel.ADB
-            else -> if (Privilege.shizukuReady()) Privilege.Channel.SHIZUKU
-            else Privilege.Channel.ROOT
+            else -> Privilege.Channel.NONE
+        }
+        if (channel == Privilege.Channel.NONE) {
+            busy = false
+            lastResult = "请先启动无线 ADB、Root 或 Shizuku，再执行配置命令"
+            PrivilegeService.log(lastResult!!)
+            return
         }
         Thread {
             val r = Privilege.exec(context, channel, command, timeoutMs)
@@ -119,48 +162,8 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
         }.start()
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(c.background)
-    ) {
-        /*
-         * 页头与应用详情统一（2026-11-20）：透明底 + 40dp 白底圆形返回 + 黑字标题；
-         * 右侧「说明」也换成同尺寸的圆形按钮，不再是无底色的白色图标。
-         */
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(top = 10.dp + com.sheepskip.app.ui.theme.LsSpace.statusGlass)
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(c.card)
-                    .lsEdge(RoundedCornerShape(50))
-                    .clickable(onClick = onBack),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    Icons.Outlined.ArrowBack,
-                    contentDescription = "返回",
-                    tint = c.textPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-            Spacer(Modifier.width(12.dp))
-            Text(
-                "特权服务",
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-                color = c.textPrimary,
-                modifier = Modifier.weight(1f)
-            )
+    val scroll = rememberScrollState()
+    SubpageHeader("特权服务", onBack, scroll, modifier, trailing = {
             Box(
                 Modifier
                     .size(40.dp)
@@ -177,16 +180,15 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     modifier = Modifier.size(20.dp)
                 )
             }
-        }
-
+    }) { top ->
         Column(
             Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
+                .fillMaxSize()
+                .verticalScroll(scroll)
+                .padding(top = top)
                 .padding(horizontal = 16.dp)
         ) {
-            Spacer(Modifier.height(14.dp))
+            SubpageIntro("若已经完全允许后台运行、允许自启动，系统还是会杀进程、重启掉无障碍，或要使用自动化模式，均可开启特权服务，一键执行内置的ADB指令，增强应用保活能力。")
 
             // ---- 状态卡 ----
             Surface(
@@ -212,23 +214,30 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
                             color = c.textSecondary
                         )
                     }
-                    if (PrivilegeService.running) {
-                        /* 停止做成一个圆形按钮（跟瞬启的「特权服务」页一致） */
-                        Surface(
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clickable { showStopAsk = true },
-                            shape = RoundedCornerShape(50),
-                            color = c.accentSoft
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    Icons.Filled.Stop,
-                                    contentDescription = "停止",
-                                    tint = c.accent,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
+                    val controlEnabled = !busy && !PrivilegeService.adbStarting &&
+                        (PrivilegeService.running || tab != 3)
+                    Surface(
+                        onClick = {
+                            if (PrivilegeService.running) showStopAsk = true
+                            else startSelectedChannel()
+                        },
+                        enabled = controlEnabled,
+                        modifier = Modifier.size(52.dp),
+                        shape = CircleShape,
+                        color = if (controlEnabled) c.actionPillBg else c.neutralPillBg,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, c.actionPillBorder)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                if (PrivilegeService.running) Icons.Filled.Stop else Icons.Filled.PlayArrow,
+                                contentDescription = when {
+                                    PrivilegeService.running -> "停止特权服务"
+                                    tab == 3 -> "请在无线ADB、Root或Shizuku页签启动"
+                                    else -> "启动特权服务"
+                                },
+                                tint = if (controlEnabled) c.accentText else c.textTertiary,
+                                modifier = Modifier.size(30.dp)
+                            )
                         }
                     }
                 }
@@ -236,7 +245,7 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
 
             Spacer(Modifier.height(14.dp))
             SegmentedTabs(
-                tabs = listOf("Root", "ADB", "手动", "外部"),
+                tabs = listOf("无线ADB", "Root", "Shizuku", "手动"),
                 selected = tab,
                 onSelect = { tab = it }
             )
@@ -244,36 +253,16 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
 
             // ---- 各页签 ----
             when (tab) {
-                0 -> RootTab(
+                0 -> AdbTab()
+                1 -> RootTab(
                     busy = busy,
-                    onStart = { PrivilegeService.startRoot(context) { } },
-                    onInstallBootScript = {
-                        if (busy) return@RootTab
-                        busy = true
-                        lastResult = null
-                        Thread {
-                            val ok = com.sheepskip.app.RootShell.available() &&
-                                com.sheepskip.app.A11yRestore.installBootScript(context.applicationContext)
-                            main.post {
-                                busy = false
-                                lastResult = if (ok) "开机自愈脚本已备份并更新" else "开机自愈脚本安装失败，请检查 Root 授权和日志"
-                                PrivilegeService.log(lastResult!!)
-                            }
-                        }.apply { name = "sheepskip-boot-script-install" }.start()
-                    }
+                    onStart = { startRoot() }
                 )
-                1 -> AdbTab(
-                    /*
-                     * PrivilegePage 是独立 Activity（不是主 tab），拿不到主实例，
-                     * 这里记住一个单例复用；revision 订阅在页内通过 settings.revision 读实现。
-                     */
-                    remember { com.sheepskip.app.data.Settings(context) }
-                )
-                2 -> ManualTab()
+                3 -> ManualTab()
                 else -> ExternalTab(
                     busy = busy,
                     state = shizukuState,
-                    onStart = { PrivilegeService.startShizuku(context) { } },
+                    onStart = { startShizuku() },
                     onRequestPermission = {
                         Privilege.requestShizukuPermission { ok, msg ->
                             shizukuState = Privilege.shizukuState()
@@ -298,7 +287,7 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
             }
 
             // ---- 启动日志（手动那一页不显示：命令是在电脑上跑的，我们这边不会有日志）----
-            if (tab != 2) {
+            if (tab != 3) {
                 Spacer(Modifier.height(16.dp))
                 SectionHeader(
                     "启动日志",
@@ -359,11 +348,7 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
             Spacer(Modifier.height(18.dp))
             SectionHeader("一键配置", hint = BrandSetup.brandLabel())
             Text(
-                if (BrandSetup.isColorOs()) {
-                    "按你这台机器的牌子挑好了这几条，逐条执行即可。"
-                } else {
-                    "你的机型没有那套专有页面，只保留 WSS 授权和解除权限限制。"
-                },
+                "已按本机加载内置指令，逐条执行即可。",
                 fontSize = 12.sp,
                 lineHeight = 18.sp,
                 color = c.textSecondary
@@ -415,7 +400,7 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
             title = { Text("停止服务？", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "当前授权连接将被关闭",
+                    "当前授权连接将被关闭，已开启的权限不会撤销。",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = c.textSecondary
@@ -428,7 +413,7 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 }) { Text("停止", color = c.accent) }
             },
             dismissButton = {
-                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = { showStopAsk = false }) { Text("取消", color = c.textSecondary) }
+                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = { showStopAsk = false }) { Text("取消", color = c.choicePillText) }
             }
         )
     }
@@ -439,11 +424,12 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
             title = { Text("特权服务", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "此页面用于启动和管理特权服务。连通后，羊跳跳可以用它执行少数几条系统级命令" +
-                        "（写入系统设置、加入电池豁免名单等）；断开后，这些功能将不可用。\n\n" +
-                        "特权服务参考开源项目 priv-kit（自有特权运行时）的思路实现，" +
-                        "不依赖外部授权器授权：能用 root 就走 root，没有 root 就用 Shizuku，" +
-                        "两者都拿不到时这一页的命令都执行不了。",
+                    "通过无线 ADB、Root 或 Shizuku 启动特权服务后，可以在本页一键执行 WSS 授权等ADB 指令，" +
+                        "并为自动化模式、局部关闭和特权输入提供对应能力。手动页用于复制命令到电脑执行。\n\n" +
+                        "无线 ADB 只连接本机，不需要另装 Shizuku；首次配对后可直接启动。" +
+                        "断开连接后不会撤销已授予的 WSS 权限和其他权限。\n\n" +
+                        "Root 启动成功后会检查开机自愈脚本，缺失或需要更新时先备份再安装；" +
+                        "已有有效脚本不重复执行。",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = c.textSecondary
@@ -457,46 +443,37 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun RootTab(busy: Boolean, onStart: () -> Unit, onInstallBootScript: () -> Unit) {
+private fun RootTab(busy: Boolean, onStart: () -> Unit) {
     val c = ls
     LSCard(padding = 14.dp) {
         Text(
-            "设备有 root 时走这条。点「启动」会真的调一次 su 确认拿得到权限" +
-                "（第一次可能弹授权框，同意即可）。",
+            "羊跳跳有 root 权限时，可直接点「启动」，会调一次 su 确认拿得到权限。",
             fontSize = 12.sp,
             lineHeight = 18.sp,
             color = c.textSecondary
         )
         Spacer(Modifier.height(12.dp))
         PrimaryButton(if (busy) "处理中" else "启 动", enabled = !busy, onClick = onStart)
-        Spacer(Modifier.height(com.sheepskip.app.ui.theme.LsSpace.groupAfter))
-        TextButton(onClick = onInstallBootScript, enabled = !busy) { Text("安装 / 更新开机自愈脚本") }
+        Spacer(Modifier.height(LsSpace.groupAfter))
         Text(
-            "可选 Root 增强：先备份现有羊跳跳脚本，再更新为单服务开机恢复；不安装常驻轮询。普通自动恢复仍使用写系统设置权限。",
+            "启动成功后自动检查开机自愈脚本；缺失或需要更新时先备份再安装并执行一次，已有有效脚本不重复执行。",
             fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary
         )
     }
 }
 
 @Composable
-private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
+private fun AdbTab() {
     val c = ls
     val context = LocalContext.current
-    var enabled by remember { mutableStateOf(settings.adbChannelEnabled) }
     var fingerprint by remember { mutableStateOf<String?>(null) }
-    var services by remember { mutableStateOf(listOf<AdbDiscovery.Found>()) }
     var showPair by remember { mutableStateOf(false) }
     var pairHint by remember { mutableStateOf<String?>(null) }
     val pairPrefs = remember { context.getSharedPreferences("adb_pairing", Context.MODE_PRIVATE) }
     var adbPaired by remember { mutableStateOf(pairPrefs.getBoolean("paired", false)) }
     val main = remember { Handler(Looper.getMainLooper()) }
     var showPairHelp by remember { mutableStateOf(false) }
-    var showTcpHelp by remember { mutableStateOf(false) }
-    var manualPort by remember { mutableStateOf(pairPrefs.getInt("connect_port", 0).takeIf { it > 0 }?.toString().orEmpty()) }
-    val discovery = remember { AdbDiscovery(context, onError = { pairHint = it }) { services = it } }
     val lifecycleOwner = LocalLifecycleOwner.current
-    val currentEnabled by rememberUpdatedState(enabled)
-    val currentShowPair by rememberUpdatedState(showPair)
     var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingPairing by remember { mutableStateOf(false) }
     val permissions = androidx.activity.compose.rememberLauncherForActivityResult(
@@ -504,33 +481,19 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
     ) {
         val action = pendingAction
         pendingAction = null
-        if (!currentEnabled || action == null) return@rememberLauncherForActivityResult
+        if (action == null) return@rememberLauncherForActivityResult
         if (adbPermissions(context, pendingPairing).isEmpty()) action()
-        else {
-            discovery.stop()
-            pairHint = "ADB 所需权限未允许，已停止发现；请在系统应用权限中允许后重试。"
-        }
+        else pairHint = "ADB 所需权限未允许；请在系统应用权限中允许后重试。"
     }
-    // 仅开关、配对或启动按钮调用；进入页面和恢复可见不自动弹授权窗口。
+    // 通道始终可用，但发现和授权只能由配对/启动按钮触发。
     fun withAdbPermissions(pairing: Boolean = false, action: () -> Unit) {
         if (pendingAction != null) return
         val missing = adbPermissions(context, pairing)
         if (missing.isEmpty()) action()
         else {
-            discovery.stop()
             pendingPairing = pairing
             pendingAction = action
             permissions.launch(missing.toTypedArray())
-        }
-    }
-    fun refreshDiscovery() {
-        if (currentEnabled && !currentShowPair && !AdbPairService.running &&
-            !PrivilegeService.adbStarting && PrivilegeService.source != "ADB" &&
-            AdbDiscovery.hasLocalNetworkPermission(context)) discovery.start()
-        else {
-            discovery.stop()
-            if (currentEnabled && !AdbDiscovery.hasLocalNetworkPermission(context))
-                pairHint = "ADB 需要本地网络权限，请点击「配对」或「启动」授权。"
         }
     }
     fun beginPairing() {
@@ -539,7 +502,6 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
             return
         }
         withAdbPermissions(pairing = true) {
-            discovery.stop()
             AdbPairService.start(context)
             showPair = true
         }
@@ -549,20 +511,16 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
             if (event == Lifecycle.Event.ON_START) {
                 adbPaired = pairPrefs.getBoolean("paired", false)
                 PrivilegeService.refreshAdbState()
-                refreshDiscovery()
-            } else if (event == Lifecycle.Event.ON_STOP) {
-                discovery.stop()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            discovery.stop()
             pendingAction = null
         }
     }
 
-    // 页面可见期间复用同一次发现；普通弹窗的暂停/恢复不能反复重启 NSD。
+    // 页面不另起发现，配对服务和启动流程各自管理一次性 NSD。
     /*
      * 配对服务（前台服务 + 常驻通知）把进展和结果用广播发回来，
      * 这里接收后更新界面上的提示。
@@ -575,7 +533,6 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
                 pairHint = if (text.isBlank() || text == title) title else "$title：$text"
                 // 配对成功后把「无线调试 未配对」那行改掉
                 if (title.contains("配对成功")) adbPaired = true
-                if (title == "ADB 已启动") discovery.stop()
             }
         }
         val filter = android.content.IntentFilter(AdbPairService.EVENT)
@@ -589,70 +546,20 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
-    DisposableEffect(enabled) {
-        if (enabled) {
-            Thread {
-                val ok = AdbKey.ensure(context)
-                main.post { fingerprint = if (ok) AdbKey.fingerprint() else "密钥生成失败，请查看配对结果" }
-            }.apply { name = "adb-key-load" }.start()
-            fingerprint = AdbKey.fingerprint()
-            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) refreshDiscovery()
-        } else {
-            discovery.stop()
-            pendingAction = null
-        }
-        onDispose { discovery.stop() }
+    DisposableEffect(Unit) {
+        var active = true
+        Thread {
+            val ok = AdbKey.ensure(context)
+            main.post { if (active) fingerprint = if (ok) AdbKey.fingerprint() else "密钥生成失败，请查看配对结果" }
+        }.apply { name = "adb-key-load" }.start()
+        onDispose { active = false }
     }
 
     LSCard(padding = 14.dp) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(
-                    "启用 ADB 通道",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = c.textPrimary
-                )
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    "连的是局域网里的这台设备（无线调试），不连互联网，也不上传任何东西。" +
-                        "要在设备上维持一条连接，所以不常驻：只有打开这个开关时才连，关掉立刻断开。",
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp,
-                    color = c.textSecondary
-                )
-            }
-            Spacer(Modifier.width(10.dp))
-            LSSwitch(checked = enabled) {
-                settings.adbChannelEnabled = it
-                enabled = it
-                // 权限要在用户点击时申请（必须处于 resumed 状态，组合里申请会被系统拒绝）
-                if (it) withAdbPermissions { refreshDiscovery() }
-                else {
-                    pendingAction = null
-                    discovery.stop()
-                    AdbPairService.stop(context)
-                    PrivilegeService.stopAdb()
-                }
-            }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("设备指纹", modifier = Modifier.weight(1f), fontSize = 14.sp, color = c.textPrimary)
+            GreenPill("使用说明", onClick = { showPairHelp = true }, small = true)
         }
-    }
-
-    if (!enabled) {
-        Spacer(Modifier.height(10.dp))
-        Text(
-            "这条是给没有 root 的用户准备的：羊跳跳自己当 adb 客户端，通过无线调试连到设备。" +
-                "打开后可以在通知栏完成无线调试配对。",
-            fontSize = 11.sp,
-            lineHeight = 17.sp,
-            color = c.textSecondary
-        )
-        return
-    }
-
-    Spacer(Modifier.height(10.dp))
-    LSCard(padding = 14.dp) {
-        KeyValueRow("设备指纹", "使用教程 ↗", onClick = { showPairHelp = true })
         Spacer(Modifier.height(2.dp))
         Text(
             fingerprint ?: "正在生成…",
@@ -664,15 +571,26 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
         Spacer(Modifier.height(LsSpace.groupAfter))
         LSHorizontalDivider()
         Spacer(Modifier.height(LsSpace.groupAfter))
-        KeyValueRow("无线调试", if (adbPaired) "已配对" else "未配对")
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("无线调试", modifier = Modifier.weight(1f), fontSize = 14.sp, color = c.textPrimary)
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = c.actionPillBg,
+                border = androidx.compose.foundation.BorderStroke(1.dp, c.actionPillBorder)
+            ) {
+                Text(if (adbPaired) "已配对" else "未配对",
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.accentText)
+            }
+        }
         Spacer(Modifier.height(LsSpace.card))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedPill("配对", modifier = Modifier.weight(1f), onClick = {
+            PrimaryButton("1、配对", modifier = Modifier.weight(1f), onClick = {
                 pairHint = null
                 beginPairing()
             })
             PrimaryButton(
-                if (PrivilegeService.adbStarting) "启动中…" else if (PrivilegeService.running && PrivilegeService.source == "ADB") "已启动 · 断开" else "启 动",
+                if (PrivilegeService.adbStarting) "2、启动中…" else if (PrivilegeService.running && PrivilegeService.source == "ADB") "2、已启动 · 断开" else "2、启动",
                 modifier = Modifier.weight(2f),
                 enabled = !PrivilegeService.adbStarting,
                 onClick = {
@@ -681,7 +599,6 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
                         pairHint = "ADB 已断开"
                     } else {
                         withAdbPermissions {
-                            discovery.stop()
                             pairHint = "正在启动 ADB…"
                             PrivilegeService.startAdb(context) { _, message -> pairHint = message }
                         }
@@ -689,83 +606,9 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
                 }
             )
         }
-        Spacer(Modifier.height(LsSpace.card))
-        LSHorizontalDivider()
-        Spacer(Modifier.height(LsSpace.groupAfter))
-        KeyValueRow("指定连接端口", manualPort.ifEmpty { "未配置" })
-        Spacer(Modifier.height(LsSpace.card))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedPill("控制", modifier = Modifier.weight(1f), onClick = { showTcpHelp = true })
-            PrimaryButton("启 动", modifier = Modifier.weight(2f),
-                enabled = !PrivilegeService.adbStarting && manualPort.toIntOrNull() in 1..65535,
-                onClick = {
-                    withAdbPermissions {
-                        discovery.stop()
-                        PrivilegeService.startAdb(context, manualPort.toIntOrNull()) { _, message -> pairHint = message }
-                    }
-                })
-        }
-        Spacer(Modifier.height(LsSpace.groupAfter))
-    }
-
-    if (services.isNotEmpty()) {
-        Spacer(Modifier.height(10.dp))
-        LSCard(padding = 12.dp) {
-            Text(
-                "发现的无线调试服务",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                color = c.textPrimary
-            )
-            Spacer(Modifier.height(6.dp))
-            services.forEach { f ->
-                Text(
-                    "${f.host}:${f.port}  （${f.label}）",
-                    fontSize = 11.sp,
-                    lineHeight = 17.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = c.textSecondary
-                )
-            }
-        }
-    }
-
-    // ---- 执行命令：启动按钮下方的状态卡，和页面其它卡片同风格 ----
-    Spacer(Modifier.height(LsSpace.card))
-    val adbStatus = when {
-        PrivilegeService.adbStarting -> "连接中"
-        PrivilegeService.running && PrivilegeService.source == "ADB" -> "已连接"
-        else -> "已断开"
-    }
-    LSCard(padding = 14.dp) {
-        KeyValueRow("执行命令", adbStatus)
-        Spacer(Modifier.height(LsSpace.groupAfter))
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            color = c.background
-        ) {
-            Column(Modifier.padding(12.dp)) {
-                val lines = listOfNotNull(pairHint) + PrivilegeService.logs.take(3)
-                if (lines.isEmpty()) {
-                    Text(
-                        "点「启动」或执行命令后，这里会显示连接和命令结果。",
-                        fontSize = 11.sp,
-                        lineHeight = 17.sp,
-                        color = c.textSecondary
-                    )
-                } else {
-                    lines.forEach {
-                        Text(
-                            it,
-                            fontSize = 11.sp,
-                            lineHeight = 17.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = c.textSecondary
-                        )
-                    }
-                }
-            }
+        pairHint?.let {
+            Spacer(Modifier.height(LsSpace.groupAfter))
+            Text(it, fontSize = 11.sp, lineHeight = 17.sp, color = c.textSecondary)
         }
     }
 
@@ -776,7 +619,7 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
             text = {
                 Column {
                     Text(
-                        pairHint ?: "配对通知已开启，请进入系统无线调试页面。",
+                        pairHint ?: "配对通知已开启，请开启ADB无线调试。",
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
                         color = c.textSecondary
@@ -796,10 +639,10 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
                             )
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                "1. 点击下方「开发者选项」，打开「无线调试」。\n" +
+                                "1. 点击下方「开发者选项」，打开「无线调试」并进入。\n" +
                                     "2. 选择「使用配对码配对设备」，保持六位配对码窗口打开。\n" +
                                     "3. 下拉通知栏，展开羊跳跳的配对通知，点「输入配对码」，输入六位数字后点纸飞机提交。\n\n" +
-                                    "地址和配对端口会自动发现，不需要切回本应用填写。",
+                                    "地址和配对端口会自动发现与连接。",
                                 fontSize = 11.sp,
                                 lineHeight = 17.sp,
                                 color = c.textSecondary
@@ -812,20 +655,21 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
                 TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = {
                     showPair = false
                     com.sheepskip.app.priv.WirelessDebuggingSettings.open(context)
-                }) { Text("开发者选项", color = c.accent) }
+                }) { Text("前往开发者选项", color = c.accent) }
             },
             dismissButton = {
-                Row {
-                    TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = { showPairHelp = true }) {
-                        Text("查看配对教程", color = c.accent)
-                    }
-                    TextButton(onClick = {
-                        AdbPairService.stop(context)
-                        showPair = false
-                    }) {
-                        Text("取消", color = c.textSecondary)
-                    }
-                }
+                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = {
+                    AdbPairService.stop(context)
+                    showPair = false
+                }) { Text("取消", color = c.choicePillText) }
+            },
+            onConfirm = {
+                showPair = false
+                com.sheepskip.app.priv.WirelessDebuggingSettings.open(context)
+            },
+            onDismissClick = {
+                AdbPairService.stop(context)
+                showPair = false
             }
         )
     }
@@ -836,47 +680,23 @@ private fun AdbTab(settings: com.sheepskip.app.data.Settings) {
             title = { Text("无线调试配对", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "1. 点击「配对」，允许通知和本地网络权限。\n" +
-                        "2. 点击「开发者选项」，在无线调试中选择「使用配对码配对设备」。\n" +
-                        "3. 保持系统配对码窗口打开，下拉通知栏，在羊跳跳通知中点「输入配对码」，输入六位数字并点击纸飞机。\n" +
-                        "4. 通知显示「配对成功」后，系统会记住羊跳跳的设备指纹。\n\n" +
-                        "配对端口与无线调试连接端口不同，均由系统动态分配，无需手填。配对成功后会自动连接并启动 ADB 特权服务；已配对时可直接点击「启动」。只有验证 shell 身份通过后才显示已启动。",
+                    "内置的无线ADB调试能力与Shizuku完全相同，两者操作流一样，使用任意一个即可。\n\n" +
+                        "1. 点击「配对」，允许通知和信任当前WIFI。\n" +
+                        "2. 点击「前往开发者选项」，点击无线调试，选择「使用配对码配对设备」。\n" +
+                        "3. 保持配对码窗口打开，下拉通知栏，在羊跳跳通知中点「输入配对码」，输入六位数字并点击纸飞机。\n" +
+                        "4. 通知显示「配对成功」后，关闭通知栏，系统会记忆羊跳跳的设备指纹，方便下次连接。\n\n" +
+                        "配对成功后会自动连接并启动 ADB 服务，已配对时可直接点击「2、启动」。只有验证 shell 身份通过后才显示已启动。",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = c.textSecondary
                 )
             },
             confirmButton = {
-                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = { showPairHelp = false }) { Text("知道了") }
+                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = { showPairHelp = false }) { Text("我知道了") }
             }
         )
     }
 
-    if (showTcpHelp) {
-        LsAlertDialog(
-            onDismissRequest = { showTcpHelp = false },
-            title = { Text("指定连接端口", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                Column {
-                    Text("自动发现不到服务时，填写系统「无线调试」首页的 IP 地址和端口中，冒号后面的数字。不是六位配对码窗口里的配对端口。关闭再开无线调试后，端口可能变化。", fontSize = 13.sp, lineHeight = 19.sp, color = c.textSecondary)
-                    androidx.compose.material3.OutlinedTextField(
-                        value = manualPort,
-                        onValueChange = { manualPort = it.filter { ch -> ch in '0'..'9' }.take(5) },
-                        label = { Text("ADB 连接端口") }, singleLine = true,
-                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number)
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp),
-                    enabled = manualPort.toIntOrNull() in 1..65535,
-                    onClick = {
-                        pairPrefs.edit().putInt("connect_port", manualPort.toInt()).apply()
-                        showTcpHelp = false
-                    }) { Text("保存") }
-            }
-        )
-    }
 }
 
 @Composable

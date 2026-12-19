@@ -2,6 +2,7 @@ package com.sheepskip.app
 
 import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.net.Uri
 import android.os.Build
@@ -16,6 +17,26 @@ import org.json.JSONObject
 internal data class RecoveryDecision(val shouldAttempt: Boolean, val reason: String)
 
 internal object A11yRestorePolicy {
+    const val STANDARD_SERVICE = "com.google.android.accessibility.selecttospeak.SelectToSpeakService"
+    const val PRIVILEGED_SERVICE = "com.google.android.accessibility.selecttospeak.SelectToSpeakServicePrivileged"
+    const val COMPANION_SERVICE = "com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion"
+    val mainServices = setOf(STANDARD_SERVICE, PRIVILEGED_SERVICE, "com.sheepskip.app.SkipService")
+
+    /** Internal variants stay hidden unless the secure accessibility list references them. */
+    val internalServices = setOf(PRIVILEGED_SERVICE, COMPANION_SERVICE)
+    fun internalComponentNeeded(entries: List<String>, packageName: String, serviceName: String): Boolean =
+        entries.any { it.trim() == "$packageName/$serviceName" }
+
+    fun preferredService(inputAvailable: Boolean): String = if (inputAvailable) PRIVILEGED_SERVICE else STANDARD_SERVICE
+
+    fun inputReplacement(entries: List<String>, packageName: String, inputAvailable: Boolean): List<String>? {
+        val others = withoutOwn(entries, packageName)
+        if (others.size == entries.size) return null // Never enable a service that was OFF.
+        val target = "$packageName/${preferredService(inputAvailable)}"
+        if (entries.size == others.size + 1 && target in entries) return null
+        return others + target
+    }
+
     fun eventToken(name: String, value: Long): String = "$name:$value"
     fun initialConfirmedOn(authorizedNow: Boolean, hasLedger: Boolean): Boolean = !hasLedger && authorizedNow
     fun clearExplicitOff(explicitOff: Boolean, authorizedNow: Boolean): Boolean = explicitOff && authorizedNow
@@ -31,12 +52,14 @@ internal object A11yRestorePolicy {
         systemEvent: Boolean,
         authorizedNow: Boolean,
         hasWritePermission: Boolean,
+        needsRebind: Boolean = false,
     ): RecoveryDecision = when {
         explicitOff -> RecoveryDecision(false, "explicit_user_disable")
-        authorizedNow -> RecoveryDecision(false, "already_authorized")
+        authorizedNow && !needsRebind -> RecoveryDecision(false, "already_authorized")
         !lastKnownOn -> RecoveryDecision(false, "not_previously_enabled")
+        !authorizedNow -> RecoveryDecision(false, "authorization_required")
         !hasWritePermission -> RecoveryDecision(false, "write_permission_missing")
-        else -> RecoveryDecision(true, if (systemEvent) "system_event_recovery" else "settings_recovery")
+        else -> RecoveryDecision(false, "awaiting_system_bind")
     }
 
     fun shouldRebindDisconnected(authorizedNow: Boolean, connected: Boolean, settledCheck: Boolean): Boolean =
@@ -47,8 +70,7 @@ internal object A11yRestorePolicy {
 
     fun withoutOwn(entries: List<String>, packageName: String): List<String> = entries.filterNot {
         val normalized = it.trim()
-        normalized == "$packageName/com.google.android.accessibility.selecttospeak.SelectToSpeakService" ||
-            normalized == "$packageName/com.sheepskip.app.SkipService" || normalized == "$packageName/.SkipService"
+        mainServices.any { normalized == "$packageName/$it" } || normalized == "$packageName/.SkipService"
     }
 }
 
@@ -67,13 +89,11 @@ object A11yRestore {
     private const val KEY_ENABLED = Settings.Secure.ACCESSIBILITY_ENABLED
     private const val KEY_LIST = Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
     private const val KEY_EXEMPT = "accessibility_turn_off_skip_package"
-    private const val MAIN_SERVICE = "com.google.android.accessibility.selecttospeak.SelectToSpeakService"
     private const val LEGACY_SERVICE = "com.sheepskip.app.SkipService"
     private val worker by lazy { Handler(HandlerThread("a11y-recovery").apply { start() }.looper) }
     private var observerRegistered = false
     @Volatile private var recoveryQueued = false
     @Volatile private var retryQueued = false
-    @Volatile private var repairing = false
     @Volatile private var stopping = false
     @Volatile private var shortcutOffUntil = 0L
     private var lastObservedAuthorized: Boolean? = null
@@ -149,13 +169,48 @@ object A11yRestore {
     fun markShortcutToggle() {
         shortcutOffUntil = SystemClock.elapsedRealtime() + 5_000L
     }
-    private var lastRebindAt = 0L
     @Volatile private var bindGeneration = 0L
     private val bootInstallLock = Any()
 
     private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private fun component(context: Context, name: String) = ComponentName(context.packageName, name)
-    private fun main(context: Context) = component(context, MAIN_SERVICE).flattenToString()
+    internal fun preferredServiceName(): String = A11yRestorePolicy.preferredService(
+        com.sheepskip.app.priv.PrivilegedTouch.available)
+
+    /**
+     * Internal accessibility components are declared disabled so system settings only show the
+     * single standard "羊跳跳" entry. Enable one only while the secure enabled list references it
+     * (privileged input session / automation companion); otherwise keep it hidden.
+     */
+    @Synchronized
+    internal fun setInternalComponentState(context: Context, serviceName: String, enabled: Boolean): Boolean = runCatching {
+        val pm = context.packageManager
+        val target = component(context, serviceName)
+        val wanted = if (enabled) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+        else PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+        if (pm.getComponentEnabledSetting(target) != wanted) {
+            pm.setComponentEnabledSetting(target, wanted, PackageManager.DONT_KILL_APP)
+        }
+        true
+    }.getOrDefault(false)
+
+    @Synchronized
+    internal fun syncInternalComponents(context: Context) {
+        val entries = currentList(context) ?: return
+        for (name in A11yRestorePolicy.internalServices) {
+            setInternalComponentState(context, name,
+                A11yRestorePolicy.internalComponentNeeded(entries, context.packageName, name))
+        }
+    }
+
+    /** Select the variant allowed by the current input channel and unhide it before use. */
+    internal fun preparePreferredService(context: Context): String? {
+        val name = preferredServiceName()
+        if (name == A11yRestorePolicy.PRIVILEGED_SERVICE &&
+            !setInternalComponentState(context, name, true)) return null
+        return name
+    }
+
     private fun quote(value: String) = "'" + value.replace("'", "'\\''") + "'"
     private fun currentList(context: Context): List<String>? = runCatching {
         Settings.Secure.getString(context.contentResolver, KEY_LIST).orEmpty().split(':')
@@ -165,19 +220,48 @@ object A11yRestore {
         Settings.Secure.getInt(context.contentResolver, KEY_ENABLED, 0) == 1
     }.getOrNull()
     private fun containsMain(context: Context, entries: List<String>) = entries.any {
-        ComponentName.unflattenFromString(it) == component(context, MAIN_SERVICE)
+        val c = ComponentName.unflattenFromString(it)
+        c?.packageName == context.packageName && c.className in setOf(
+            A11yRestorePolicy.STANDARD_SERVICE, A11yRestorePolicy.PRIVILEGED_SERVICE)
+    }
+
+    /** Package-manager enable returns before accessibility has rediscovered the component. */
+    internal fun awaitServiceRegistration(context: Context, serviceName: String): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) return false
+        val manager = context.getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+        val target = component(context, serviceName)
+        val deadline = SystemClock.elapsedRealtime() + 3_000L
+        do {
+            val known = manager?.getInstalledAccessibilityServiceList()?.any {
+                ComponentName.unflattenFromString(it.id) == target
+            } == true
+            if (known) return true
+            SystemClock.sleep(50L)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        append(context, "component_registration", serviceName, "timeout")
+        return false
+    }
+
+    /** Channel changes observe authorization; only an explicit user enable may choose a component. */
+    fun reconcileInputService(context: Context) {
+        val app = context.applicationContext
+        postRecovery {
+            syncInternalComponents(app)
+            KeepAliveDiagnostics.record(app, "a11y_input_observed", result =
+                "authorized=${isMainAuthorized(app)},bound=${SkipService.instance != null}")
+        }
     }
     fun isMainAuthorized(context: Context): Boolean = enabledFlag(context) == true &&
         currentList(context)?.let { containsMain(context, it) } == true
 
     fun isExplicitOff(context: Context): Boolean = prefs(context).getBoolean(KEY_OFF, false)
-    fun shouldRun(context: Context): Boolean = !isExplicitOff(context) &&
-        (prefs(context).getBoolean(KEY_ON, false) || isMainAuthorized(context))
+    fun shouldRun(context: Context): Boolean = !isExplicitOff(context) && isMainAuthorized(context)
 
     fun checkEvent(context: Context, reason: String) {
         // Permission preparation is independent of the matching mode and temporary suspension.
         com.sheepskip.app.priv.Privilege.autoGrantWriteSecure(context, reason)
         if (com.sheepskip.app.priv.ScopedServiceController.blocks(context)) return
+        reconcileInputService(context)
         if (com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) {
             com.sheepskip.app.priv.AutomationRuntime.checkEvent(context, reason)
             return
@@ -234,10 +318,6 @@ object A11yRestore {
         }
         append(context, "bind", "service_connected", "observed")
         KeepAliveRuntime.syncGuard()
-        if (SkipService.canWriteSecure(context)) {
-            ensureExempt(context)
-            AccessibilityShortcut.ensureAutomatic(context)
-        }
     }
     fun recordUnbind(context: Context, generation: Long = bindGeneration) {
         if (!KeepAlivePolicy.acceptCallback(bindGeneration, generation)) { append(context, "unbind", "stale_generation", "ignored"); return }
@@ -283,6 +363,9 @@ object A11yRestore {
             val oldVersion = p.getLong(KEY_VERSION, -1)
             val oldBoot = p.getInt(KEY_BOOT_COUNT, -1)
             val entries = currentList(app)
+            // Upgrade path: restore the hidden internal component only if the enabled list
+            // already references it, and hide any internal component that is no longer used.
+            syncInternalComponents(app)
             // A confirmed OFF persisted before this process died. An enabled system state now
             // means the user enabled it externally while the app was not observing changes.
             if (p.getBoolean(KEY_OFF, false) && p.getBoolean(KEY_OFF_CONFIRMED, false) && isMainAuthorized(app)) {
@@ -329,10 +412,12 @@ object A11yRestore {
     }
 
     fun onSettingsChanged(context: Context) {
+        com.sheepskip.app.data.AppState.accessibilityChanged()
         PureCompanionController.reconcile(context)
+        reconcileInputService(context)
         if (com.sheepskip.app.priv.ScopedServiceController.blocks(context)) return
         if (com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) return
-        if (repairing || stopping) return
+        if (stopping) return
         val on = isMainAuthorized(context)
         val p = prefs(context)
         val wasOff = lastObservedAuthorized == false
@@ -422,81 +507,20 @@ object A11yRestore {
             authorized, SkipService.instance != null,
             reason.endsWith("_settled") || reason == "persistent_job" || reason == "self_check")
         val decision = A11yRestorePolicy.decide(p.getBoolean(KEY_OFF, false), p.getBoolean(KEY_ON, false),
-            p.getBoolean(KEY_UNKNOWN, false), p.contains(KEY_PENDING), authorized && !needsRebind, SkipService.canWriteSecure(context))
-        if (!decision.shouldAttempt) {
-            if (decision.reason == "already_authorized") {
-                ensureExempt(context)
-                if (A11yRestorePolicy.shouldClearPendingAfterSettledCheck(authorized, reason.endsWith("_settled"))) {
-                    p.edit().remove(KEY_PENDING).commit()
-                }
-            }
-            append(context, "recovery_check", reason, decision.reason)
-            return authorized && !p.getBoolean(KEY_OFF, false)
+            p.getBoolean(KEY_UNKNOWN, false), p.contains(KEY_PENDING), authorized, SkipService.canWriteSecure(context), needsRebind)
+        // 普通模式交由系统重新绑定，后台检查不改授权名单、总开关或豁免设置。
+        if (epoch != recoveryEpoch.get() || stopping || isExplicitOff(context)) return false
+        if (decision.reason == "already_authorized" &&
+            A11yRestorePolicy.shouldClearPendingAfterSettledCheck(authorized, reason.endsWith("_settled"))) {
+            p.edit().remove(KEY_PENDING).commit()
         }
-        if (repairing || (needsRebind && lastRebindAt != 0L && SystemClock.elapsedRealtime() - lastRebindAt < 30_000L)) return false
-        if (!acquireAutomaticRecovery(context, reason)) return false
-        repairing = true
-        fun stillAllowed() = epoch == recoveryEpoch.get() && !stopping && !isExplicitOff(context) &&
-            !com.sheepskip.app.priv.AutomationRuntime.isSelected(context) &&
-            !com.sheepskip.app.priv.ScopedServiceController.blocks(context)
-        /*
-         * 重绑要先把自己从名单里摘掉再写回，中间存在一个空窗：写回失败或进程在这段时间
-         * 被杀，名单就永久少了我们。所以摘除前把原名单留一份，失败时立刻写回去。
-         */
-        var stripped: String? = null
-        try {
-            if (!stillAllowed()) return false
-            val cr = context.contentResolver
-            val others = A11yRestorePolicy.withoutOwn(list, context.packageName)
-            if (needsRebind) {
-                lastRebindAt = SystemClock.elapsedRealtime()
-                stripped = list.joinToString(":")
-                if (!Settings.Secure.putString(cr, KEY_LIST, others.joinToString(":"))) {
-                    stripped = null
-                    return false
-                }
-                // 历史重绑的摘除间隔；只在后台线程执行，绝不删除其它服务。
-                Thread.sleep(800L)
-            }
-            if (!stillAllowed()) {
-                append(context, "recovery_cancelled", reason, "intent_changed")
-                return false
-            }
-            val latest = currentList(context)
-            if (latest == null) {
-                restoreStripped(context, stripped, "list_unreadable", epoch)
-                return false
-            }
-            val latestOthers = A11yRestorePolicy.withoutOwn(latest, context.packageName)
-            val next = latestOthers + main(context)
-            val wrote = stillAllowed() &&
-                (next == currentList(context) || Settings.Secure.putString(cr, KEY_LIST, next.joinToString(":"))) &&
-                stillAllowed() && (enabledFlag(context) == true || Settings.Secure.putInt(cr, KEY_ENABLED, 1))
-            val success = wrote && isMainAuthorized(context)
-            if (!success) restoreStripped(context, stripped, "write_failed", epoch)
-            p.edit().putString(KEY_ATTEMPTED, p.getString(KEY_PENDING, reason)).commit()
-            if (success) {
-                p.edit().putBoolean(KEY_ON, true).putBoolean(KEY_UNKNOWN, false).remove(KEY_PENDING).commit()
-                ensureExempt(context)
-            }
-            append(context, "recovery_result", if (needsRebind) "rebind_$reason" else reason, if (success) "success" else "failed")
-            return success
-        } catch (error: Exception) {
-            restoreStripped(context, stripped, error.javaClass.simpleName, epoch)
-            append(context, "recovery_result", reason, "failed_${error.javaClass.simpleName}")
-            return false
-        } finally {
-            repairing = false
-        }
+        append(context, "recovery_check", reason, decision.reason)
+        return authorized && !needsRebind && isMainAuthorized(context)
     }
 
     /** 历史安装入口：只允许显式后台调用，不在 Application 或绑定回调里自动探测 root。 */
     fun installBootScript(context: Context): Boolean = synchronized(bootInstallLock) {
         if (Looper.myLooper() == Looper.getMainLooper()) return false
-        val version = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionCode.toLong() }
-            .getOrDefault(0L)
-        val p = prefs(context)
-        if (p.getLong("boot_script_version", -1L) == version) return true
         val assets = runCatching {
             listOf("boot_heal.sh", "sheepskip_guard.sh").map { asset ->
                 context.assets.open(asset).use { it.readBytes() }
@@ -513,17 +537,32 @@ object A11yRestore {
         val names = listOf("sheepskip_boot.sh", "sheepskip_guard.sh", "boot_heal.sh")
         val backup = "$dir/.sheepskip_pre21_${System.currentTimeMillis()}"
         val retired = "#!/system/bin/sh\n# 兼容旧入口：实际恢复只由 sheepskip_boot.sh 执行。\nexit 0\n".toByteArray(Charsets.UTF_8)
-        val writes = names.zip(assets + listOf(retired)).joinToString(" && ") { (name, bytes) ->
+        val scripts = names.zip(assets + listOf(retired))
+        val matches = scripts.joinToString(" && ") { (name, bytes) ->
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            "test -x $dir/$name && [ \"\$(sha256sum $dir/$name | cut -d ' ' -f 1)\" = '$digest' ]"
+        }
+        if (RootShell.exec(matches)) {
+            com.sheepskip.app.priv.PrivilegeService.log("开机自愈脚本已存在且有效，跳过安装与执行")
+            return true
+        }
+        val writes = scripts.joinToString(" && ") { (name, bytes) ->
             val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
             "printf '%s' '$b64' | base64 -d > $dir/.$name.tmp && chmod 755 $dir/.$name.tmp && mv $dir/.$name.tmp $dir/$name"
         }
         val backups = names.joinToString(" && ") { name ->
             "if [ -f $dir/$name ]; then cp -p $dir/$name $backup/$name; fi"
         }
-        val ok = RootShell.exec("mkdir -p $backup && $backups && $writes")
-        if (ok) p.edit().putLong("boot_script_version", version).commit()
+        val ok = RootShell.exec("mkdir -p $backup && $backups && $writes && $matches")
         append(context, "boot_script_install", "explicit_background_request", if (ok) "success" else "failed")
-        ok
+        if (!ok) return false
+        com.sheepskip.app.priv.PrivilegeService.log("开机自愈脚本已安装，原脚本备份：$backup")
+        // 未开启过服务或用户已关闭时，不运行恢复入口，更不等待凭据存储。
+        if (!shouldRun(context)) return true
+        val ran = RootShell.exec("sh $dir/sheepskip_guard.sh once")
+        append(context, "boot_script_run", "root_start", if (ran) "success" else "failed")
+        ran
     }
 
     /**
@@ -566,37 +605,38 @@ object A11yRestore {
         }
     }
 
-    /** 重绑中途失败时把摘掉的名单写回去 —— 不写回就是永久缺席。 */
-    private fun restoreStripped(context: Context, stripped: String?, reason: String, epoch: Long) {
-        if (epoch != recoveryEpoch.get() || stripped == null || stopping || isExplicitOff(context) ||
-            com.sheepskip.app.priv.AutomationRuntime.isSelected(context) ||
-            com.sheepskip.app.priv.ScopedServiceController.blocks(context)) return
-        val ok = runCatching {
-            val latest = currentList(context) ?: return@runCatching false
-            val next = (latest + main(context)).distinct()
-            next == latest || Settings.Secure.putString(context.contentResolver, KEY_LIST, next.joinToString(":"))
-        }.getOrDefault(false)
-        append(context, "recovery_rollback", reason, if (ok) "restored" else "failed")
-    }
-
     @Synchronized
     fun enableByUser(context: Context): Boolean = runCatching {
         invalidateRecovery()
         resetRecoveryBudget(context)
         prefs(context).edit().putBoolean(KEY_OFF, false).putBoolean(KEY_ON, true).commit()
-        if (isMainAuthorized(context)) { recordExplicitEnable(context, true); return true }
+        if (isMainAuthorized(context)) {
+            syncInternalComponents(context)
+            recordExplicitEnable(context, true)
+            return true
+        }
         if (!SkipService.canWriteSecure(context)) {
             com.sheepskip.app.priv.Privilege.autoGrantWriteSecure(context, "channel_connected")
             return false
         }
         val existing = currentList(context) ?: return false
-        val ours = setOf(component(context, MAIN_SERVICE), component(context, LEGACY_SERVICE))
-        val next = existing.filterNot { ComponentName.unflattenFromString(it) in ours } + main(context)
+        val selected = preparePreferredService(context) ?: run {
+            recordExplicitEnable(context, false)
+            return false
+        }
+        if (!awaitServiceRegistration(context, selected)) {
+            syncInternalComponents(context)
+            recordExplicitEnable(context, false)
+            return false
+        }
+        val ours = A11yRestorePolicy.mainServices.mapTo(hashSetOf()) { component(context, it) }
+        val next = existing.filterNot { ComponentName.unflattenFromString(it) in ours } + component(context, selected).flattenToString()
         val written = (if (SkipService.canWriteSecure(context)) Settings.Secure.putString(context.contentResolver, KEY_LIST, next.joinToString(":"))
             else RootShell.exec("settings put secure $KEY_LIST ${quote(next.joinToString(":"))}")) &&
             (enabledFlag(context) == true || if (SkipService.canWriteSecure(context)) Settings.Secure.putInt(context.contentResolver, KEY_ENABLED, 1)
             else RootShell.exec("settings put secure $KEY_ENABLED 1"))
         val ok = written && isMainAuthorized(context)
+        syncInternalComponents(context)
         recordExplicitEnable(context, ok)
         if (ok) {
             com.sheepskip.app.data.Settings(context).silentMode = false
@@ -658,11 +698,12 @@ object A11yRestore {
         invalidateRecovery()
         prefs(context).edit().putBoolean(KEY_OFF, true).remove(KEY_PENDING).commit()
         val existing = currentList(context) ?: return false
-        val ours = setOf(component(context, MAIN_SERVICE), component(context, LEGACY_SERVICE))
+        val ours = A11yRestorePolicy.mainServices.mapTo(hashSetOf()) { component(context, it) }
         val next = existing.filterNot { ComponentName.unflattenFromString(it) in ours }
         val ok = (next == existing || if (SkipService.canWriteSecure(context)) Settings.Secure.putString(context.contentResolver, KEY_LIST, next.joinToString(":"))
             else false) &&
             currentList(context)?.none { ComponentName.unflattenFromString(it) in ours } == true
+        syncInternalComponents(context)
         recordExplicitDisable(context, ok)
         ok
     }.getOrDefault(false)

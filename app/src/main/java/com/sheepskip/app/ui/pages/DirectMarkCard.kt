@@ -2,7 +2,6 @@ package com.sheepskip.app.ui.pages
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -108,7 +107,7 @@ private fun MarkSceneChoices(scene: AiRecordingScene, enabled: Boolean, onScene:
     val palette = ls
     FlowRow(horizontalArrangement = Arrangement.spacedBy(LsSpace.groupAfter)) {
         listOf(AiRecordingScene.Splash to "开屏广告", AiRecordingScene.Feed to "信息流", AiRecordingScene.Popup to "弹窗").forEach { (kind, title) ->
-            OutlinedButton(onClick = { onScene(kind) }, enabled = enabled, shape = CircleShape,
+            OutlinedButton(onClick = { onScene(kind) }, enabled = enabled, shape = CircleShape, border = null,
                 colors = ButtonDefaults.outlinedButtonColors(containerColor = if (scene == kind) palette.actionPillBg else palette.choicePillBg,
                     contentColor = if (scene == kind) palette.accentText else palette.choicePillText)) { Text(title) }
         }
@@ -156,10 +155,10 @@ internal fun DirectMarkEditorPage(store: Store, appId: String, draftId: String, 
         }
     }
     BackHandler(enabled = isCurrent && !enabling) { onBack() }
-    Column(Modifier.fillMaxSize().background(palette.background)) {
-        SubpageHeader("录制规则", onBack = onBack, backEnabled = !enabling)
-        LazyColumn(Modifier.fillMaxWidth().weight(1f).navigationBarsPadding().imePadding(),
-            contentPadding = PaddingValues(start = LsSpace.page, end = LsSpace.page, bottom = LsSpace.card)) {
+    val scroll = androidx.compose.foundation.lazy.rememberLazyListState()
+    SubpageHeader("录制规则", onBack, scroll, backEnabled = !enabling) { top ->
+        LazyColumn(Modifier.fillMaxSize().navigationBarsPadding().imePadding(), state = scroll,
+            contentPadding = PaddingValues(top = top, start = LsSpace.page, end = LsSpace.page, bottom = LsSpace.card)) {
             item {
                 SubpageIntro("录制内容已保存到本机，修改实时保存。确认内容后可单独启用。")
                 LSCard {

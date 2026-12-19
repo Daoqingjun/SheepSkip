@@ -24,20 +24,33 @@ import android.text.Layout
 import android.text.style.AlignmentSpan
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import com.sheepskip.app.BuildConfig
 import com.sheepskip.app.MainActivity
 import com.sheepskip.app.R
 
 /**
- * HyperOS 使用焦点通知/超级岛；其余系统使用 ProgressStyle + promoted ongoing，8 秒撤回。
+ * HyperOS/vivo 使用各自原生岛协议，不退化普通横幅；其他系统保留 Live Update。8 秒撤回。
  */
 object FluidCloudNotification {
     internal const val ID = 2780
     internal const val CHANNEL = "sheepskip_fluid_cloud"
+    internal const val ISLAND_CHANNEL = "sheepskip_native_island_v2"
     internal const val DURATION_MS = 8_000L
     private val mainHandler = Handler(Looper.getMainLooper())
     private var dismiss: Runnable? = null
     private val notificationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var generation = 0L
+    private var vivoPosted = false
+    private val vivoRom by lazy {
+        VivoAtomicNotification.isVivoSystem(systemProperty("ro.vivo.os.version"),
+            systemProperty("ro.vivo.os.name"))
+    }
+    /** 仅读缓存的ROM属性；不访问厂商Provider，不申请权限。 */
+    fun unsupportedSystemHint(): String? = if (FluidCloudPolicy.blocked(
+        xiaomiRom, vivoRom, Build.MANUFACTURER, Build.BRAND)) FluidCloudPolicy.UNSUPPORTED else null
+
+    private fun channel(system: HyperOsNotificationSupport) =
+        if (system.isXiaomiSystem || vivoRom) ISLAND_CHANNEL else CHANNEL
 
     // Immutable ROM properties are cached; focus permission is read afresh off the main thread.
     private val xiaomiRom by lazy {
@@ -83,16 +96,15 @@ object FluidCloudNotification {
     }
 
     private fun readPermissionHint(context: Context): String? {
+        unsupportedSystemHint()?.let { return it }
         val manager = NotificationManagerCompat.from(context)
         if (!manager.areNotificationsEnabled()) return "请允许通知权限"
-        if (Build.VERSION.SDK_INT >= 26 && manager.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) {
+        val system = readSystemSupport(context)
+        if (Build.VERSION.SDK_INT >= 26 && manager.getNotificationChannel(channel(system))?.importance == NotificationManager.IMPORTANCE_NONE) {
             return "请开启「流体云上岛」通知类别"
         }
-        val system = readSystemSupport(context)
-        if (system.isXiaomiSystem) {
-            return if (system.canShowFocus == false)
-                "系统未允许本应用显示焦点通知/超级岛，请检查应用通知设置" else null
-        }
+        if (system.isXiaomiSystem) return system.hint(BuildConfig.XIAOMI_FOCUS_APP_ID.isNotBlank())
+        if (vivoRom) return VivoAtomicNotification.hint(BuildConfig.VIVO_ATOMIC_SCENE)
         val canPromote = if (supportsLiveUpdate) runCatching {
             NotificationManager::class.java.getMethod("canPostPromotedNotifications")
                 .invoke(context.getSystemService(NotificationManager::class.java)) as Boolean
@@ -101,7 +113,7 @@ object FluidCloudNotification {
     }
 
     fun openSettings(context: Context): Boolean {
-        val actions = if (xiaomiRom || !NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+        val actions = if (xiaomiRom || vivoRom || !NotificationManagerCompat.from(context).areNotificationsEnabled()) {
             listOf(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
         } else listOf("android.settings.APP_NOTIFICATION_PROMOTION_SETTINGS", Settings.ACTION_APP_NOTIFICATION_SETTINGS)
         for (action in actions) {
@@ -113,8 +125,15 @@ object FluidCloudNotification {
         return false
     }
 
-    fun show(context: Context, text: String) {
+    fun show(context: Context, text: String, previewResult: ((String) -> Unit)? = null) {
         val app = context.applicationContext
+        unsupportedSystemHint()?.let {
+            app.getSharedPreferences("sheepskip_settings", Context.MODE_PRIVATE)
+                .edit().putBoolean("fluid_cloud_enabled", false).apply()
+            cancel(app)
+            previewResult?.invoke(it)
+            return
+        }
         notificationScope.launch {
             val requestGeneration = ++generation
             val system = withContext(Dispatchers.IO) { readSystemSupport(app) }
@@ -124,16 +143,37 @@ object FluidCloudNotification {
                     .getBoolean("fluid_cloud_enabled", false)) return@launch
             try {
                 val manager = NotificationManagerCompat.from(app)
-                if (!manager.areNotificationsEnabled()) return@launch
-                ensureChannel(app)
-                if (Build.VERSION.SDK_INT >= 26 && manager.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) return@launch
+                if (!manager.areNotificationsEnabled()) {
+                    previewResult?.invoke("未发送测试通知，请允许应用通知")
+                    return@launch
+                }
+                val unavailable = when {
+                    system.isXiaomiSystem && (BuildConfig.XIAOMI_FOCUS_APP_ID.isBlank() ||
+                        !system.includeIsland || system.canShowFocus == false) ->
+                        system.hint(BuildConfig.XIAOMI_FOCUS_APP_ID.isNotBlank()) ?: "当前系统未提供超级岛"
+                    vivoRom -> VivoAtomicNotification.hint(BuildConfig.VIVO_ATOMIC_SCENE)
+                    else -> null
+                }
+                if (unavailable != null) {
+                    cancelPosted(manager)
+                    previewResult?.invoke("未发送测试通知：$unavailable")
+                    RunLog.event("feedback.fluid_cloud", "posted" to false, "reason" to "vendor_not_ready")
+                    return@launch
+                }
+                ensureChannel(app, system)
+                if (Build.VERSION.SDK_INT >= 26 && manager.getNotificationChannel(channel(system))?.importance == NotificationManager.IMPORTANCE_NONE) {
+                    previewResult?.invoke("未发送测试通知，请开启流体云通知类别")
+                    return@launch
+                }
                 val notification = buildNotification(app, text, system)
                 @android.annotation.SuppressLint("MissingPermission")
                 manager.notify(ID, notification)
+                if (vivoRom) vivoPosted = true
                 dismiss?.let(mainHandler::removeCallbacks)
-                dismiss = Runnable { manager.cancel(ID); dismiss = null }.also {
+                dismiss = Runnable { cancelPosted(manager); dismiss = null }.also {
                     mainHandler.postDelayed(it, DURATION_MS)
                 }
+                previewResult?.invoke("测试通知已提交，是否上岛请查看状态栏")
                 RunLog.event("feedback.fluid_cloud", "posted" to true,
                     "liveUpdateApi" to supportsLiveUpdate,
                     "xiaomiSystem" to system.isXiaomiSystem, "focusProtocol" to system.focusProtocol,
@@ -141,6 +181,7 @@ object FluidCloudNotification {
                     "focusTemplate" to notification.extras.containsKey("miui.focus.param"),
                     "islandTemplate" to (system.useFocusTemplate && system.includeIsland))
             } catch (error: Exception) {
+                previewResult?.invoke("测试通知发送失败，请检查通知设置")
                 RunLog.w("FLUID-CLOUD ${error.javaClass.simpleName}: ${error.message}")
             }
         }
@@ -152,14 +193,22 @@ object FluidCloudNotification {
             ++generation // Discard a pending capability query when disabled/disconnected.
             dismiss?.let(mainHandler::removeCallbacks)
             dismiss = null
-            runCatching { NotificationManagerCompat.from(app).cancel(ID) }
+            runCatching { cancelPosted(NotificationManagerCompat.from(app)) }
         }
     }
 
-    private fun ensureChannel(context: Context) {
+    private fun cancelPosted(manager: NotificationManagerCompat) {
+        manager.cancel(ID)
+        if (vivoRom) manager.cancel(VivoAtomicNotification.CANCEL_TAG, ID)
+        vivoPosted = false
+    }
+
+    private fun ensureChannel(context: Context, system: HyperOsNotificationSupport) {
         if (Build.VERSION.SDK_INT < 26) return
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL, "流体云上岛", NotificationManager.IMPORTANCE_DEFAULT).apply {
+            // 新厂商通道不继承旧横幅通道的高重要性；保留其他系统原来的提升行为。
+            NotificationChannel(channel(system), "流体云上岛",
+                if (system.isXiaomiSystem || vivoRom) NotificationManager.IMPORTANCE_LOW else NotificationManager.IMPORTANCE_DEFAULT).apply {
                 description = "开屏广告跳过后的实时提示"
                 setSound(null, null)
                 enableVibration(false)
@@ -170,19 +219,24 @@ object FluidCloudNotification {
     internal fun buildNotification(context: Context, text: String,
         system: HyperOsNotificationSupport): Notification {
         // 保留原生实时通知模板，正文用段落样式声明左对齐，展开后同样生效。
-        val body = SpannableString(text).apply {
+        val preferences = context.getSharedPreferences("sheepskip_settings", Context.MODE_PRIVATE)
+        val day = skipPeriodKeys(System.currentTimeMillis()).day
+        val today = if (preferences.getString("stat_date", "") == day)
+            preferences.getInt("today_count", 0) else 0
+        val body = SpannableString(FluidCloudPolicy.countText(today)).apply {
             setSpan(AlignmentSpan.Standard(Layout.Alignment.ALIGN_NORMAL), 0, length,
                 Spanned.SPAN_INCLUSIVE_INCLUSIVE)
         }
         val intent = PendingIntent.getActivity(context, ID, Intent(context, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        if (!system.useFocusTemplate && supportsLiveUpdate) {
+        if (!system.isXiaomiSystem && !vivoRom && Build.VERSION.SDK_INT >= 36 && supportsLiveUpdate) {
             runCatching {
                 val builder = Notification.Builder(context, CHANNEL)
                     .setSmallIcon(R.drawable.ic_sheep)
-                    .setContentTitle(context.getString(R.string.app_name))
+                    .setContentTitle(text)
                     .setContentText(body)
-                    .setContentIntent(intent)
+                    // 岛/卡片本体不跳转，只有明确点击「查看」才打开应用。
+                    .addAction(Notification.Action.Builder(null as Icon?, "查看", intent).build())
                     .setOngoing(true)
                     .setOnlyAlertOnce(true)
                     .setCategory(Notification.CATEGORY_STATUS)
@@ -209,11 +263,11 @@ object FluidCloudNotification {
                 return builder.build().apply { extras.putBoolean("android.requestPromotedOngoing", true) }
             }.onFailure { RunLog.w("FLUID-CLOUD Live Update fallback: ${it.javaClass.simpleName}") }
         }
-        return NotificationCompat.Builder(context, CHANNEL)
+        return NotificationCompat.Builder(context, channel(system))
             .setSmallIcon(R.drawable.ic_sheep)
-            .setContentTitle(context.getString(R.string.app_name))
+            .setContentTitle(text)
             .setContentText(body)
-            .setContentIntent(intent)
+            .addAction(0, "查看", intent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
@@ -221,12 +275,16 @@ object FluidCloudNotification {
             .setTimeoutAfter(DURATION_MS)
             .build().apply {
                 if (system.useFocusTemplate) attachHyperOsExtras(context, this, text, system.includeIsland)
+                else if (vivoRom) extras.putAll(VivoAtomicNotification.extras(context.getString(R.string.app_name),
+                    text, BuildConfig.VIVO_ATOMIC_SCENE, Icon.createWithResource(context, R.drawable.ic_sheep),
+                    intent, (DURATION_MS / 1000L).toInt(), vivoPosted))
             }
     }
 
     private fun attachHyperOsExtras(context: Context, notification: Notification, text: String,
         includeIsland: Boolean) {
-        runCatching {
+        // 模板构建失败直接交给 show 的失败处理，不派发缺少厂商参数的普通通知。
+        run {
             val icon = Icon.createWithResource(context, R.drawable.ic_sheep)
             val pics = Bundle().apply {
                 putParcelable("miui.focus.pic_imageText", icon)
@@ -237,6 +295,6 @@ object FluidCloudNotification {
                 (DURATION_MS / 1000L).toInt(), includeIsland)
             notification.extras.putBundle("miui.focus.pics", pics)
             notification.extras.putString("miui.focus.param", parameters)
-        }.onFailure { RunLog.w("FLUID-CLOUD HyperOS fallback: ${it.javaClass.simpleName}") }
+        }
     }
 }

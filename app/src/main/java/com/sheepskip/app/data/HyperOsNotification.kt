@@ -3,6 +3,16 @@ package com.sheepskip.app.data
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+/** 本版本明确不开放需要厂商注册准入的系统；不把 ColorOS 当成 HyperOS。 */
+internal object FluidCloudPolicy {
+    const val UNSUPPORTED = "该系统不支持，无法开启"
+    fun blocked(xiaomi: Boolean, vivo: Boolean, manufacturer: String, brand: String): Boolean =
+        xiaomi || vivo || listOf(manufacturer, brand).any {
+            it.lowercase() in setOf("xiaomi", "redmi", "poco", "vivo", "iqoo")
+        }
+    fun countText(today: Int) = "今日已跳${today.coerceAtLeast(0)}次"
+}
+
 /** Capability and template data; framework access stays in FluidCloudNotification. */
 internal data class HyperOsNotificationSupport(
     val isXiaomiSystem: Boolean,
@@ -10,6 +20,20 @@ internal data class HyperOsNotificationSupport(
     val supportsIsland: Boolean? = null,
     val canShowFocus: Boolean? = null,
 ) {
+    fun hint(configured: Boolean): String? {
+        if (!isXiaomiSystem) return null
+        val device = when {
+            focusProtocol == 1 -> "当前系统不支持超级岛模板"
+            focusProtocol == 2 -> "当前系统仅支持焦点通知"
+            supportsIsland == false -> "设备报告不支持超级岛"
+            canShowFocus == false -> "系统未允许焦点通知，请检查通知设置"
+            focusProtocol == null || supportsIsland == null || canShowFocus == null -> "未能确认超级岛能力或焦点通知权限"
+            else -> null
+        }
+        if (!configured && includeIsland) return listOfNotNull(device, "尚未配置小米平台 APP_ID 或完成准入，不发送普通横幅").joinToString("。")
+        return device
+    }
+
     // An unknown probe must not disable a ROM that can consume the XA template.
     val useFocusTemplate: Boolean
         get() = isXiaomiSystem && (focusProtocol == null || focusProtocol >= 2)
@@ -38,8 +62,11 @@ internal object HyperOsNotification {
                 put("business", "sheepskip_action_tip")
                 put("timeout", maxOf(1, (durationSeconds + 59) / 60))
                 put("updatable", true)
-                put("islandFirstFloat", true)
-                put("enableFloat", true)
+                put("reopen", "reopen")
+                // 直接展示岛摘要；无权限时不退化为普通横幅。
+                put("filterWhenNoPermission", true)
+                put("islandFirstFloat", false)
+                put("enableFloat", false)
                 put("ticker", content.take(16))
                 put("tickerPic", "miui.focus.pic_ticker")
                 put("aodTitle", shortTitle)

@@ -4,11 +4,11 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material3.*
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -18,9 +18,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.dropShadow
+import androidx.compose.ui.graphics.shadow.Shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -39,6 +45,20 @@ import androidx.compose.ui.platform.LocalContext
 import com.sheepskip.app.data.AppIconCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 /**
  * 大圆角卡片。
@@ -125,9 +145,10 @@ fun AppIcon(
     modifier: Modifier = Modifier
 ) {
     val ctx = LocalContext.current
-    var icon by remember(pkg) { mutableStateOf(AppIconCache.getCached(pkg)) }
+    val iconRevision by AppIconCache.revision.collectAsState()
+    var icon by remember(pkg, iconRevision) { mutableStateOf(AppIconCache.getCached(pkg)) }
     if (icon == null) {
-        LaunchedEffect(pkg) {
+        LaunchedEffect(pkg, iconRevision) {
             val loaded = withContext(Dispatchers.IO) { AppIconCache.loadInto(ctx, pkg) }
             if (loaded != null) icon = loaded
         }
@@ -160,11 +181,55 @@ fun AppIcon(
     }
 }
 
+/** One finite hop on entry/tap; no timer, background frames or image regeneration. */
+@Composable
+internal fun SheepMascot(size: Dp, modifier: Modifier = Modifier) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val hop = remember { Animatable(0f) }
+    var resumed by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
+    var visible by remember { mutableStateOf(false) }
+    var tap by remember { mutableIntStateOf(0) }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, _ ->
+            resumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(resumed, visible, tap) {
+        hop.snapTo(0f)
+        if (resumed && visible && (android.os.Build.VERSION.SDK_INT < 26 || android.animation.ValueAnimator.areAnimatorsEnabled())) {
+            hop.animateTo(1f, tween(190, easing = com.sheepskip.app.ui.theme.Motion.fluid))
+            hop.animateTo(0f, com.sheepskip.app.ui.theme.Motion.bouncy())
+        }
+    }
+    // ic_sheep 放大 1.22 倍后，实体只占画布中间约 60%。按可见宽度排版，
+    // 内层仍居中保留原图、点击区域和跳跃空间，不把透明像素再算进左右间距。
+    Box(modifier.width(size * .60f).requiredSize(size).onGloballyPositioned { coordinates ->
+        val bounds = coordinates.boundsInWindow()
+        visible = bounds.width > 0 && bounds.height > 0 && bounds.bottom > 0 && bounds.top < view.height &&
+            bounds.right > 0 && bounds.left < view.width
+    }.clickable(enabled = resumed, role = Role.Button, onClickLabel = "让小羊跳一下") {
+        if (!hop.isRunning) tap++
+    }, contentAlignment = Alignment.Center) {
+        Image(painterResource(com.sheepskip.app.R.drawable.ic_sheep), contentDescription = "羊跳跳小羊",
+            modifier = Modifier.fillMaxSize().graphicsLayer {
+                val value = if (resumed && visible) hop.value else 0f
+                translationY = with(density) { (-4).dp.toPx() } * value
+                rotationZ = -5f * value
+                // 仅放大带透明留白的图像，点击范围和行高不随动画变化。
+                scaleX = 1.22f + 0.025f * value
+                scaleY = 1.22f + 0.04f * value
+            })
+    }
+}
+
 /**
  * 分组标题。
  *
- * C17 规格（设计文档 12.3）：灰色小字 + 右侧操作，**无圆点** ——
- * 1.x 的左侧绿点是 Material 风格残留，截图里的分组标题都是纯灰字。
+ * 绿底上用品牌色区分分组标题，说明文字与页面副标题同色。
  */
 @Composable
 fun SectionHeader(
@@ -180,10 +245,10 @@ fun SectionHeader(
             .padding(horizontal = 4.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
+        Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.sectionTitle)
         if (hint != null) {
             Spacer(Modifier.width(7.dp))
-            Text(hint, fontSize = 12.sp, color = c.textTertiary)
+            Text(hint, fontSize = 12.sp, color = c.textSecondary)
         }
         Spacer(Modifier.weight(1f))
         trailing?.invoke()
@@ -217,11 +282,19 @@ fun StatCard(value: String, label: String, modifier: Modifier = Modifier) {
 fun StatTile(
     label: String,
     value: Int?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null
 ) {
     val c = ls
-    LSCard(modifier = modifier.heightIn(min = 96.dp), padding = 16.dp, radius = 22.dp) {
-        Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.textMetric)
+    LSCard(modifier = modifier.heightIn(min = 96.dp), padding = 12.dp, radius = 24.dp) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                Icon(icon, contentDescription = null, tint = c.accentText, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+            }
+            Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textSecondary, maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        }
         Spacer(Modifier.weight(1f))
         Row(verticalAlignment = Alignment.Bottom) {
             if (value == null) {
@@ -248,7 +321,13 @@ fun StatTile(
  * 底色用中性灰（不是白）—— 它嵌在白卡里，靠色差分出层次。
  */
 @Composable
-fun SubMetric(label: String, value: String, unit: String, modifier: Modifier = Modifier) {
+fun SubMetric(
+    label: String,
+    value: String,
+    unit: String,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null
+) {
     val c = ls
     /*
      * 直接用 LSCard（2026-11-21 用户反馈「第二排表情色和第三排不一致」）：
@@ -259,9 +338,15 @@ fun SubMetric(label: String, value: String, unit: String, modifier: Modifier = M
     LSCard(
         modifier = modifier.fillMaxWidth().heightIn(min = 96.dp),
         padding = 16.dp,
-        radius = 22.dp
+        radius = 24.dp
     ) {
-        Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.textMetric)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                Icon(icon, contentDescription = null, tint = c.accentText, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+            }
+            Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textSecondary, maxLines = 1)
+        }
         Spacer(Modifier.weight(1f))
         Row(verticalAlignment = Alignment.Bottom) {
             Text(value, fontSize = 28.sp, fontWeight = FontWeight.Bold, color = c.textMetric)
@@ -333,20 +418,14 @@ fun NeutralPill(text: String, onClick: (() -> Unit)? = null, modifier: Modifier 
     }
 }
 
-/** 描边药丸 */
+/** 与外观选项共用无描边的中性灰。 */
 @Composable
 fun OutlinePill(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, small: Boolean = false) {
     val c = ls
     Surface(
         modifier = modifier.clickable { onClick() },
         shape = RoundedCornerShape(50),
-        /*
-         * 加灰底（2026-11-21 用户要求「导入按钮也加点灰背景」）：
-         * 原来是纯透明 + 细描边，在浅色卡上几乎看不出是按钮。
-         * 与外观三按钮同一档 #EDEFF2，视觉语言一致。
-         */
-        color = c.choicePillBg,
-        border = BorderStroke(1.dp, c.choicePillBorder)
+        color = c.choicePillBg
     ) {
         Text(
             text,
@@ -386,7 +465,7 @@ fun SettingRow(
             Spacer(Modifier.width(10.dp))
         }
         Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.textHeading)
             if (subtitle != null) {
                 Spacer(Modifier.height(2.dp))
                 Text(subtitle, fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary)
@@ -442,43 +521,51 @@ fun LSSwitch(
 fun GreenGradientCard(
     modifier: Modifier = Modifier,
     radius: Dp = 26.dp,
+    lightStrength: Float = 1f,
+    horizontalPadding: Dp = 16.dp,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val c = ls
+    val shape = RoundedCornerShape(radius)
     Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(radius),
-        color = Color.Transparent,
-        shadowElevation = 6.dp,
-        /*
-         * C17 光影描边（2026-11-20 用户要求守护卡也有）：
-         * 上缘高光 + 下缘暗影 + 左右羽化。
-         *
-         * 这张卡是**绿色实色渐变**，所以不能直接复用 lsEdge 的玻璃令牌
-         * （浅色主题的 edgeTop 是 55% 白，压在深绿上会像一圈白边）——
-         * 这里用更克制的专用值：白 26% 顶光、黑 12% 底影，
-         * 在绿底上只提「厚度」，不抢品牌色。
-         */
-        border = BorderStroke(
-            1.dp,
-            Brush.verticalGradient(
-                /*
-                 * 用户反馈「下缘黑 12% 暗影太重」→ 降到 5% 并把过渡段拉长到 30%，
-                 * 绿卡边缘只剩一点厚度感，不再有一圈灰边。
-                 */
-                0f to Color.White.copy(alpha = 0.44f),
-                0.20f to Color.Transparent,
-                0.70f to Color.Transparent,
-                1f to Color.White.copy(alpha = 0.24f)
-            )
-        )
+        modifier = modifier.fillMaxWidth()
+            .dropShadow(shape, Shadow(radius = 10.dp, spread = 1.dp, color = c.heroShadow))
+            .lsEdge(shape, reflectedSides = true),
+        shape = shape,
+        color = Color.Transparent
     ) {
-        Box(
-            Modifier.background(
-                Brush.linearGradient(listOf(c.heroStart, c.heroMid, c.heroEnd))
+        Box(Modifier.drawWithCache {
+            val w = size.width
+            val h = size.height
+            val base = Brush.linearGradient(listOf(c.heroCardStart, c.heroCardMid, c.heroCardEnd),
+                start = Offset(0f, h), end = Offset(w, 0f))
+            // 对角漫反射只占小羊与开关所在的两端，不随宽屏扩散到正文。
+            val lift = c.heroLift.copy(alpha = c.heroLift.alpha * lightStrength)
+            val fade = lift.copy(alpha = 0f)
+            fun glow(center: Offset, radius: Dp) = Brush.radialGradient(
+                0f to lift, .46f to lift.copy(alpha = lift.alpha * .56f),
+                .8f to lift.copy(alpha = lift.alpha * .10f), 1f to fade,
+                center = center, radius = radius.toPx()
             )
-        ) {
-            Column(Modifier.padding(18.dp), content = content)
+            val corner = Offset(w, h)
+            val left = glow(Offset.Zero, 74.dp)
+            val right = glow(corner, 78.dp)
+            val sheen = Brush.verticalGradient(
+                0f to lift.copy(alpha = lift.alpha * .55f), .55f to lift.copy(alpha = lift.alpha * .14f),
+                1f to fade, endY = 18.dp.toPx()
+            )
+            val depth = Brush.verticalGradient(0f to c.heroGlint, .5f to Color.Transparent, 1f to c.heroShade)
+            onDrawBehind {
+                drawRect(base)
+                // 只压暗渐变底，不影响边缘反光、小羊和文字。
+                if (c.heroScrim.alpha > 0f) drawRect(c.heroScrim)
+                drawRect(depth)
+                scale(1f, 1.65f, pivot = Offset.Zero) { drawRect(left) }
+                scale(1f, 1.5f, pivot = corner) { drawRect(right) }
+                drawRect(sheen)
+            }
+        }) {
+            Column(Modifier.padding(horizontal = horizontalPadding, vertical = 18.dp), content = content)
         }
     }
 }
@@ -525,7 +612,6 @@ internal fun LsMenuChoice(
 /** 顶部页面标题 */
 @Composable
 fun PageHeader(
-    title: String,
     subtitle: String,
     modifier: Modifier = Modifier,
     /**
@@ -534,6 +620,7 @@ fun PageHeader(
      * 再让一次就是一条两百来像素的空白。
      */
     insetTop: Boolean = true,
+    itemGap: Dp = 0.dp,
     trailing: (@Composable () -> Unit)? = null
 ) {
     val c = ls
@@ -553,48 +640,19 @@ fun PageHeader(
             end = if (trailing == null) 0.dp else 4.dp,
             // 让到顶部玻璃区（状态栏 + statusGlass）下方：静止时标题清晰，滚动时进入模糊区
             top = 8.dp + statusTop,
-            bottom = 12.dp
+            bottom = LsSpace.headerAfter - itemGap
         )
     ) {
-        if (trailing == null) {
-            Text(title, fontSize = 27.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
-        } else {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(title, modifier = Modifier.weight(1f), fontSize = 27.sp,
-                    fontWeight = FontWeight.Bold, color = c.textPrimary)
-                trailing()
-            }
+        // 标题在内容采样层外绘制，这里仅保留其位置和随列表滚动的操作入口。
+        Box(Modifier.fillMaxWidth().height(headerLineHeight), contentAlignment = Alignment.CenterEnd) {
+            trailing?.invoke()
         }
-        // 副标题留空时不占位（2026-11-20 用户要求设置页不再要副标题）
+        // 副标题留空时不占位。
         if (subtitle.isNotEmpty()) {
             // 8dp≈28px：满足用户「主副标题至少 18px」的要求，5 个页面统一
             Spacer(Modifier.height(8.dp))
             Text(subtitle, fontSize = 12.sp, color = c.textSecondary)
         }
-    }
-}
-
-/** 二级页面固定页头，与「常见问题」保持同一排版。 */
-@Composable
-internal fun SubpageHeader(title: String, onBack: () -> Unit, backEnabled: Boolean = true) {
-    val c = ls
-    val buttonShape = RoundedCornerShape(50)
-    Row(
-        Modifier.fillMaxWidth().statusBarsPadding()
-            .padding(top = 10.dp + LsSpace.statusGlass, bottom = 10.dp)
-            .padding(horizontal = LsSpace.page),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            Modifier.size(40.dp).clip(buttonShape).background(c.card).lsEdge(buttonShape)
-                .clickable(enabled = backEnabled, role = androidx.compose.ui.semantics.Role.Button, onClick = onBack),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Outlined.ArrowBack, contentDescription = "返回", tint = c.textPrimary,
-                modifier = Modifier.size(20.dp))
-        }
-        Spacer(Modifier.width(12.dp))
-        Text(title, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
     }
 }
 
@@ -626,26 +684,14 @@ fun TinyBadge(
 
 /** 可选中芯片 */
 @Composable
-fun ChoiceChip(text: String, selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+fun ChoiceChip(text: String, selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
     val c = ls
-    /*
-     * 与「订阅卡里的小卡」同一套形态（2026-11-20 用户要求同步）：
-     * 圆角 16dp、白底 + lsEdge 光影描边，选中才铺一层 8% 品牌绿。
-     * 原来是胶囊形 + 灰底的 ChoiceChip，跟首页卡片体系不搭。
-     */
     val shape = RoundedCornerShape(16.dp)
     Box(
         modifier = modifier
             .clip(shape)
-            /*
-             * 未选中态比卡片再灰一档（2026-11-21 用户第二次反馈「和背景不够对比」）：
-             * 卡片已经是 #F8F9FA，这里用 #EDEFF2，在浅绿背景上能明确读出一块按钮。
-             */
-            .background(
-                if (selected) c.actionPillBg else c.choicePillBg
-            )
-            .border(1.dp, if (selected) c.actionPillBorder else c.choicePillBorder, shape)
-            .clickable { onClick() }
+            .background(if (selected) c.actionPillBg else c.choicePillBg)
+            .selectable(selected, enabled = enabled, role = androidx.compose.ui.semantics.Role.RadioButton, onClick = onClick)
             .padding(vertical = 12.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -751,10 +797,13 @@ fun LsAlertDialog(
                                     .height(48.dp)
                                     .clip(RoundedCornerShape(50))
                                     .background(c.choicePillBg)
-                                    .border(1.dp, c.choicePillBorder, RoundedCornerShape(50))
                                     .clickable { (onDismissClick ?: onDismissRequest)() },
                                 contentAlignment = Alignment.Center
-                            ) { dismissButton() }
+                            ) {
+                                androidx.compose.runtime.CompositionLocalProvider(LocalContentColor provides c.choicePillText) {
+                                    dismissButton()
+                                }
+                            }
                         }
                         Box(
                             Modifier

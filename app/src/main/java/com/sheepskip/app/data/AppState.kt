@@ -3,14 +3,22 @@ package com.sheepskip.app.data
 import com.sheepskip.app.engine.Rule
 import kotlinx.coroutines.flow.MutableStateFlow
 
+/** GKD onStart/onStop visibility: paused Activities can remain visible; overlays never register. */
+internal class StartedActivityVisibility {
+    private val started = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+    val isVisible: Boolean get() = synchronized(started) { started.isNotEmpty() }
+    fun started(owner: Any) { synchronized(started) { started.add(owner) } }
+    fun stopped(owner: Any) { synchronized(started) { started.remove(owner) } }
+}
+
 /** 全局 UI 状态 (服务与界面共享) */
 object AppState {
+    internal val mainActivityVisibility = StartedActivityVisibility()
     val serviceRunning = MutableStateFlow(false)
     val todayCount = MutableStateFlow(0)
     val monthCount = MutableStateFlow(0)
     val totalCount = MutableStateFlow(0)
-    val ruleCount = MutableStateFlow(0)
-    val coveredApps = MutableStateFlow(0)
+    internal val ruleInventory = MutableStateFlow(com.sheepskip.app.engine.RuleInventory())
     val gkdVersion = MutableStateFlow(0)
     val records = MutableStateFlow<List<SkipRecord>>(emptyList())
     internal val ruleHits = MutableStateFlow<List<RuleHitSummary>>(emptyList())
@@ -25,4 +33,6 @@ object AppState {
      * 没有它, 界面只能每 2 秒无条件重算一遍 —— 那是 JSON 解析 + 全规则遍历, 会拖慢滚动。
      */
     val ruleDirty = MutableStateFlow(false)
+    val accessibilityChanges = MutableStateFlow(0L)
+    @Synchronized fun accessibilityChanged() { accessibilityChanges.value++ }
 }

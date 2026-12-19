@@ -1,6 +1,11 @@
 package com.sheepskip.app.ui.theme
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.unit.dp
+
+// 浮岛外框的实测高度含系统导航、岛下边距和字体缩放。
+internal val LocalNavHeight = compositionLocalOf { 96.dp }
 
 /**
  * 全局间距规范（2026-11-20 用户要求「统一一下全局规范，其他页面也一样」）。
@@ -17,6 +22,11 @@ object LsSpace {
     /** 页面左右边距 */
     val page = 16.dp
 
+    /** 页头到第一项的总间距，包含列表项自带的间隔。 */
+    val headerAfter = 20.dp
+    val listGap = 8.dp
+    val rulesGap = 10.dp
+
     /** 同级卡片 / 区块之间 */
     val card = 16.dp
 
@@ -26,8 +36,8 @@ object LsSpace {
     /** 分组标题与它的卡片之间 */
     val groupAfter = 8.dp
 
-    /** 列表底部给浮岛导航让出的高度 */
-    val navClearance = 112.dp
+    /** 最后一项与浮岛间保留一个卡片间距，不重复叠加系统导航栏。 */
+    val navClearance @Composable get() = LocalNavHeight.current + card
 
     /**
      * 顶部玻璃区在状态栏之外多占的高度（2026-11-20）。

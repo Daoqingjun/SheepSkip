@@ -248,7 +248,7 @@ fun AddCommandDialog(
                 }) { Text("下一步") }
             },
             dismissButton = {
-                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = onDismiss) { Text("取消") }
+                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = onDismiss) { Text("取消", color = c.choicePillText) }
             }
         )
     } else {
@@ -270,7 +270,7 @@ fun AddCommandDialog(
                 }) { Text("确认添加") }
             },
             dismissButton = {
-                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = { confirm = false }) { Text("返回") }
+                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = { confirm = false }) { Text("返回", color = c.choicePillText) }
             }
         )
     }

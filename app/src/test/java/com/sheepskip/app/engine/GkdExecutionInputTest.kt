@@ -12,6 +12,124 @@ import org.junit.Test
 class GkdExecutionInputTest {
     private val policy = MatchTimingPolicy()
 
+    @Test fun recordingAcceptsOnlySingleClickEventsInOrder() {
+        // Touch start / scroll / end, click, window, long press, selection, click,
+        // windows / content, click, combined mask and empty event.
+        val events = listOf(1048576, 4096, 2097152, 1, 32, 2, 4, 1, 4194304, 2048, 1, 3, 0)
+        assertEquals(listOf(3, 7, 10), events.indices.filter { isRecordingClick(events[it]) })
+    }
+
+    @Test fun lateRecordingPageMustBelongToTheOriginalAppAndWindow() {
+        val initial = RecordingTarget("com.tencent.mm", 42, pageReady = false)
+        val ready = initial.copy(pageReady = true)
+        assertEquals("com.tencent.mm", ready.requireReady(initial))
+        assertEquals("com.tencent.mm", ready.requireReady())
+        fun rejection(next: RecordingTarget) =
+            (runCatching { next.requireReady(initial) }.exceptionOrNull() as RecordingUnavailable).reason
+        assertEquals("missing_activity", rejection(initial))
+        assertEquals("window_changed", rejection(ready.copy(windowId = 41)))
+        assertEquals("window_changed", rejection(ready.copy(pkg = "other.app")))
+    }
+
+    @Test fun standbyAcceptsAnUnambiguousAppButNeverAWindowBehindSystemUi() {
+        val active = RecordingWindow(29589, application = true, focused = false, active = true)
+        val overlay = RecordingWindow(29595, application = false, focused = false, active = false)
+        val behind = RecordingWindow(29250, application = true, focused = false, active = false)
+        assertEquals(active, RecordingWindow.select(listOf(overlay, active, behind)))
+        val focused = active.copy(focused = true, active = false)
+        assertEquals(focused, RecordingWindow.select(listOf(overlay, focused)))
+        assertEquals(active.copy(focused = true), RecordingWindow.select(listOf(active.copy(focused = true))))
+        assertNull(RecordingWindow.select(emptyList()))
+        assertNull(RecordingWindow.select(listOf(overlay, behind)))
+        assertNull(RecordingWindow.select(listOf(overlay.copy(focused = true), active)))
+        assertNull(RecordingWindow.select(listOf(overlay.copy(active = true), behind)))
+        assertNull(RecordingWindow.select(listOf(active, behind.copy(focused = true))))
+        assertNull(RecordingWindow.select(listOf(active.copy(id = -1))))
+    }
+
+    @Test fun lateSnapshotUsesExactWindowMetadataAfterNotificationWithoutResumingMatching() {
+        var time=10000L
+        val input=GkdExecutionInput(ForegroundIdentity("app","app.Video"),{time}) {}
+        input.windowState(10,"app","app.Video",100,policy)
+        input.windowState(20,"app",null,110,policy)
+        assertEquals("app.Video", input.snapshotActivity("app",20))
+        input.windowState(30,"com.android.systemui",null,120,policy)
+        input.pause(retainWindows=true)
+        assertEquals("app.Video", input.snapshotActivity("app",20))
+        assertNull(input.snapshotActivity("other.app",20))
+        assertNull(input.snapshotActivity("app",99))
+        input.windowState(20,"app","app.Other",130,policy)
+        assertEquals("app.Other",input.snapshotActivity("app",20))
+        time+=120001L
+        assertNull(input.snapshotActivity("app",20))
+        input.pause()
+        assertNull(input.snapshotActivity("app",20))
+    }
+
+    @Test fun ownOverlayEventsAreFilteredButVisibleActivityInvalidatesTheExternalPage() {
+        val own = "com.sheepskip.app"
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Home"), { 10_000L }) {}
+        input.windowState(10, "app", "app.Home", 100, policy)
+        val oldPage = input.page
+        val oldState = input.latestState
+        val visibility = com.sheepskip.app.data.StartedActivityVisibility()
+        fun ownEvent(kind: MatchEventKind, source: Long): Boolean = input.inputs.acceptAccessibility(
+            MatchEventKey(kind, own, if (kind == MatchEventKind.Content) "TextView" else "$own.MainActivity"),
+            true, own, visibility.isVisible, "ime", "app", 10_000, 10_000,
+            true, 0, 0, true, policy, source)
+        assertFalse(ownEvent(MatchEventKind.WindowState, 200)) // feedback/overlay, app is not started
+        assertSame(oldPage, input.page)
+        assertTrue(input.acceptSource(oldPage, oldState, 201, 10, "app", policy))
+        val activity = Any()
+        visibility.started(activity)
+        assertTrue(ownEvent(MatchEventKind.WindowState, 300))
+        input.windowState(20, own, "$own.MainActivity", 300, policy)
+        assertNotSame(oldPage, input.page)
+        assertFalse(input.acceptSource(oldPage, oldState, 301, 10, "app", policy))
+        assertEquals(own, input.foreground.pending?.appId)
+        assertFalse(ownEvent(MatchEventKind.Content, 310))
+        visibility.stopped(activity)
+        assertFalse(ownEvent(MatchEventKind.WindowState, 400))
+        input.windowState(10, "app", "app.Home", 500, policy)
+        assertTrue(input.acceptRoot(input.page, 10, "app", policy))
+        assertEquals("app", input.foreground.confirmed.appId)
+    }
+
+    @Test fun activityVisibilitySurvivesPauseAndOverlappingActivityReplacement() {
+        val visibility = com.sheepskip.app.data.StartedActivityVisibility()
+        val old = Any()
+        val replacement = Any()
+        assertFalse(visibility.isVisible)
+        visibility.started(old)
+        visibility.started(old)
+        visibility.started(replacement)
+        visibility.stopped(old)
+        visibility.stopped(old)
+        assertTrue(visibility.isVisible)
+        visibility.stopped(replacement)
+        assertFalse(visibility.isVisible)
+        val activity = java.io.File("src/main/java/com/sheepskip/app/MainActivity.kt").readText()
+        val start = activity.substringAfter("override fun onStart()").substringBefore("override fun onStop()")
+        val stop = activity.substringAfter("override fun onStop()").substringBefore("override fun onPause()")
+        assertTrue(start.contains("mainActivityVisibility.started(this)"))
+        assertTrue(stop.contains("mainActivityVisibility.stopped(this)"))
+        val host = java.io.File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
+        val events = host.substringAfter("fun event(event:").substringBefore("private val operationSlot")
+        assertFalse(events.contains("if (pkg == service.packageName)"))
+        assertTrue(events.contains("service.packageName, ownActivityVisible(), selectedInputMethod()"))
+    }
+
+    @Test fun nativeDiagnosticSessionRecordsTheActualAdmissionStream() {
+        val diagnostics = li.gkd.app.matching.diagnostics.MatchDiagnostics()
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Home"), { 10_000L }, diagnostics) {}
+        val session = diagnostics.start(policy, recordSystem = true)
+        input.windowState(10, "app", "app.Home", 100, policy)
+        val capture = diagnostics.export(session.id)
+        assertTrue(capture.events.any { it.input != null })
+        assertNotNull(capture.session.inputCheckpoint)
+        diagnostics.stop(session.id)
+    }
+
     @Test fun newWindowInSameActivityInvalidatesOldPageAndSource() {
         var invalidations = 0
         val input = GkdExecutionInput(ForegroundIdentity("app", "app.Home"), { 10_000L }) { invalidations++ }
@@ -104,6 +222,21 @@ class GkdExecutionInputTest {
         assertFalse(accept(MatchEventKind.Content, 999))
         time += 200
         assertTrue(accept(MatchEventKind.Content, 1200))
+    }
+
+    @Test fun recordingCannotSelectAnUnconfirmedOrStaleWindow() {
+        val input = GkdExecutionInput(ForegroundIdentity("launcher", "launcher.Home"), { 10_000L }) {}
+        input.windowState(1, "launcher", "launcher.Home", 100, policy)
+        assertEquals("launcher", input.capturePackage(1))
+        assertNull(input.capturePackage(2))
+        input.windowState(2, "example", "example.Splash", 200, policy)
+        assertNull(input.capturePackage(1))
+        assertNull(input.capturePackage(2))
+        assertTrue(input.acceptRoot(input.page, 2, "example", policy))
+        assertEquals("example", input.capturePackage(2))
+        assertNull(input.capturePackage(1))
+        input.pause()
+        assertNull(input.capturePackage(2))
     }
 
     @Test fun recordingActivityRequiresConfirmedPackageAndExactWindow() {

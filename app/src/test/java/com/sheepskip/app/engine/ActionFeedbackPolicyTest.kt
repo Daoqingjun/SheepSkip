@@ -29,6 +29,19 @@ class ActionFeedbackPolicyTest {
         assertEquals("开屏广告-微信小程序", recorded("brand_wxmp_skip", "开屏广告-微信小程序").groupLabel())
     }
 
+    @Test fun localRecordLabelsUseTheirCategoryWithoutRenamingSubscriptionGroups() {
+        for (prefix in listOf("learned:", "user:", "local:")) {
+            val record = recorded(prefix + "test.app:123", "本地补充")
+            assertEquals("本机自定义规则-开屏广告", record.groupLabel())
+            assertEquals("本机自定义规则-全屏广告", record.copy(category = "popup", skipType = "full_ad").groupLabel())
+            assertEquals("本机自定义规则-分段广告", record.copy(category = "inapp", skipType = "segment_ad").groupLabel())
+            assertEquals("文案", record.channelLabel(record.groupLabel()))
+            assertEquals("本地补充", record.groupName)
+        }
+        assertEquals("本地补充", recorded("gkd:test.app:1:0:0", "本地补充").groupLabel())
+        assertEquals("开屏广告", recorded("user:test.app:1", source = "text").groupLabel())
+    }
+
     @Test fun storedGroupNamesWinOverLaterSubscriptionChanges() {
         assertEquals("开屏广告-旧组名", recorded("gkd:test.app:0:0:0", "开屏广告-旧组名")
             .groupLabel("开屏广告-新组名"))

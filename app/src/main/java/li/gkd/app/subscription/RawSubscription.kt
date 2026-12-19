@@ -23,6 +23,9 @@ data class RawSubscription(
     val globalGroups: List<RawGlobalGroup> = emptyList(),
     val categories: List<RawCategory> = emptyList(),
     val apps: List<RawApp> = emptyList(),
+    // 历史差集裁掉应用专属组后，仍须按原订阅限制全局规则。仅供运行时使用。
+    @kotlinx.serialization.Transient
+    internal val originalGlobalExclusions: Map<Int, Set<String>>? = null,
 ) {
     // SheepSkip owns subscription editing; execution uses the upstream model below.
 
@@ -100,7 +103,7 @@ data class RawSubscription(
     }
 
     val globalGroupAppGroupNameDisableMap by lazy {
-        globalGroupAppGroupMatches.mapValues { (_, apps) -> apps.keys }
+        originalGlobalExclusions ?: globalGroupAppGroupMatches.mapValues { (_, apps) -> apps.keys }
     }
 
     @Serializable

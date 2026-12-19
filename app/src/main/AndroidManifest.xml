@@ -57,6 +57,11 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.SheepSkip">
 
+        <!-- 小米超级岛本地接入：由平台批准的 APP_ID 通过构建配置注入。 -->
+        <meta-data android:name="com.xiaomi.xms.APP_ID" android:value="@string/xiaomi_focus_app_id" />
+        <!-- debug 也使用正式签名，因此按签名身份配置为 false。 -->
+        <meta-data android:name="com.xiaomi.xms.BUILD_TYPE_DEBUG" android:value="false" />
+
         <!--
             入口拆成两个 alias，而不是给 Activity 写死 excludeFromRecents。
 
@@ -124,8 +129,28 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
+        <!--
+            内部变体：默认禁用，不出现在系统无障碍服务列表里。
+            鸿蒙 4.2 会逐个列出同一应用的三个无障碍服务，手动开第二个（无手势能力）
+            或同时开两个都不能正常工作。由应用在真正需要时用
+            setComponentEnabledSetting 临时启用，见 A11yRestore.syncInternalComponents。
+        -->
+        <service
+            android:name="com.google.android.accessibility.selecttospeak.SelectToSpeakServicePrivileged"
+            android:enabled="false"
+            android:exported="false"
+            android:label="@string/accessibility_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_privileged" />
+        </service>
+
         <service
             android:name="com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion"
+            android:enabled="false"
             android:exported="false"
             android:label="@string/pure_companion_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
@@ -193,16 +218,40 @@
             </intent-filter>
         </receiver>
 
-        <!-- 通知栏快捷磁贴：无障碍被系统关掉后，拉下通知栏点一下就能恢复 -->
+        <!-- 通知栏快捷磁贴：显示状态，点按打开羊跳跳，不切换服务。 -->
         <service
             android:name=".SkipTileService"
             android:exported="true"
-            android:icon="@drawable/ic_sheep"
-            android:label="羊跳跳"
+            android:icon="@drawable/ic_sheep_tile"
+            android:label="打开羊跳跳"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="false" />
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
+        </service>
+
+        <activity android:name=".LearningTileActivity" android:exported="false"
+            android:taskAffinity="" android:noHistory="true"
+            android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <service android:name=".SnapshotTileService" android:exported="true"
+            android:icon="@drawable/ic_sheep_tile" android:label="快照"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="false" />
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+        </service>
+        <!-- 暂时隐藏连续录制磁贴入口；保留服务类和旧录制数据。 -->
+        <service android:name=".RecordingTileService" android:enabled="false" android:exported="true"
+            android:icon="@drawable/ic_sheep_tile" android:label="连续录制"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="false" />
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+        </service>
+        <service android:name=".DiagnosticsTileService" android:exported="true"
+            android:icon="@drawable/ic_sheep_tile" android:label="诊断日志"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="false" />
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
         </service>
 
         <!-- 持久一次性兜底：开机/框架重启后由系统调度，不做周期轮询。 -->

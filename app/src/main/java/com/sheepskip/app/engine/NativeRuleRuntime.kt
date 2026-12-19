@@ -34,9 +34,10 @@ internal object InappLiveQueryPolicy {
             rule.coordPoint != null || rule.actionSelector != null || rule.clickTimes > 1 ||
             rule.matchRoot == true) return false
         if (rule.nativeScopeId != null) {
+            // 667 快路白名单护栏：仅主来源（nativeSourceKey == null）可命中，辅助源声明 id=667 也不蹭。
             return rule.actionKind == ActionKind.CLICK || rule.actionKind == ActionKind.CLICK_CENTER ||
                 (rule.actionKind == ActionKind.CLICK_NODE && rule.nativeSubscriptionId == 667L &&
-                    rule.pkg == "com.coolapk.market" && rule.groupKey == 0 && rule.key == 1 &&
+                    rule.nativeSourceKey == null && rule.pkg == "com.coolapk.market" && rule.groupKey == 0 && rule.key == 1 &&
                     rule.groupName == "分段广告-信息流广告" && rule.preKeys == listOf(0, 2) &&
                     rule.matchSelector == GkdNativeLoader.COOLAPK_FEEDBACK_ROW)
         }

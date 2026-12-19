@@ -69,6 +69,9 @@ internal class GkdExecutionHost(
     private val readRoot: () -> AccessibilityNodeInfo? = { (service as AccessibilityService).rootInActiveWindow },
     private val readWindows: () -> List<android.view.accessibility.AccessibilityWindowInfo> = { (service as AccessibilityService).windows },
     private val actionContext: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext,
+    private val confirmedWindow: (String, Int) -> Unit = { _, _ -> },
+    private val ownActivityVisible: () -> Boolean = { com.sheepskip.app.data.AppState.mainActivityVisibility.isVisible },
+    private val operationAllowed: () -> Boolean = allowed,
 ) : AutoCloseable {
     companion object {
         // Enabled for the authorized native-chain device candidate. Legacy execution stays inactive;
@@ -79,13 +82,16 @@ internal class GkdExecutionHost(
     private val lock = Any()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val eventDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
-    private val coordinator = MatchCoordinator(scope, Dispatchers.Default, onFailure = {
+    private val coordinator = MatchCoordinator(scope, Dispatchers.Default,
+        onDiagnosticCapture = { com.sheepskip.app.data.LogArchives.captured(service, it) },
+        foregroundSnapshot = ::diagnosticForeground,
+        onFailure = {
         RunLog.w("GKD execution failed: ${it.javaClass.simpleName}: ${it.message}")
     })
-    private val reader = MatchNodeReader(coordinator.diagnostics)
+    private val reader = MatchNodeReader(coordinator.diagnostics, android.os.Looper.getMainLooper().thread)
     private val input = GkdExecutionInput(invalidate = {
         coordinator.invalidate(MatchInvalidationReason.ForegroundConflict)
-    })
+    }, diagnostics = coordinator.diagnostics)
     private val runtime = RuleRuntime(cancelPending = coordinator::cancelRuleDelays,
         environment = { RuleMatchEnvironment(launcher, systems) })
     private val appInfos = hashMapOf<String, AppInfo?>()
@@ -111,8 +117,17 @@ internal class GkdExecutionHost(
     private var rootRequest: Job? = null
     private var rootRequestPage: Any? = null
     private var queryRoute: GkdQueryRoute? = null
+    private var evidenceTop = TopActivity("")
+    private var evidenceAllowed = false
     private val context = A11yQueryContext(getRoot = { queryRootNode() }, nodeReader = reader,
-        diagnostics = coordinator.diagnostics, onReadOperation = { queryRoute?.record(it) })
+        diagnostics = coordinator.diagnostics, onReadOperation = { queryRoute?.record(it) },
+        onAttributeRead = { node, name, value, _ ->
+            if (RunLog.isEnabled() && evidenceAllowed && !closed && !node.isPassword && !node.isEditable &&
+                node.packageName?.toString() == evidenceTop.appId) {
+                com.sheepskip.app.data.RunEvidence.record(evidenceTop.appId, node.windowId, node.hashCode(),
+                    "attribute", name, value)
+            }
+        })
     private val events = MatchEventQueue<A11yEvent>(64, { it.key }, { it.close() })
     private var eventConsumer: Job? = null
     private val foregroundConfirmation = GkdForegroundConfirmation(scope,
@@ -123,6 +138,19 @@ internal class GkdExecutionHost(
         } },
         readRoot = { requestRoot()?.join() })
 
+    private fun diagnosticForeground(): li.gkd.app.matching.diagnostics.ForegroundDebugState {
+        val power = service.getSystemService(android.os.PowerManager::class.java)
+        val keyguard = service.getSystemService(android.app.KeyguardManager::class.java)
+        return li.gkd.app.matching.diagnostics.ForegroundDebugState(
+            interactive = power?.isInteractive == true,
+            locked = keyguard?.isKeyguardLocked != false,
+            serviceMode = if (service is AccessibilityService) 1 else 2,
+            foreground = synchronized(lock) { input.foreground },
+            serviceEffective = !closed && allowed(),
+            subscribedEventTypes = (service as? AccessibilityService)?.serviceInfo?.eventTypes,
+        )
+    }
+
     private fun confirmForeground() {
         synchronized(lock) {
             if (closed || !allowed() || catalog == null || revision != settings.revision.intValue) return
@@ -130,7 +158,10 @@ internal class GkdExecutionHost(
         }
     }
 
-    init { coordinator.attach(this) }
+    init {
+        coordinator.attach(this)
+        com.sheepskip.app.data.LogArchives.attach(coordinator)
+    }
 
     private fun diagnostic(stage: String, reason: String, pkg: String? = null,
         ruleId: String? = null, vararg fields: Pair<String, Any?>) {
@@ -145,6 +176,9 @@ internal class GkdExecutionHost(
         catalog: GkdExecutionCatalog, top: TopActivity, queryId: Long) {
         val model = catalog.identities[rule] ?: return
         if (result != null) {
+            if (result.position != null) RunLog.event("action.position", "pkg" to top.appId, "ruleId" to model.id,
+                "action" to result.action, "success" to result.result, "activity" to top.activityId,
+                "x" to result.position.first, "y" to result.position.second, "taskId" to queryId)
             // Successful actions are logged by completed; failed actions never reach that callback.
             if (!result.result) RunLog.event("action.result", "pkg" to top.appId, "ruleId" to model.id,
                 "action" to result.action, "success" to false, "method" to "gkd_native",
@@ -183,7 +217,7 @@ internal class GkdExecutionHost(
             definitionGeneration
         }
         val source = repo.nativeSnapshot()
-        val next = GkdExecutionCatalog(source.subscriptions, source.models, runtime, ::info, ::enabled,
+        val next = GkdExecutionCatalog(source.sources, source.models, runtime, ::info, ::enabled,
             nativeDocuments = listOfNotNull(source.local, source.brand),
             globalSplashEnabledApps = settings.explicitGlobalSplashApps(),
             customSplashLabels = settings.customSplashLabels(),
@@ -251,14 +285,8 @@ internal class GkdExecutionHost(
     fun event(event: AccessibilityEvent, activity: String?) {
         if (closed || Build.VERSION.SDK_INT >= 33 && event.displayId != Display.DEFAULT_DISPLAY) return
         val pkg = event.packageName?.toString()
-        if (pkg == service.packageName) {
-            if (event.eventType != STATE_CHANGED) return
-            pause()
-            if (event.eventType == STATE_CHANGED) synchronized(lock) {
-                input.windowState(event.windowId, pkg, activity, event.eventTime, coordinator.policy.value)
-            }
-            return
-        }
+        // Own events use the upstream visibility-aware admission below. A feedback overlay
+        // does not mean our Activity is foreground and must not pause another app's chain.
         // Launcher/SystemUI still supply foreground evidence, as in AndroidMatchHost.
         // A blocked surface is not an executor fallback and must not erase the return window.
         if (!allowed()) { diagnostic("native.event", "service_blocked", pkg); pause(); return }
@@ -281,7 +309,7 @@ internal class GkdExecutionHost(
             else MatchEventKind.WindowState, event.packageName.toString(), event.className.toString())
         synchronized(lock) {
             val now = monotonicTimeMillis()
-            val accepted = input.inputs.acceptAccessibility(key, allowed(), service.packageName, false, selectedInputMethod(),
+            val accepted = input.inputs.acceptAccessibility(key, allowed(), service.packageName, ownActivityVisible(), selectedInputMethod(),
                     input.foreground.confirmed.appId, now - runtime.appChangeTime,
                     now - runtime.lastTriggerTime,
                     Build.VERSION.SDK_INT < 33 || event.displayId == Display.DEFAULT_DISPLAY,
@@ -300,6 +328,52 @@ internal class GkdExecutionHost(
             if (closed || scope.coroutineContext[Job]?.isActive != true) { owned.close(); return }
             events.offer(owned)
             consumePendingEvents()
+        }
+    }
+
+    private val operationSlot = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** At most one extra source read, with the same bounded reader and no matching work scheduled. */
+    fun operation(event: AccessibilityEvent) {
+        fun logging() = RunLog.isEnabled() || com.sheepskip.app.data.LogArchives.status.value.active
+        if (closed || !logging() || !operationAllowed() || !operationSlot.compareAndSet(false, true)) return
+        val pkg = event.packageName?.toString().orEmpty()
+        val page = synchronized(lock) { snapshot.topActivity }
+        if (pkg.isBlank() || pkg == service.packageName || pkg == selectedInputMethod() || settings.isWhitelisted(pkg)) {
+            operationSlot.set(false)
+            return
+        }
+        @Suppress("DEPRECATION") val copy = AccessibilityEvent.obtain(event)
+        val claimed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val windowId = event.windowId
+        val job = scope.launch {
+            try {
+                reader.query {
+                    reader.read(timeoutMillis = 100, name = "UserOperation") {
+                        if (claimed.compareAndSet(false, true)) try {
+                            if (!closed && operationAllowed() && logging() &&
+                                android.os.SystemClock.uptimeMillis() - copy.eventTime < 2_000)
+                                com.sheepskip.app.data.recordUserOperation(copy) { !closed && operationAllowed() &&
+                                    synchronized(lock) { snapshot.topActivity == page } }
+                        } finally {
+                            @Suppress("DEPRECATION") copy.recycle()
+                            operationSlot.set(false)
+                        }
+                    }
+                }
+            } catch (_: MatchNodeReadUnavailable) {
+                com.sheepskip.app.data.RunEvidence.record(pkg, windowId, 0, "operation", "target", "read_unavailable")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                com.sheepskip.app.data.RunEvidence.record(pkg, windowId, 0, "operation", "target", "read_failed")
+            }
+        }
+        job.invokeOnCompletion {
+            if (claimed.compareAndSet(false, true)) {
+                @Suppress("DEPRECATION") copy.recycle()
+                operationSlot.set(false)
+            }
         }
     }
 
@@ -356,7 +430,7 @@ internal class GkdExecutionHost(
                 diagnostic("native.source", "source_unavailable", event.key.appId)
                 return
             }
-            synchronized(lock) {
+            val query = synchronized(lock) {
                 if (closed || !allowed() || node.packageName?.toString() != event.key.appId ||
                     !input.acceptSource(start.first, start.second, event.sourceTimeMillis,
                         node.windowId, event.key.appId, coordinator.policy.value)) {
@@ -370,10 +444,11 @@ internal class GkdExecutionHost(
                     value.currentRules.forEach { rule -> catalog?.identities?.get(rule)?.let { model ->
                         diagnostic("native.rule", rule.status.name, event.key.appId, model.id)
                     } }
-                    return
-                }
-                pendingSource = PageNode(input.page, node)
+                } else pendingSource = PageNode(input.page, node)
+                !value.skipConsumeEvent
             }
+            confirmedWindow(event.key.appId, node.windowId)
+            if (!query) return
             context.interruptKey++
             request(byEvent = true)
         } catch (error: MatchNodeReadUnavailable) {
@@ -443,7 +518,8 @@ internal class GkdExecutionHost(
                     info(pkg)
                     val accepted = synchronized(lock) {
                         if (closed || !allowed() || catalog == null || revision != settings.revision.intValue ||
-                            !input.acceptRoot(page, node.windowId, pkg, coordinator.policy.value)) false
+                            !input.acceptRoot(page, node.windowId, pkg, coordinator.policy.value,
+                                rememberForSnapshot = pkg != launcher && pkg != service.packageName && pkg != "com.android.systemui")) false
                         else {
                             update()
                             rootNode = PageNode(input.page, node)
@@ -452,7 +528,10 @@ internal class GkdExecutionHost(
                     }
                     diagnostic("native.root", if (accepted) "accepted" else "root_context_rejected", pkg,
                         fields = arrayOf("windowId" to node.windowId))
-                    if (accepted) request(byEvent = byEvent)
+                    if (accepted) {
+                        confirmedWindow(pkg, node.windowId)
+                        request(byEvent = byEvent)
+                    }
                 } catch (error: MatchNodeReadUnavailable) {
                     diagnostic("native.root", error.reason.wireValue)
                     // Only the external transition's finite confirmation budget may retry.
@@ -525,6 +604,12 @@ internal class GkdExecutionHost(
             QueryStart(snapshot, input.page, catalog, appRecordSession, activityRecordSession)
         }
         val value = start.snapshot
+        evidenceTop = value.topActivity
+        evidenceAllowed = com.sheepskip.app.SkipService.paymentPage(evidenceTop.appId,
+            evidenceTop.activityId, service.packageName).let {
+            it != com.sheepskip.app.SkipService.PaymentPage.SENSITIVE &&
+                it != com.sheepskip.app.SkipService.PaymentPage.UNKNOWN_FINANCIAL
+        }
         work.trackRules(value)
         RunLog.countWork(com.sheepskip.app.data.DiagnosticWork.SCAN_STARTED)
         diagnostic("native.query", "started", value.topActivity.appId, fields = arrayOf(
@@ -575,7 +660,20 @@ internal class GkdExecutionHost(
                         revision == settings.revision.intValue && enabled(value.topActivity.appId, model)
                 }
                 if (!current || !allowed()) throw CancellationException("action_window_changed")
-                if (!actionAllowed(model, node)) {
+                val top = value.topActivity
+                val bili = SplashTargetGuard.isBili(top.appId)
+                val fallback = model.isGlobal || rule is li.gkd.app.rule.GlobalRule ||
+                    (model.nativeSubscriptionId == GkdRuleDocument.BUILTIN_ID && model.groupName == "全屏品牌广告")
+                fun safeTarget(): Boolean {
+                    if (model.category != RuleCategory.SPLASH || (!fallback && !bili)) return true
+                    val id = node.viewIdResourceName
+                    val dedicated = bili && !fallback && id?.substringAfterLast('/') in listOf("count_down", "skip")
+                    if (bili && (!node.isVisibleToUser || !node.isEnabled || node.isScrollable)) return false
+                    return SplashTargetGuard.accepts(bili, top.activityId,
+                        if (dedicated) "splash_skip" else id, node.text?.toString(), node.contentDescription?.toString(),
+                        node.className?.toString(), node.isCheckable, node.isEditable)
+                }
+                if (!safeTarget() || !actionAllowed(model, node)) {
                     diagnostic("native.action", "action_guard_blocked", value.topActivity.appId, model.id,
                         "taskId" to work.id, "windowId" to node.windowId)
                     return ActionResult("none", false)
@@ -590,9 +688,12 @@ internal class GkdExecutionHost(
                             input.isCurrentWindow(node.windowId, node.packageName?.toString()) &&
                             input.isCurrentWindow(actionNode.windowId, actionNode.packageName?.toString()) &&
                             enabled(value.topActivity.appId, model)
-                    } && actionAllowed(model, node) && (actionNode == node || actionAllowed(model, actionNode))
-                } + actionContext) {
+                    } && safeTarget() && actionAllowed(model, node) && (actionNode == node || actionAllowed(model, actionNode))
+                } + actionContext + (model.learnedTap?.let(::TapContext) ?: kotlin.coroutines.EmptyCoroutineContext)) {
                     if (!SplashNodeClickPolicy.applies(value.topActivity.appId, model.category))
+                        ActionPerformer.getAction(action).perform(node, rule.parameters)
+                    else if (!SplashNodeClickPolicy.useNode(action, rule.parameters.position != null,
+                            rule.parameters.swipeArg != null, model.learnedRegion))
                         ActionPerformer.getAction(action).perform(node, rule.parameters)
                     else {
                         fun target(node: AccessibilityNodeInfo = actionNode): SplashNodeClickPolicy.Target {
@@ -601,35 +702,47 @@ internal class GkdExecutionHost(
                                 node.viewIdResourceName, GlobalSplashPolicy.Box(bounds.left, bounds.top, bounds.right, bounds.bottom),
                                 node.text?.toString(), node.contentDescription?.toString(), node.childCount,
                                 node.isVisibleToUser, node.isEnabled, node.isClickable, node.isEditable, node.isScrollable,
-                                node.actionList.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK))
+                                node.actionList.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK),
+                                node.className?.toString(), node.isFocusable, node.isLongClickable)
                         }
-                        SplashNodeClickPolicy.perform(action, rule.parameters.position != null,
+                        // In this app the skip text can lie under the status bar. Do not inject a tap there.
+                        SplashNodeClickPolicy.perform("clickNode", rule.parameters.position != null,
                             rule.parameters.swipeArg != null,
                             refreshAndValidate = {
                                 readNode(start.page) {
+                                    fun children(parent: AccessibilityNodeInfo): List<SplashNodeClickPolicy.Target>? {
+                                        if (parent.childCount !in 1..3) return null
+                                        return (0 until parent.childCount).map { index ->
+                                            val child = parent.getChild(index) ?: return null
+                                            try { target(child) } finally {
+                                                @Suppress("DEPRECATION")
+                                                child.recycle()
+                                            }
+                                        }
+                                    }
                                     val before = target()
+                                    val selectedChildren = if (before.clickable && before.supportsClick) children(node) else null
                                     val refreshed = node.refresh()
                                     val fresh = if (refreshed) target() else before
                                     val size = li.gkd.app.util.ScreenUtils.getSize()
                                     var valid = refreshed && SplashNodeClickPolicy.accepts(before, fresh,
                                         value.topActivity.appId, before.windowId, size.width, size.height)
+                                    if (!valid && refreshed && fresh.clickable && selectedChildren != null) {
+                                        val childrenFresh = children(node)
+                                        valid = childrenFresh != null && SplashNodeClickPolicy.acceptsSelectedCapsule(
+                                            before, fresh, selectedChildren, childrenFresh, value.topActivity.appId,
+                                            before.windowId, size.width, size.height)
+                                    }
                                     if (!valid && refreshed && !fresh.clickable &&
-                                        value.topActivity.appId == "com.alibaba.ailabs.tg") {
+                                        value.topActivity.appId == SplashNodeClickPolicy.DJCITY) {
                                         val parent = node.parent
                                         if (parent != null) {
-                                            fun children(): List<SplashNodeClickPolicy.Target>? {
-                                                if (parent.childCount !in 1..3) return null
-                                                return (0 until parent.childCount).map { index ->
-                                                    val child = parent.getChild(index) ?: return null
-                                                    target(child)
-                                                }
-                                            }
                                             val parentBefore = target(parent)
-                                            val childrenBefore = children()
+                                            val childrenBefore = children(parent)
                                             if (childrenBefore != null && parent.refresh() && node.refresh() && node.parent == parent &&
                                                 parent.childCount in 1..3 && (0 until parent.childCount).any { parent.getChild(it) == node }) {
                                                 val parentFresh = target(parent)
-                                                val childrenFresh = children()
+                                                val childrenFresh = children(parent)
                                                 valid = childrenFresh != null && SplashNodeClickPolicy.acceptsCapsule(
                                                     before, target(node), parentBefore, parentFresh, childrenBefore, childrenFresh,
                                                     value.topActivity.appId, before.windowId, size.width, size.height)
@@ -637,7 +750,7 @@ internal class GkdExecutionHost(
                                             }
                                         }
                                     }
-                                    diagnostic("native.action", if (valid && actionNode != node) "skip_capsule_verified"
+                                    diagnostic("native.action", if (valid && (actionNode != node || fresh.childCount > 0)) "skip_capsule_verified"
                                         else if (valid) "skip_leaf_verified" else "unsafe_skip_target",
                                         value.topActivity.appId, model.id, "taskId" to work.id,
                                         "windowId" to fresh.windowId, "clickable" to fresh.clickable,
@@ -717,9 +830,24 @@ internal class GkdExecutionHost(
         resume()
     }
 
+    fun capturePackage(windowId: Int): String? = synchronized(lock) {
+        if (closed || suspended) null else input.capturePackage(windowId)
+    }
+
     fun captureActivity(appId: String, windowId: Int): String? = synchronized(lock) {
         if (closed || suspended) null else input.captureActivity(appId, windowId)
     }
+
+    fun snapshotActivity(appId: String, windowId: Int): String? = synchronized(lock) {
+        if (closed) null else input.snapshotActivity(appId, windowId)
+    }
+
+    /** A recording hint only; never resumes matching or exports a live node. */
+    fun takeSnapshotRoot() = synchronized(lock) {
+        if (closed || !suspended) null else input.takeSnapshotRoot(service.packageName, launcher)
+    }
+
+    fun forgetSnapshotRoot() = synchronized(lock) { input.forgetSnapshotRoot() }
 
     /** A real screen-on is distinct from payment/configuration resume, even while matching is blocked. */
     fun screenOn() {
@@ -769,6 +897,7 @@ internal class GkdExecutionHost(
         closed = true
         pause()
         coordinator.close()
+        com.sheepskip.app.data.LogArchives.detach(coordinator)
         scope.cancel()
         reader.close()
         scope.coroutineContext[Job]?.invokeOnCompletion { eventDispatcher.close() }

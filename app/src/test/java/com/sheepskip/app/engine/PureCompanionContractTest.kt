@@ -49,15 +49,29 @@ class PureCompanionContractTest {
         val name = "com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion"
         val companion = own.single { it.getAttribute("android:name") == name }
         assertEquals("false", companion.getAttribute("android:exported"))
+        assertEquals("false", companion.getAttribute("android:enabled"))
         assertEquals("android.permission.BIND_ACCESSIBILITY_SERVICE", companion.getAttribute("android:permission"))
         // Same component path GKD registers; implementations stay in our own package.
         assertTrue(File("src/main/java/com/google/android/accessibility/selecttospeak/SelectToSpeakServiceCompanion.kt")
             .readText().contains("class SelectToSpeakServiceCompanion : PureCompanionService()"))
-        assertTrue(source.contains("SelectToSpeakServiceCompanion\")"))
+        assertEquals("com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion",
+            com.sheepskip.app.A11yRestorePolicy.COMPANION_SERVICE)
+        assertTrue(source.contains("A11yRestorePolicy.COMPANION_SERVICE"))
         assertTrue(File("src/main/res/values/strings.xml").readText()
             .contains("羊跳跳纯伴生服务（请勿手工开启）"))
-        assertFalse(own.any { it.getAttribute("android:name").endsWith("ServicePrivileged") })
+        val privileged = own.single { it.getAttribute("android:name").endsWith("ServicePrivileged") }
+        assertEquals("android.permission.BIND_ACCESSIBILITY_SERVICE", privileged.getAttribute("android:permission"))
+        assertEquals("false", privileged.getAttribute("android:exported"))
+        assertEquals("false", privileged.getAttribute("android:enabled"))
+        // The user-facing entry remains enabled and is the only visible manual toggle.
+        val standard = own.single { it.getAttribute("android:name").endsWith("SelectToSpeakService") }
+        assertFalse(standard.getAttribute("android:enabled") == "false")
         assertFalse(own.any { it.getAttribute("android:name") == ".PureCompanionService" })
+        assertTrue(source.contains("A11yRestore.setInternalComponentState(context, A11yRestorePolicy.COMPANION_SERVICE, true)"))
+        assertTrue(source.contains("A11yRestore.setInternalComponentState(context, A11yRestorePolicy.COMPANION_SERVICE, false)"))
+        val restore = File("src/main/java/com/sheepskip/app/A11yRestore.kt").readText()
+        assertTrue(restore.contains("syncInternalComponents"))
+        assertTrue(restore.contains("preparePreferredService"))
     }
 
     @Test fun onlyActiveAutomationRequestsCompanionAndManualStartIsRejected() {

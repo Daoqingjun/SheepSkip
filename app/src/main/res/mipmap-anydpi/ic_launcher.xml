@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- API 24/25 兜底：低版本不支持 adaptive-icon，用图层叠加同一份底板与前景 -->
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item android:drawable="@color/yangtiaotiao_icon_background" />
-    <item android:drawable="@drawable/yangtiaotiao_icon_foreground" />
-</layer-list>
+<!-- API 24/25：直接缩放用户原图，保留完整的圆角、草坡与光带。 -->
+<bitmap xmlns:android="http://schemas.android.com/apk/res/android"
+    android:src="@drawable/yangtiaotiao_icon_legacy"
+    android:gravity="fill"
+    android:filter="true" />

@@ -3,8 +3,8 @@ package com.sheepskip.app.ui.pages
 internal data class ReleaseNote(val version: String, val body: String)
 
 internal object ReleaseNotes {
-    // 当前发布信息由构建读取更新清单，不在源码里维护第二份版本号或正文。
-    val currentBody: String = com.sheepskip.app.BuildConfig.PUBLISHED_RELEASE_NOTES
+    // 当前构建先展示用户确认的待发布原文，线上发布信息仍单独读取旧清单。
+    val currentBody: String = com.sheepskip.app.BuildConfig.BUNDLED_RELEASE_NOTES
 
     // 已发布版本按从新到旧维护。这里只收录有正式正文原件的版本。
     private val archivedHistory = listOf(
@@ -118,7 +118,7 @@ internal object ReleaseNotes {
             ReleaseNote(header.groupValues[1], text.substring(header.range.last + 1,
                 headers.getOrNull(index + 1)?.range?.first ?: text.length).trim()
                 .removePrefix("================================").trim())
-        }.filter { it.version != com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_NAME &&
+        }.filter { it.version != com.sheepskip.app.BuildConfig.VERSION_NAME &&
             archivedHistory.none { old -> old.version == it.version } }
         fromFile + archivedHistory
     }

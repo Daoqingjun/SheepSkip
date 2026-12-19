@@ -75,6 +75,7 @@ class RecordingNodeAdapter<N : Any>(
     private val diagnostics: MatchDiagnostics? = null,
     private val queryOperation: MatchOperation? = null,
     private val nanoTime: () -> Long = System::nanoTime,
+    private val redactAttribute: (Any, String) -> Boolean = { _, _ -> false },
 ) : NodeAdapter<N>() {
     private val origin = nanoTime()
     private val startedAt = System.currentTimeMillis()
@@ -232,7 +233,10 @@ class RecordingNodeAdapter<N : Any>(
     }
 
     override fun getAttr(target: Any, name: String) =
-        call(MatchNodeOperation.Attr, listOf(target, name)) { delegate.getAttr(target, name) }
+        call(MatchNodeOperation.Attr, listOf(target, name), encode = { result ->
+            if (redactAttribute(target, name)) MatchRecordedValue(MatchRecordedValueType.String, "<sensitive>")
+            else value(result)
+        }) { delegate.getAttr(target, name) }
 
     override fun getInvoke(target: Any, name: String, args: List<Any>) =
         call(MatchNodeOperation.Invoke, listOf(target, name) + args) {
@@ -350,6 +354,7 @@ fun <N : Any> recordRuleQuery(
     session: MatchDiagnosticState,
     runId: Long,
     rootOnlySelectors: Boolean,
+    redactAttribute: (Any, String) -> Boolean = { _, _ -> false },
 ): N? {
     val identity = rule.matchIdentity()
     val observer =
@@ -359,6 +364,7 @@ fun <N : Any> recordRuleQuery(
             runId,
             identity,
             captureConditions = session.detailed,
+            redactNode = { target -> redactAttribute(target, "text") },
         )
     return recordQuery(
         node,
@@ -376,6 +382,7 @@ fun <N : Any> recordRuleQuery(
             rule.matchOptions.fastQuery,
             rootOnlySelectors,
         ),
+        redactAttribute,
     ) { recording ->
         val query: (N, Selector) -> N? = { target, selector ->
             querySingleSelector(
@@ -400,10 +407,11 @@ private inline fun <N : Any> recordQuery(
     runId: Long,
     rule: String,
     plan: MatchSelectorPlan,
+    noinline redactAttribute: (Any, String) -> Boolean = { _, _ -> false },
     crossinline query: (RecordingNodeAdapter<N>) -> N?,
 ): N? {
     val operation = diagnostics.beginOperation("SelectorQuery", runId, rule, sessionId = session.id)
-    val recording = RecordingNodeAdapter(adapter, diagnostics, operation)
+    val recording = RecordingNodeAdapter(adapter, diagnostics, operation, redactAttribute = redactAttribute)
     recording.begin(runId, rule, plan, recording.value(node))
     diagnostics.registerQuery(session.id, recording.evidence)
     var result: N? = null

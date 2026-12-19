@@ -50,6 +50,7 @@ internal object PureCompanionController {
     @Volatile var overlayAttached = false
         private set
     val bound: Boolean get() = instance != null
+    internal val overlayService: AccessibilityService? get() = instance
     private var overlay: View? = null
     private var retry: Runnable? = null
     @Volatile private var foregroundPkg: String? = null
@@ -102,8 +103,14 @@ internal object PureCompanionController {
             }
             runCatching {
                 val cr = context.contentResolver
-                val component = ComponentName(context.packageName,
-                    "com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion")
+                val component = ComponentName(context.packageName, A11yRestorePolicy.COMPANION_SERVICE)
+                // 伴生组件默认在清单里禁用（避免系统无障碍列表出现多余入口）；
+                // 写入系统名单前先启用，移出名单后再隐藏。
+                if (enabled && (!A11yRestore.setInternalComponentState(context, A11yRestorePolicy.COMPANION_SERVICE, true) ||
+                    !A11yRestore.awaitServiceRegistration(context, A11yRestorePolicy.COMPANION_SERVICE))) {
+                    RunLog.w("COMPANION component enable or registration failed")
+                    return@synchronized
+                }
                 // Earlier builds registered the app-package component; never leave that behind.
                 val legacy = ComponentName(context, PureCompanionService::class.java)
                 val old = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
@@ -121,6 +128,7 @@ internal object PureCompanionController {
                     check(listed == enabled)
                     KeepAliveDiagnostics.record(context, "companion_request", result = if (enabled) "enable" else "disable")
                 }
+                if (!enabled) A11yRestore.setInternalComponentState(context, A11yRestorePolicy.COMPANION_SERVICE, false)
             }.onFailure { RunLog.w("COMPANION settings failed: ${it.javaClass.simpleName}") }
         }
     }
@@ -165,6 +173,7 @@ internal object PureCompanionController {
     }
 
     fun onDisconnected(service: PureCompanionService) {
+        com.sheepskip.app.data.LogControlOverlay.disconnected(service)
         if (instance !== service) return
         releaseOverlay(service)
         instance = null

@@ -2,10 +2,244 @@ package com.sheepskip.app.data
 
 import android.content.SharedPreferences
 import com.sheepskip.app.engine.SkipType
+import com.sheepskip.app.engine.LearnStrategy
+import com.sheepskip.app.engine.LearningSnapshotStore
+import com.sheepskip.app.ui.pages.LearningStatus
+import com.sheepskip.app.ui.pages.detail
+import com.sheepskip.app.ui.pages.status
 import org.junit.Assert.*
 import org.junit.Test
 
 class SettingsSwitchTest {
+    @Test fun douyinPromotionDefaultsEnableOnlyTheTwoMainSubscriptionGroups() {
+        val loaded = com.sheepskip.app.engine.GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
+        for ((pkg, key) in mapOf("com.ss.android.ugc.aweme" to 24, "com.ss.android.ugc.aweme.lite" to 13)) {
+            val prefs = preferences()
+            val settings = Settings(prefs, SELF, hasDedicatedSplash = { false }, hasDedicatedTeen = { false },
+                hasGlobalSplash = { false }, hasGlobalSplashCandidate = { false })
+            val rules = loaded.byApp.getValue(pkg)
+            val promotion = rules.single { it.groupKey == key }
+            assertTrue(settings.isAppEnabled(pkg))
+            assertTrue(settings.isTypeEnabled(pkg, SkipType.FEATURE.key))
+            assertTrue(settings.isRuleGroupEnabled(pkg, promotion))
+            val catalog = com.sheepskip.app.engine.GkdExecutionCatalog(listOf(loaded.subscription),
+                loaded.byApp.values.flatten() + loaded.global, li.gkd.app.rule.RuleRuntime(now = { 10_000L }),
+                { null }, settings::isRuleGroupEnabled)
+            val active = catalog.summary(pkg).appIdToRules.getValue(pkg)
+                .filter { catalog.identities.getValue(it).skipType == SkipType.FEATURE.key }
+            assertEquals(listOf(key), active.map { it.g.group.key }.distinct())
+            val native = active.single()
+            val action = native.parameters.action ?: native.parameters.position?.let { "clickCenter" }
+                ?: native.parameters.swipeArg?.let { "swipe" } ?: "click"
+            assertEquals("swipe", action)
+            assertTrue(rules.filter { it.skipType == SkipType.FEATURE.key && it.groupKey != key }
+                .none { settings.isRuleGroupEnabled(pkg, it) })
+            assertFalse(settings.isRuleGroupEnabled(pkg, promotion.copy(nativeSubscriptionId = 666L)))
+            assertFalse(settings.isRuleGroupEnabled(pkg, promotion.copy(nativeSourceKey = "aux:test")))
+            assertFalse(settings.isRuleGroupEnabled(pkg, promotion.copy(defaultEnabled = false)))
+            assertFalse(settings.isGlobalSplashEnabled(pkg))
+            settings.setGroupEnabled(pkg, promotion.groupName, false)
+            assertFalse(settings.isRuleGroupEnabled(pkg, promotion))
+            assertFalse(settings.isTypeEnabled(pkg, SkipType.FEATURE.key))
+            assertFalse(Settings(prefs, SELF).isRuleGroupEnabled(pkg, promotion))
+            settings.setGroupEnabled(pkg, promotion.groupName, true)
+            settings.setTypeEnabled(pkg, SkipType.FEATURE.key, false)
+            assertFalse(settings.isRuleGroupEnabled(pkg, promotion))
+            settings.setTypeEnabled(pkg, SkipType.FEATURE.key, true)
+            settings.setAppEnabled(pkg, false)
+            assertFalse(settings.isRuleGroupEnabled(pkg, promotion))
+            settings.setAppEnabled(pkg, true)
+            settings.setWhitelisted(pkg, true)
+            assertFalse(settings.isRuleGroupEnabled(pkg, promotion))
+        }
+    }
+
+    @Test fun douyinPromotionDefaultPreservesExistingOptOutsAndDoesNotWritePreferences() {
+        val loaded = com.sheepskip.app.engine.GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
+        val pkg = "com.ss.android.ugc.aweme"
+        val rule = loaded.byApp.getValue(pkg).single { it.groupKey == 24 }
+        for (off in listOf("category", "group", "app", "paused")) {
+            val prefs = preferences()
+            val editor = prefs.edit()
+            when (off) {
+                "category" -> editor.putStringSet("disabled_types", setOf("$pkg|feature"))
+                "group" -> editor.putStringSet("disabled_groups_$pkg", setOf(rule.groupName))
+                "app" -> editor.putBoolean("app_$pkg", false)
+                "paused" -> editor.putBoolean("app_$pkg", false).putStringSet("paused_types", setOf("$pkg|feature"))
+            }
+            editor.commit()
+            val settings = Settings(prefs, SELF)
+            val before = prefs.all
+            assertFalse(off, settings.isRuleGroupEnabled(pkg, rule))
+            assertEquals(before, prefs.all)
+        }
+        val settings = Settings(preferences(), SELF)
+        assertFalse(settings.isTypeEnabled("org.example.other", SkipType.FEATURE.key))
+        assertFalse(settings.isTypeEnabled("com.ss.android.ugc.aweme.mobile", SkipType.FEATURE.key))
+    }
+
+    @Test fun learningCardsTrackLinkedRulesAndSwitchesNotJustArchiveExistence() {
+        val settings = Settings(preferences(), SELF)
+        val pkg = "app.test"
+        val frame = LearningSnapshotStore.Entry(5000, pkg, 194, false)
+        val history = LearningSnapshotStore.Entry(5000, pkg, 0, true, true, 2, "learned:$pkg:5000")
+        val candidate = LearnCandidate(pkg, "Demo", "$pkg.Home", "关闭", null, null, null,
+            "android.widget.Button", intArrayOf(1,2,3,4), null, 0, 5000, strategy = LearnStrategy.TEXT,
+            skipType = "segment_ad", step = 2, batch = 4000)
+        val factory = com.sheepskip.app.engine.LearnedRuleFactory
+        val rule = factory.fromSnapshot(candidate, 5000)
+        val window = factory.fromSnapshot(candidate, 5000, windowId = 12)
+        val recorded = factory.create(candidate)
+        settings.enableConfirmedRule(rule, emptyList())
+        assertEquals("194 个节点（不完整）", frame.detail())
+        assertEquals("194 个节点", frame.copy(complete = true).detail())
+        assertEquals("第 2 步", history.detail())
+        assertEquals(LearningStatus.SAVED, frame.status(settings, emptyList()))
+        assertEquals(LearningStatus.SAVED, frame.status(settings, listOf(recorded, rule.copy(pkg = "other"),
+            factory.fromSnapshot(candidate, 50001), rule.copy(id = "${rule.id}:window:bad:1"))))
+        assertEquals(LearningStatus.SAVED, history.status(settings, listOf(rule)))
+        assertEquals(LearningStatus.ACTIVE, history.status(settings, listOf(recorded)))
+        assertEquals(LearningStatus.ACTIVE, frame.status(settings, listOf(factory.fromSnapshot(candidate, 5000, background = true))))
+        val rules = listOf(rule, window)
+        settings.setRuleDisabled(pkg, rule.id, true)
+        assertEquals(LearningStatus.ACTIVE, frame.status(settings, rules))
+        settings.setRuleDisabled(pkg, window.id, true)
+        assertEquals(LearningStatus.SAVED, frame.status(settings, rules))
+        settings.setRuleDisabled(pkg, rule.id, false)
+        settings.setTypeEnabled(pkg, rule.skipType, false)
+        assertEquals(LearningStatus.SAVED, frame.status(settings, rules))
+        settings.setTypeEnabled(pkg, rule.skipType, true)
+        settings.setAppEnabled(pkg, false)
+        assertEquals(LearningStatus.SAVED, frame.status(settings, rules))
+        settings.setAppEnabled(pkg, true)
+        assertEquals(LearningStatus.ACTIVE, frame.status(settings, rules))
+        settings.setWhitelisted(pkg, true)
+        assertEquals(LearningStatus.SAVED, frame.status(settings, rules))
+    }
+
+    @Test fun peerAdSkippingToolsDefaultGlobalSplashOffButExplicitChoiceWins() {
+        for(pkg in listOf("me.app.xad","sf.tiaotiaohu.app","com.microfield.dingskip","hello.litiaotiao.app")) {
+            val settings=Settings(preferences(),SELF,hasGlobalSplash={true},hasGlobalSplashCandidate={true})
+            assertFalse(settings.isGlobalSplashEnabled(pkg))
+            settings.setGlobalSplashEnabledFromAppDetail(pkg,true)
+            assertTrue(settings.isGlobalSplashEnabled(pkg))
+            settings.setGlobalSplashEnabledFromAppDetail(pkg,false)
+            assertFalse(settings.isGlobalSplashEnabled(pkg))
+        }
+    }
+
+    @Test fun confirmedMixedCategoryChainEnablesEveryStepWithoutEnablingOutsideRules() {
+        val settings=Settings(preferences(),SELF)
+        val pkg="app.test"
+        val samples=listOf("segment_ad","other","segment_ad").mapIndexed {index,type->LearnCandidate(
+            pkg,"Demo","$pkg.Home","步骤$index",null,null,null,"android.widget.Button",intArrayOf(1,2,3,4),null,0,
+            1797568800000L+index,strategy=LearnStrategy.TEXT,skipType=type,step=index+1,batch=1797568800000L)}
+        val edits=samples.map {com.sheepskip.app.engine.GkdRuleDocument.customEdit(com.sheepskip.app.engine.GkdRuleDocument.load(
+            com.sheepskip.app.engine.GkdRuleDocument.fromModels(listOf(com.sheepskip.app.engine.LearnedRuleFactory.create(it)))).models.single())}
+        val models=com.sheepskip.app.engine.GkdRuleDocument.load(com.sheepskip.app.engine.LearnedRuleFactory.chain(
+            samples,edits,listOf(emptySet(),setOf(0),setOf(1)),"广告")).models
+        val outside=models.first().copy(id="outside",groupName="订阅-分段广告",nativeSubscriptionId=667L)
+        settings.setTypeEnabled(pkg,"segment_ad",false)
+        settings.setTypeEnabled(pkg,"other",false)
+        settings.setAppEnabled(pkg,false)
+        models.forEach { settings.enableConfirmedRule(it,listOf(outside)) }
+        models.forEach {assertTrue(settings.isRuleConfiguredEnabled(it))}
+        assertTrue(settings.isAppEnabled(pkg))
+        assertFalse(settings.isRuleGroupEnabled(pkg,outside))
+        settings.setRuleDisabled(pkg,models[1].id,true)
+        assertFalse(settings.isRuleConfiguredEnabled(models[1]))
+        assertTrue(settings.isRuleConfiguredEnabled(models[0]))
+    }
+    @Test fun newConfirmedRuleEnablesCategoryAndApplicationWithoutRevivingSiblings() {
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF)
+        val pkg = "app.test"
+        fun local(id: String, type: String = "update") = com.sheepskip.app.engine.GkdRuleDocument.load(
+            com.sheepskip.app.engine.GkdRuleDocument.fromModels(listOf(com.sheepskip.app.engine.Rule(
+                id, com.sheepskip.app.engine.RuleSource.USER, com.sheepskip.app.engine.RuleCategory.POPUP,
+                pkg, "[text=\"知道了\"]", skipType=type)))).models.single()
+        val target = local("user:target")
+        val old = local("user:old")
+        val sibling = target.copy(id="subscription",nativeSubscriptionId=667L,groupName="更新提示-订阅")
+        val aux = sibling.copy(id="aux",nativeSourceKey="aux:test",groupName="更新提示-辅助")
+        settings.setTypeEnabled(pkg,"update",false)
+        settings.enableConfirmedRule(target,listOf(old,sibling,aux))
+        assertTrue(settings.isTypeEnabled(pkg,"update"))
+        assertTrue(settings.isRuleGroupEnabled(pkg,target))
+        assertFalse(settings.isRuleDisabled(pkg,target.id))
+        assertTrue(settings.isRuleDisabled(pkg,old.id))
+        assertFalse(settings.isRuleGroupEnabled(pkg,sibling))
+        assertFalse(settings.isRuleGroupEnabled(pkg,aux))
+        val restored=Settings(prefs,SELF)
+        assertTrue(restored.isTypeEnabled(pkg,"update"))
+        assertTrue(restored.isRuleDisabled(pkg,old.id))
+        settings.setAppEnabled(pkg,false)
+        settings.enableConfirmedRule(local("new"),listOf(old,sibling))
+        assertEquals(true,settings.appEnabledOverride(pkg))
+        assertTrue(settings.isAppEnabled(pkg))
+        assertEquals(true,settings.typeEnabledOverride(pkg,"update"))
+    }
+
+    @Test fun categoryEnableKeepsPreviouslyEnabledLocalAndExplicitlyDisabledRule() {
+        val settings=Settings(preferences(),SELF)
+        val pkg="app.test"
+        fun rule(id:String)=com.sheepskip.app.engine.GkdRuleDocument.load(com.sheepskip.app.engine.GkdRuleDocument.fromModels(listOf(
+            com.sheepskip.app.engine.Rule(id,com.sheepskip.app.engine.RuleSource.LEARNED,
+                com.sheepskip.app.engine.RuleCategory.INAPP,pkg,"[text=\"知道了\"]",skipType="feature")))).models.single()
+        val a=rule("a"); val b=rule("b"); val fresh=rule("fresh")
+        settings.setRuleDisabled(pkg,b.id,true)
+        settings.enableConfirmedRule(fresh,listOf(a,b))
+        assertFalse(settings.isRuleDisabled(pkg,a.id))
+        assertTrue(settings.isRuleDisabled(pkg,b.id))
+        assertTrue(settings.isRuleGroupEnabled(pkg,a))
+        assertTrue(settings.isTypeEnabled(pkg,"feature"))
+        settings.setAppEnabled(pkg,false)
+        settings.enableConfirmedRule(rule("while-paused"),listOf(a,b,fresh))
+        assertFalse("Application pause must not turn previously enabled siblings into disabled rules",settings.isRuleDisabled(pkg,a.id))
+        assertTrue(settings.isRuleDisabled(pkg,b.id))
+    }
+
+    @Test fun confirmedLocalRuleDoesNotInheritSubscriptionCategoryDefaultOff() {
+        val settings = Settings(preferences(), SELF)
+        val pkg = "com.chinatelecom.bestpayclient"
+        val rule = com.sheepskip.app.engine.Rule("learned:test",com.sheepskip.app.engine.RuleSource.LEARNED,
+            com.sheepskip.app.engine.RuleCategory.INAPP,pkg,"[vid=\"btn_wait\"]",skipType="feature",
+            activityIds=listOf("$pkg.ui.MainActivity"))
+        val loaded = com.sheepskip.app.engine.GkdRuleDocument.load(
+            com.sheepskip.app.engine.GkdRuleDocument.fromModels(listOf(rule))).models.single()
+        assertTrue("A user-confirmed local rule is enabled without enabling every subscription feature",settings.isRuleGroupEnabled(pkg,loaded))
+        assertFalse("Do not enable unrelated subscription feature rules",settings.isTypeEnabled(pkg,"feature"))
+        assertFalse(settings.isRuleGroupEnabled(pkg,loaded.copy(defaultEnabled=false)))
+        val catalog = com.sheepskip.app.engine.GkdExecutionCatalog(emptyList(),emptyList(),
+            li.gkd.app.rule.RuleRuntime(now={10000L}),{ null },settings::isRuleGroupEnabled,
+            nativeDocuments=listOf(com.sheepskip.app.engine.GkdRuleDocument.load(
+                com.sheepskip.app.engine.GkdRuleDocument.fromModels(listOf(rule)))))
+        assertEquals(1,catalog.summary(pkg).appIdToRules[pkg]?.size)
+        settings.setTypeEnabledFromAppDetail(pkg,"feature",false)
+        assertFalse(settings.isRuleGroupEnabled(pkg,loaded))
+        settings.setTypeEnabledFromAppDetail(pkg,"feature",true)
+        assertTrue(settings.isRuleGroupEnabled(pkg,loaded))
+        settings.setGroupEnabled(pkg,loaded.groupName,false)
+        assertFalse(settings.isRuleGroupEnabled(pkg,loaded))
+    }
+
+    @Test fun danmuNeedsIndividualConsentEvenAfterLegacyBulkEnable() {
+        val pkg = "tv.danmaku.bili"
+        val prefs = preferences()
+        val s = Settings(prefs, SELF)
+        val rule = com.sheepskip.app.engine.GkdNativeLoader.load("""{id:667,name:'test',version:1,apps:[{id:'tv.danmaku.bili',groups:[{key:4,name:'功能类-自动[关闭]弹幕',rules:[{matches:'[desc="关闭弹幕"]'}]}]}]}""").byApp.getValue(pkg).single()
+        s.setTypeEnabledFromAppDetail(pkg, rule.skipType, true)
+        s.setGroupEnabled(pkg, rule.groupName, true)
+        assertFalse(s.isRuleGroupEnabled(pkg, rule))
+        s.setGroupEnabled(pkg, rule.groupName, true, individualDanmu = true)
+        assertTrue(Settings(prefs, SELF).isRuleGroupEnabled(pkg, rule))
+        s.setGroupEnabled(pkg, rule.groupName, false)
+        s.setGroupEnabled(pkg, rule.groupName, true)
+        assertFalse(s.isRuleGroupEnabled(pkg, rule))
+        assertFalse(rule.copy(nativeSourceKey = "aux").requiresDanmuConsent)
+        assertFalse(rule.copy(nativeSubscriptionId = 233L).requiresDanmuConsent)
+    }
+
     @Test fun recentSkipSortAndSharedScopeFiltersPersistApartFromApplications() {
         val prefs = preferences()
         val settings = Settings(prefs, SELF)
@@ -22,6 +256,84 @@ class SettingsSwitchTest {
         assertFalse(restored.scopeShowsUser(true))
         assertFalse(restored.scopeShowsSystem(false))
         assertFalse(restored.scopeShowsUser(false))
+    }
+
+    @Test fun doubanNativeTwoStepChainIsInterruptedByOrdinaryCounterRevisionWrites() = kotlinx.coroutines.runBlocking {
+        val pkg = "com.douban.frodo"
+        val loaded = com.sheepskip.app.engine.GkdNativeLoader.load(
+            java.io.File("src/main/assets/gkd.json5").readText())
+        for (scenario in listOf("legacy", "atomic", "configuration")) {
+            val atomicStatistics = scenario != "legacy"
+            val interrupted = scenario != "atomic"
+            val settings = Settings(preferences(), SELF)
+            val catalog = com.sheepskip.app.engine.GkdExecutionCatalog(
+                listOf(loaded.subscription), loaded.byApp.getValue(pkg),
+                li.gkd.app.rule.RuleRuntime(now = { 5_000L }), { null },
+                { _, model -> model.pkg == pkg && model.groupName == "开屏广告" })
+            val summary = catalog.summary(pkg).copy(globalRules = emptyList())
+            val capturedRevision = settings.revision.intValue
+            val actions = arrayListOf<Int?>()
+            var rejectedCurrent = false
+            var statisticsPending = false
+            val nodes = object : li.gkd.app.matching.query.RuleQueryNodes<Int> {
+                override suspend fun root() = 1
+                override fun appId(node: Int) = pkg
+                override suspend fun refresh(node: Int) = node
+                override suspend fun match(rule: li.gkd.app.rule.ResolvedRule, node: Int): Int? {
+                    if (rule.key == 11 && statisticsPending) {
+                        // The first action posts recording separately; force its write to arrive
+                        // while step two is matching, exactly before the production action recheck.
+                        statisticsPending = false
+                        if (atomicStatistics) settings.recordAdSkip(0L)
+                        else {
+                            settings.todayCount = settings.todayCount + 1
+                            settings.monthCount = settings.monthCount + 1
+                            settings.totalCount = settings.totalCount + 1
+                        }
+                        if (scenario == "configuration") settings.setGroupEnabled(pkg, "开屏广告", false)
+                    }
+                    return node.takeIf { rule.key == 10 || rule.key == 11 }
+                }
+                override suspend fun perform(rule: li.gkd.app.rule.ResolvedRule, node: Int): li.gkd.app.model.ActionResult {
+                    actions.add(rule.key)
+                    return li.gkd.app.model.ActionResult("clickCenter", true)
+                }
+            }
+            li.gkd.app.matching.query.queryRules(
+                li.gkd.app.matching.MatchWork(1, li.gkd.app.matching.input.MatchTimingPolicy(),
+                    li.gkd.app.matching.diagnostics.MatchDiagnostics()) { true },
+                li.gkd.app.matching.ForegroundRuleSnapshot(li.gkd.app.rule.TopActivity(pkg), false, summary),
+                nodes, null, false, {
+                    (settings.revision.intValue == capturedRevision).also { if (!it) rejectedCurrent = true }
+                }, { _, _, _ -> fail("No invented inter-step delay") }, {},
+                { rule, _, _ ->
+                    rule.trigger()
+                    if (rule.key == 10) statisticsPending = true
+                })
+            assertEquals(scenario, if (interrupted) listOf(10) else listOf(10, 11), actions)
+            assertEquals(scenario, interrupted, rejectedCurrent)
+            assertEquals(capturedRevision + when (scenario) {
+                "legacy" -> 3
+                "configuration" -> 1
+                else -> 0
+            }, settings.revision.intValue)
+            assertEquals(1, settings.todayCount)
+            assertEquals(1, settings.monthCount)
+            assertEquals(1, settings.totalCount)
+        }
+    }
+
+    @Test fun ordinaryAccessibilityRecordingUsesStatisticsWithoutInvalidatingNativeRules() {
+        val service = java.io.File("src/main/java/com/sheepskip/app/SkipService.kt").readText()
+        val recording = service.substringAfter("private fun handleSkip(")
+            .substringBefore("private fun showSkipToast(")
+        assertTrue(recording.contains("settings.recordAdSkip(now)"))
+        assertFalse(recording.contains("settings.todayCount ="))
+        assertFalse(recording.contains("settings.monthCount ="))
+        assertFalse(recording.contains("settings.totalCount ="))
+        assertTrue(recording.contains("AppState.todayCount.value = counts.today"))
+        assertTrue(recording.contains("AppState.monthCount.value = counts.month"))
+        assertTrue(recording.contains("AppState.totalCount.value = settings.totalCount"))
     }
 
     @Test fun adCountersCommitOnceAndDoNotInvalidateRuleConfiguration() {
@@ -44,6 +356,52 @@ class SettingsSwitchTest {
         val restored = Settings(prefs, SELF)
         assertEquals(settings.periodCounts(nextMonday), restored.periodCounts(nextMonday))
         assertEquals(3, restored.totalCount)
+    }
+
+    @Test fun ordinarySkipCounterWritesRefreshNotificationWithoutRecountingApps() {
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF)
+        val now = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ROOT)
+            .parse("2026-12-13 12:00")!!.time
+        settings.setStatDate("2026-12-13"); settings.todayCount = 26
+        var queued = false
+        var notificationCount = 26
+        var appInvalidations = 0
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            com.sheepskip.app.refreshNotificationForPreference(key, { appInvalidations++ }, { queued = true })
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        // Ordinary accessibility writes these directly; it has no explicit refreshStats call.
+        repeat(3) { settings.todayCount = settings.todayCount + 1 }
+        assertTrue(queued)
+        if (queued) notificationCount = settings.periodCounts(now).today
+        assertEquals(29, notificationCount)
+        assertEquals(0, appInvalidations)
+        queued = false
+        settings.recordAdSkip(now) // Automation uses an atomic multi-key commit.
+        assertTrue(queued)
+        assertEquals(30, settings.periodCounts(now).today)
+        assertEquals(0, appInvalidations)
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
+    @Test fun nonCountSettingsInvalidateAppsAndUnregisteredListenerStopsUpdating() {
+        val prefs = preferences()
+        var refreshes = 0
+        var appInvalidations = 0
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            com.sheepskip.app.refreshNotificationForPreference(key, { appInvalidations++ }, { refreshes++ })
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        prefs.edit().putBoolean("app_enabled_test", false).commit()
+        assertEquals(1, refreshes)
+        assertEquals(1, appInvalidations)
+        prefs.edit().putInt("today_count", 1).putString("stat_date", "2026-12-13").commit()
+        assertEquals(3, refreshes)
+        assertEquals(1, appInvalidations)
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+        prefs.edit().putInt("today_count", 2).commit()
+        assertEquals(3, refreshes)
     }
 
     @Test fun legacyCountersRemainAndPartialWeekDoesNotClaimCompleteHistory() {
@@ -183,6 +541,30 @@ class SettingsSwitchTest {
             assertFalse(pkg, settings.isAppEnabled(pkg))
             // 未手选时按内置默认关闭；存储里没有人为开关记录。
             assertFalse(pkg, settings.typeEnabledOverride(pkg, Settings.GLOBAL_SPLASH_TYPE) != false)
+            assertTrue(pkg, settings.isTypeDefaultDisabled(pkg, Settings.GLOBAL_SPLASH_TYPE))
+        }
+        // 默认关闭不等于锁定：用户仍可在详情页单独开启。
+        val pkg = pkgs.first()
+        settings.setGlobalSplashEnabledFromAppDetail(pkg, true)
+        assertTrue(settings.isGlobalSplashEnabled(pkg))
+        assertTrue(settings.isAppEnabled(pkg))
+    }
+
+    @Test fun systemCamerasAndGalleriesKeepGlobalSplashOffByDefaultUntilUserTurnsThemOn() {
+        // 2026-12-15 用户点名：各厂商系统相机/相册、谷歌相机/相册默认不跑全局开屏。
+        // 取景框与全屏看图节点极少，容易被「自绘开屏」判据误点并弹「翻篇吧」。
+        val pkgs = listOf(
+            "com.oplus.camera", "com.android.camera", "com.google.android.camera",
+            "com.google.android.GoogleCamera", "com.sec.android.app.camera", "com.hihonor.camera",
+            "com.coloros.gallery3d", "com.android.gallery3d", "com.miui.gallery",
+            "com.google.android.apps.photos"
+        )
+        val settings = Settings(preferences(), SELF, hasDedicatedSplash = { false },
+            hasGlobalSplash = { true }, hasGlobalSplashCandidate = { true })
+        for (pkg in pkgs) {
+            assertTrue(pkg, "$pkg|${Settings.GLOBAL_SPLASH_TYPE}" in Settings.DEFAULT_DISABLED_TYPES)
+            assertFalse(pkg, settings.isGlobalSplashEnabled(pkg))
+            assertFalse(pkg, settings.isAppEnabled(pkg))
             assertTrue(pkg, settings.isTypeDefaultDisabled(pkg, Settings.GLOBAL_SPLASH_TYPE))
         }
         // 默认关闭不等于锁定：用户仍可在详情页单独开启。
@@ -1015,6 +1397,10 @@ class SettingsSwitchTest {
             defaultEnabled = false,
         )
         assertFalse(settings.isRuleGroupEnabled(APP, rule))
+        settings.setTypeGlobal(type, true)
+        assertFalse(settings.isRuleGroupEnabled(APP, rule))
+        settings.setTypeEnabled(APP, type, true)
+        assertFalse(settings.isRuleGroupEnabled(APP, rule))
         settings.setGroupEnabled(APP, GROUP, true)
         assertTrue(settings.isRuleGroupEnabled(APP, rule))
         settings.setTypeEnabled(APP, type, false)
@@ -1342,6 +1728,58 @@ class SettingsSwitchTest {
         assertFalse(service.isGroupEnabled(APP, GROUP))
     }
 
+    @Test fun choosingOnlyOriginalImageGroupsCannotAuthorizeTheBundledVideoCallChain() {
+        val pkg = "com.tencent.mm"
+        val prefs = preferences()
+        val sender = "功能类-自动[选中]发送原图"
+        val viewer = "功能类-自动查看原图"
+        prefs.edit().putBoolean("app_$pkg", true)
+            .putStringSet("enabled_types", setOf("$pkg|feature"))
+            .putStringSet("enabled_groups_$pkg", setOf(sender, viewer))
+            .putStringSet("disabled_groups_$pkg", setOf("功能类-自动接龙")).commit()
+        val settings = Settings(prefs, SELF)
+        val main = com.sheepskip.app.engine.GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
+        val features = com.sheepskip.app.engine.GkdNativeLoader.load(java.io.File("src/main/assets/rules_features.json5").readText())
+        val coverage = com.sheepskip.app.engine.AuxCoverage().apply {
+            add(main.subscription)
+            add(features.subscription)
+        }
+        val auxiliary = com.sheepskip.app.engine.GkdNativeLoader.load(
+            java.io.File("src/main/assets/auxiliary/777.json5").readText(), "aux:seed-777")
+        val filtered = com.sheepskip.app.engine.GkdNativeLoader.adapt(
+            coverage.differences(auxiliary.subscription), "aux:seed-777")
+        val call = filtered.byApp.getValue(pkg).filter { it.groupKey == 46 }
+        assertEquals(3, call.size)
+        assertTrue(call.all { it.defaultEnabled == false })
+        assertTrue(call.first().matchSelector.contains("更多功能按钮"))
+        assertTrue(call[1].matchSelector.contains("视频通话"))
+        val before = prefs.all
+        assertTrue("Selecting original images must not enable calls", call.none { settings.isRuleGroupEnabled(pkg, it) })
+        val ids = features.byApp.getValue(pkg).map { it.id }.toSet()
+        fun catalog() = com.sheepskip.app.engine.GkdExecutionCatalog(listOf(
+            com.sheepskip.app.engine.RuleRepository.SourceSubscription("main", main.subscription),
+            com.sheepskip.app.engine.RuleRepository.SourceSubscription("main", features.subscription),
+            com.sheepskip.app.engine.RuleRepository.SourceSubscription("aux:seed-777", filtered.subscription)),
+            main.byApp.values.flatten().filterNot { it.id in ids } + features.byApp.values.flatten() + filtered.byApp.values.flatten(),
+            li.gkd.app.rule.RuleRuntime(now = { 10000L }), { null }, settings::isRuleGroupEnabled)
+        val selected = catalog()
+        val chat = li.gkd.app.matching.ForegroundRuleSnapshot(li.gkd.app.rule.TopActivity(pkg,
+            "$pkg.ui.LauncherUI"), false, selected.summary(pkg))
+        assertTrue(chat.currentRules.none { selected.identities[it]?.nativeSourceKey == "aux:seed-777" &&
+            selected.identities[it]?.groupKey == 46 })
+        assertEquals(before, prefs.all)
+        settings.setAppEnabled(pkg, false)
+        assertTrue(call.none { settings.isRuleGroupEnabled(pkg, it) })
+        settings.setAppEnabled(pkg, true)
+        assertTrue(call.none { settings.isRuleGroupEnabled(pkg, it) })
+        settings.setGroupEnabled(pkg, call.first().groupName, true)
+        assertTrue("Main group switches cannot authorize auxiliary calls", call.none { settings.isRuleGroupEnabled(pkg, it) })
+        settings.setAuxGroupEnabled(pkg, "aux:seed-777", call.first().groupName, true)
+        assertTrue(call.all { settings.isRuleGroupEnabled(pkg, it) })
+        settings.setAuxGroupEnabled(pkg, "aux:seed-777", call.first().groupName, false)
+        assertTrue(call.none { settings.isRuleGroupEnabled(pkg, it) })
+    }
+
     @Test fun originalImagePersistedGroupChoicesWorkInFreshNativeCatalogWithoutRetoggling() {
         val pkg = "com.tencent.mm"
         val group = "功能类-自动查看原图"
@@ -1416,6 +1854,47 @@ class SettingsSwitchTest {
         assertTrue(settings.isGlobalSplashEnabled("org.example.ordinary"))
     }
 
+    @Test fun hongguoSwipeFeatureDefaultsOnForFreshInstallAndRespectsExplicitChoice() {
+        fun fresh() = MemoryPreferences().apply {
+            val editor = edit()
+            listOf(
+                "run_log_default_off_v1", "groups_scoped_v1", "brand_adapt_v5",
+                "brand_adapt_on_v1", "brand_adapt_v2", "brand_adapt_v3",
+                "big_category_off_v1", "groups_reset_v2", "brand_adapt_rev3",
+                "brand_pos_enable_rev1", "fallback_on_rev1", "self_whitelisted_v1",
+                "whitelist_no_wechat_v1", "whitelist_no_camera_v1"
+            ).forEach { editor.putBoolean(it, true) }
+            (5..13).forEach { editor.putBoolean("brand_pos_rev$it", true) }
+            editor.putInt("types_default_v", Settings.TYPE_DEFAULT_VERSION).commit()
+        }
+        val pkgs = listOf("com.phoenix.read", "com.kylin.read")
+        // 全新安装：两关都过，上滑默认真跑；未指定的普通应用保持原样。
+        val fresh = fresh()
+        val settings = Settings(fresh, SELF, hasDedicatedSplash = { false },
+            hasDedicatedTeen = { false }, hasGlobalSplash = { false },
+            hasGlobalSplashCandidate = { false })
+        for (pkg in pkgs) {
+            assertTrue(pkg, settings.isAppEnabled(pkg))
+            assertTrue(pkg, settings.isTypeEnabled(pkg, "feature"))
+            assertTrue(pkg, settings.typeEnabledOverride(pkg, "feature") == true)
+        }
+        assertFalse("org.example.other", settings.isTypeEnabled("org.example.other", "feature"))
+        assertTrue("播种只跑一次", fresh.getBoolean("hongguo_swipe_default_on_v1", false))
+        // 用户此前显式关过的不被播种覆盖。
+        val opted = fresh()
+        opted.edit().putStringSet("disabled_types", setOf("com.phoenix.read|feature")).commit()
+        val afterOptOut = Settings(opted, SELF, hasDedicatedSplash = { false },
+            hasDedicatedTeen = { false }, hasGlobalSplash = { false })
+        assertFalse("显式关闭保留", afterOptOut.isTypeEnabled("com.phoenix.read", "feature"))
+        assertTrue("未选择的漫剧仍播种", afterOptOut.isTypeEnabled("com.kylin.read", "feature"))
+        // 显式开过的不被重复写入，保持开启。
+        val optedIn = fresh()
+        optedIn.edit().putStringSet("enabled_types", setOf("com.phoenix.read|feature")).commit()
+        val afterOptIn = Settings(optedIn, SELF, hasDedicatedSplash = { false },
+            hasDedicatedTeen = { false }, hasGlobalSplash = { false })
+        assertTrue(afterOptIn.isTypeEnabled("com.phoenix.read", "feature"))
+    }
+
     private fun preferences(): MemoryPreferences = MemoryPreferences().apply {
         val editor = edit()
         listOf(
@@ -1423,7 +1902,8 @@ class SettingsSwitchTest {
             "brand_adapt_on_v1", "brand_adapt_v2", "brand_adapt_v3",
             "big_category_off_v1", "groups_reset_v2", "brand_adapt_rev3",
             "brand_pos_enable_rev1", "fallback_on_rev1", "self_whitelisted_v1",
-            "whitelist_no_wechat_v1", "whitelist_no_camera_v1"
+            "whitelist_no_wechat_v1", "whitelist_no_camera_v1",
+            "hongguo_swipe_default_on_v1"
         ).forEach { editor.putBoolean(it, true) }
         (5..13).forEach { editor.putBoolean("brand_pos_rev$it", true) }
         editor.putInt("types_default_v", Settings.TYPE_DEFAULT_VERSION).commit()
@@ -1431,6 +1911,7 @@ class SettingsSwitchTest {
 
     private class MemoryPreferences : SharedPreferences {
         private val values = mutableMapOf<String?, Any>()
+        private val listeners = mutableSetOf<SharedPreferences.OnSharedPreferenceChangeListener>()
         var commits = 0
             private set
 
@@ -1444,8 +1925,12 @@ class SettingsSwitchTest {
         override fun getFloat(key: String?, defValue: Float): Float = values[key] as Float? ?: defValue
         override fun getBoolean(key: String?, defValue: Boolean): Boolean = values[key] as Boolean? ?: defValue
         override fun contains(key: String?): Boolean = key in values
-        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
-        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {
+            if (listener != null) listeners.add(listener)
+        }
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {
+            listeners.remove(listener)
+        }
 
         override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
             private val updates = mutableMapOf<String?, Any?>()
@@ -1459,11 +1944,13 @@ class SettingsSwitchTest {
             override fun remove(key: String?): SharedPreferences.Editor = apply { updates[key] = null }
             override fun clear(): SharedPreferences.Editor = apply { cleared = true }
             override fun commit(): Boolean {
+                val changed = updates.keys.filter { values[it] != updates[it] }
                 if (cleared) values.clear()
                 updates.forEach { (key, value) ->
                     if (value == null) values.remove(key) else values[key] = value
                 }
                 commits++
+                changed.forEach { key -> listeners.toList().forEach { it.onSharedPreferenceChanged(this@MemoryPreferences, key) } }
                 return true
             }
             override fun apply() { commit() }
@@ -1476,4 +1963,5 @@ class SettingsSwitchTest {
         private const val SELF = "com.sheepskip.app"
         private const val GROUP = "更新提示-以后再说"
     }
+
 }

@@ -10,9 +10,9 @@
 
 这一步不会开启无障碍服务，仍需返回无障碍设置手动开启。入口和名称因系统版本而异；没有相关提示且开关可用时，可以直接开启。如果系统不提供相应入口，请以系统提示为准。
 
-### 从可信渠道安装或更新
+### 点击无障碍没反应
 
-请从可信发布渠道获取 APK，按系统安装提示操作。安装或覆盖更新成功不代表无障碍已开启；是否开启请在系统的无障碍设置中确认。
+部分系统可能出现「不提示受限制的设置，无障碍按钮能点，但就是开不起来」，这种情况一般是羊跳跳没有使用官方内置的软件安装器安装，默认会被系统黑名单，无法使用。因此，建议从系统文件管理器打开羊跳跳，调用系统安装程序，重新覆盖安装即可解决。
 
 ## 二、各品牌开启无障碍
 
@@ -34,7 +34,9 @@ ColorOS 16 以上默认隐藏这一项，切到英文才会显示；开完再切
 手机或电脑上能连接 ADB 的话，按下面顺序走一遍，之后系统关掉无障碍，应用能自己写回去。
 开启 ADB 调试后，不先打开「禁用系统优化」，授权命令必定报错（`Neither user 2000 nor current process has GRANT_RUNTIME_PERMISSIONS`），不是命令写错，也不需要 root。
 可以在特权服务中采用无线 ADB 调试，执行第一条命令，中文系统下开发者选项也会显示「禁用系统优化」。
-开启后再执行第二、三条命令。授权成功后可以再次关闭「禁用系统优化」，关掉之后已经授予的权限不会失效。后面两条是授权：解除本应用的受限设置、写入系统设置。
+开启后再执行第二、三条命令。授权成功后可以再次关闭「禁用系统优化」，关掉之后已经授予的权限不会失效。第二、三条是授权：解除本应用的受限设置、写入系统设置。
+
+第四条是 ColorOS 包名豁免名单：自动读取原名单，仅在缺少时追加羊跳跳并回读确认，不改其它包，无需填写原值。也可在「特权服务 → 一键配置」直接执行。
 
 电池优化白名单、自启动、允许后台运行这三项在系统设置里手动打开即可，不需要命令。
 
@@ -44,6 +46,7 @@ ColorOS 16 以上默认隐藏这一项，切到英文才会显示；开完再切
 adb shell settings put secure system_opt_enable 1
 adb shell appops set com.sheepskip.app ACCESS_RESTRICTED_SETTINGS allow
 adb shell pm grant com.sheepskip.app android.permission.WRITE_SECURE_SETTINGS
+adb shell 'key=accessibility_turn_off_skip_package; current=$(settings --user 0 get secure "$key") || exit 1; [ "$current" != null ] || current=; case "$current" in *[!a-zA-Z0-9_.:]*) echo "名单读取异常，未修改" >&2; exit 1;; esac; case ":$current:" in *:com.sheepskip.app:*) ;; *) settings --user 0 put secure "$key" "${current:+$current:}com.sheepskip.app" || exit 1;; esac; current=$(settings --user 0 get secure "$key") || exit 1; case ":$current:" in *:com.sheepskip.app:*) echo "羊跳跳已在豁免名单中";; *) echo "豁免名单回读未通过" >&2; exit 1;; esac'
 ```
 
 ### 小米 / 红米（HyperOS / MIUI）
@@ -157,6 +160,10 @@ adb shell pm grant com.sheepskip.app android.permission.WRITE_SECURE_SETTINGS
 ### 记录页能看到跳过了，但广告还在
 
 那是「点了但没点中」：广告 SDK 只认真实触摸，规则命中后界面没变，引擎会继续等下一次，不会重复点同一处。
+
+### ROOT用户无法开启羊跳跳或无法跳广告
+
+有ROOT并且有应用隐藏，会导致羊跳跳无法使用无障碍服务，必须取消隐藏。同理，无法跳过广告时，也要检查一下是不是隐藏了带广告的应用，羊跳跳看不到被隐藏的应用，所以也要取消隐藏才可以正常跳广告。
 
 ## 五、耗电
 

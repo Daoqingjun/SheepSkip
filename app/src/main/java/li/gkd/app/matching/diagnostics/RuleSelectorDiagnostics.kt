@@ -67,6 +67,7 @@ class RuleSelectorDiagnostics<N : Any>(
     private val runId: Long,
     private val rule: String,
     private val captureConditions: Boolean = true,
+    private val redactNode: (N) -> Boolean = { false },
 ) : SelectorObserver<N> {
     private var remaining = 200
     private var selector = ""
@@ -88,6 +89,11 @@ class RuleSelectorDiagnostics<N : Any>(
     override fun record(event: SelectorEvaluation<N>) {
         if (!enabled) return
         val node = nodes.getOrPut(event.node) { nodes.size + 1 }
+        if (redactNode(event.node)) {
+            remaining--
+            diagnostics.record(runId, MatchStage.Selector, "sensitive_node_values_omitted", rule, sessionId = sessionId)
+            return
+        }
         val values =
             event.kind == SelectorEvaluationKind.Comparison ||
                 event.kind == SelectorEvaluationKind.Name

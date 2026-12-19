@@ -22,7 +22,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -114,26 +116,24 @@ fun glassFallback(): Color {
 }
 
 @Composable
-fun Modifier.lsEdge(shape: Shape): Modifier {
+fun Modifier.lsEdge(shape: Shape, reflectedSides: Boolean = false): Modifier {
     val c = ls
-    return this.border(
-        BorderStroke(
-            1.dp,
-            Brush.verticalGradient(
-                /*
-                 * 羽化（2026-11-20 用户第二次反馈「下缘灰黑还是太重」）：
-                 * 把过渡段从均分的 25% 拉到「上 20% / 中 52% / 下 28%」，
-                 * 底影 alpha 也从 7% 降到 3% —— 上缘只留一道极淡的亮，
-                 * 下缘是一条几乎看不出边界的暗，卡片像是从背景里「浮」出来的。
-                 */
-                0f to c.edgeTop,
-                0.20f to Color.Transparent,
-                0.72f to Color.Transparent,
-                1f to c.edgeBottom
-            )
-        ),
-        shape
-    )
+    val edge = if (reflectedSides) {
+        // 主卡沿用普通卡的上下高光，侧边像导航一样收弱而不断开。
+        Brush.verticalGradient(
+            0f to c.edgeTop,
+            .45f to c.edgeTop.copy(alpha = c.edgeTop.alpha * .24f),
+            1f to c.edgeBottom
+        )
+    } else {
+        Brush.verticalGradient(
+            0f to c.edgeTop,
+            .20f to Color.Transparent,
+            .72f to Color.Transparent,
+            1f to c.edgeBottom
+        )
+    }
+    return border(BorderStroke(1.dp, edge), shape)
 }
 
 /**
@@ -151,51 +151,38 @@ fun LSGradientBackdrop(
     modifier: Modifier = Modifier
 ) {
     val c = ls
+    val isDark = c.background.luminance() < .5f
     Box(
         modifier
             .fillMaxSize()
             .hazeSource(hazeState)
-            .background(
-                Brush.linearGradient(
-                    listOf(
-                        c.background,
-                        c.background.blend(c.accent.copy(alpha = 0.16f), 0.45f),
-                        c.background
-                    )
+            .clip(androidx.compose.ui.graphics.RectangleShape)
+            .drawWithCache {
+                val w = size.width
+                val h = size.height
+                val base = Brush.verticalGradient(
+                    0f to c.backdropTop, .48f to c.backdropMid, 1f to c.backdropBottom
                 )
-            )
-            /*
-             * 两团柔光斑（2026-11-20 增强：0.22/0.16 → 0.34/0.26）。
-             *
-             * 毛玻璃的「通透感」来自模糊后仍可辨认的色彩层次 ——
-             * 光斑太淡，模糊出来就是一片匀色，玻璃感为零（用户实测反馈的点）。
-             * 这里加强到模糊后依然可辨；玻璃卡的 72% 白再叠上去，正好。
-             *
-             * 用径向渐变画的，不是图片资源 —— 这样深浅色主题下都能跟着令牌走，
-             * 不用为每个主题各备一张图。
-             */
-            .drawBehind {
-                val r = size.minDimension
-                val p1 = Offset(size.width * 0.16f, size.height * 0.10f)
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(c.accent.copy(alpha = 0.34f), Color.Transparent),
-                        center = p1,
-                        radius = r * 0.62f
-                    ),
-                    radius = r * 0.62f,
-                    center = p1
+                val p1 = Offset(w * .20f, h * .08f)
+                val p2 = Offset(w * .93f, h * .34f)
+                val glow1 = Brush.radialGradient(
+                    listOf(c.accent.copy(alpha = if (isDark) .14f else .20f), Color.Transparent),
+                    center = p1, radius = w * .78f
                 )
-                val p2 = Offset(size.width * 0.92f, size.height * 0.30f)
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(c.heroMid.copy(alpha = 0.26f), Color.Transparent),
-                        center = p2,
-                        radius = r * 0.70f
-                    ),
-                    radius = r * 0.70f,
-                    center = p2
+                val glow2 = Brush.radialGradient(
+                    listOf(c.accent.copy(alpha = if (isDark) .08f else .10f), Color.Transparent),
+                    center = p2, radius = w * .90f
                 )
+                val arc = c.glassHighlight.copy(alpha = if (isDark) .06f else .24f)
+                onDrawBehind {
+                    drawRect(base)
+                    drawRect(glow1)
+                    drawRect(glow2)
+                    // 两层静态椭圆构成顶部柔和弧带，不引入动画或额外模糊层。
+                    drawOval(arc, topLeft = Offset(-w * .62f, -w * .84f), size = Size(w * 1.67f, w * 1.24f))
+                    drawOval(c.accent.copy(alpha = if (isDark) .045f else .075f),
+                        topLeft = Offset(-w * .49f, -w * .70f), size = Size(w * 1.10f, w))
+                }
             }
     )
 }
@@ -355,16 +342,3 @@ fun Modifier.fluidPress(pressed: Boolean, scaleTo: Float = 0.94f): Modifier {
     return this.scale(scale)
 }
 
-/**
- * 颜色按比例混合。
- * 在 RGB 空间线性插值 —— HSL 空间混合在补色上会得到脏色（绿 + 灰 → 脏黄）。
- */
-internal fun Color.blend(other: Color, ratio: Float): Color {
-    val t = ratio.coerceIn(0f, 1f)
-    return Color(
-        red = red + (other.red - red) * t,
-        green = green + (other.green - green) * t,
-        blue = blue + (other.blue - blue) * t,
-        alpha = alpha + (other.alpha - alpha) * t
-    )
-}

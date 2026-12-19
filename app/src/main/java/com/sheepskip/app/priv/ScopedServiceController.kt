@@ -250,8 +250,8 @@ internal object ScopedServiceController {
             val cr = context.contentResolver
             val old = android.provider.Settings.Secure.getString(cr, android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
                 .orEmpty().split(':').filter { it.isNotBlank() && it != "null" }
-            val own = setOf("com.google.android.accessibility.selecttospeak.SelectToSpeakService",
-                "com.sheepskip.app.SkipService", "com.sheepskip.app/com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion")
+            val own = com.sheepskip.app.A11yRestorePolicy.mainServices + setOf(
+                "com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion", "com.sheepskip.app.PureCompanionService")
             val next = old.filterNot {
                 val c = android.content.ComponentName.unflattenFromString(it)
                 c?.packageName == context.packageName && c.className in own
