@@ -79,12 +79,13 @@ fun FloatingNavBar(
      * 半径与顶部玻璃条统一为 16dp（2026-11-22「顶部和悬浮岛应该是同一种材质」）。
      * 之前这里是 16、顶部是 20，糊出来的颗粒感不一样，并排放就是两种玻璃。
      */
-    val blurStyle = remember {
+    val blurEnabled = UiCompatibility.blurEnabled(android.os.Build.VERSION.SDK_INT, LocalBlurEnabled.current)
+    val blurStyle = if (blurEnabled) remember {
         HazeBlurStyle {
             blurRadius(16.dp)
             noiseFactor(0f)
         }
-    }
+    } else null
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -118,8 +119,8 @@ fun FloatingNavBar(
                  * 填充放在模糊之后，让填充色也参与模糊，通透感才对。
                  */
                 .then(
-                    if (com.sheepskip.app.ui.LocalBlurEnabled.current) {
-                        Modifier.hazeBlur(input = HazeInput.Sources(hazeState), style = blurStyle)
+                    if (blurEnabled) {
+                        Modifier.hazeBlur(input = HazeInput.Sources(hazeState), style = checkNotNull(blurStyle))
                     } else Modifier
                 )
                 /*
@@ -128,7 +129,7 @@ fun FloatingNavBar(
                  * 「能看到底下内容在动」，卡片则保持相对稳的读感。
                  */
                 .background(
-                    if (com.sheepskip.app.ui.LocalBlurEnabled.current) {
+                    if (blurEnabled) {
                         /*
                          * 与顶部条同一套「上亮下暗」的填充（2026-11-22 统一材质）：
                          * 顶部条是 0.90 → 0.28 → 0，浮岛因为面积小、贴近底部，

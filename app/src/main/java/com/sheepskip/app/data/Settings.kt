@@ -193,14 +193,17 @@ class Settings private constructor(
         return saved
     }
 
+    // Runtime gate only; preserve the saved app and rule switches.
+    fun blocksScopedMatch(pkg: String): Boolean = scopedServiceEnabled &&
+        !sp.getBoolean("automation_mode", false) && serviceScopeApps().contains(pkg)
+
     fun scopedServiceApps(): Set<String> = serviceScopeApps()
     fun setScopedServiceApp(pkg: String, enabled: Boolean): Boolean = setServiceScopeApp(pkg, enabled)
     fun companionPausedApps(): Set<String> = serviceScopeApps()
     fun setCompanionPaused(pkg: String, paused: Boolean): Boolean = setServiceScopeApp(pkg, paused)
 
     /** Same application switch predicate as the applications page, independent of list filters. */
-    fun isAppSwitchOn(pkg: String): Boolean =
-        pkg !in com.sheepskip.app.engine.RuleEngine.NEVER_SCAN && isAppEnabled(pkg)
+    fun isAppSwitchOn(pkg: String): Boolean = isAppEnabled(pkg)
 
     // 未设置时由已开启的类别决定；手动暂停优先于开屏、青少年专属规则的默认。
     fun appEnabledOverride(pkg: String): Boolean? =
@@ -224,7 +227,6 @@ class Settings private constructor(
             (!isOff("$pkg|$GLOBAL_SPLASH_TYPE") &&
                 canUseGlobalSplashScope(pkg, "$pkg|$GLOBAL_SPLASH_TYPE" in on)) ||
             (hasDedicatedTeen(pkg) && !isOff("$pkg|${SkipType.TEEN.key}")) ||
-            (hasDefaultFeatureGroup(pkg) && !isOff("$pkg|${SkipType.FEATURE.key}")) ||
             SkipType.entries.any { type ->
                 val key = "$pkg|${type.key}"
                 key in on && !isOff(key)
@@ -1057,6 +1059,11 @@ class Settings private constructor(
         get() = sp.getBoolean("apps_show_user", true)
         set(v) { sp.edit().putBoolean("apps_show_user", v).commit(); bump() }
 
+    /** 应用列表是否显示已加入白名单的应用，默认显示，便于用户随时移出白名单。 */
+    var appsShowWhitelist: Boolean
+        get() = sp.getBoolean("apps_show_whitelist", true)
+        set(v) { sp.edit().putBoolean("apps_show_whitelist", v).commit(); bump() }
+
     var recordEnabled: Boolean
         get() = sp.getBoolean("record", true)
         set(v) { sp.edit().putBoolean("record", v).commit(); bump() }
@@ -1077,7 +1084,7 @@ class Settings private constructor(
         set(v) { sp.edit().putLong("update_checked_at", v).commit(); bump() }
 
     /**
-     * 跳过时是否轻微振动。
+     * 跳过开屏广告或全局开屏广告时是否轻微振动；其他类别不振动。
      *
      * 默认**关**。跳过是一个自动动作, 用户常常连着跳好几个应用; 每一下都震一次,
      * 开会 / 安静场合里反而是打扰。想要反馈的人自己去「记录」页打开。
@@ -1094,13 +1101,11 @@ class Settings private constructor(
 
     /** 独立于底部提示；关闭时同时撤回当前实时通知。 */
     var fluidCloudEnabled: Boolean
-        get() = sp.getBoolean("fluid_cloud_enabled", false) &&
-            (context == null || FluidCloudNotification.unsupportedSystemHint() == null)
+        get() = sp.getBoolean("fluid_cloud_enabled", false)
         set(v) {
-            val enabled = v && (context == null || FluidCloudNotification.unsupportedSystemHint() == null)
-            sp.edit().putBoolean("fluid_cloud_enabled", enabled).commit()
+            sp.edit().putBoolean("fluid_cloud_enabled", v).commit()
             bump()
-            if (!enabled && context != null) FluidCloudNotification.cancel(context)
+            if (!v && context != null) FluidCloudNotification.cancel(context)
         }
 
     /** 提示语文案 (默认「🌱翻篇吧！🌱」) */
@@ -1431,14 +1436,9 @@ class Settings private constructor(
 
     private fun isDefaultOff(type: String): Boolean = SkipType.normalize(type) in DEFAULT_OFF_TYPES
 
-    private fun hasDefaultFeatureGroup(pkg: String): Boolean = DEFAULT_ON_FEATURE_GROUPS[pkg]?.let {
-        groupEnabledOverride(pkg, it.second) != false
-    } == true
-
-    /** 类别展示包含逐组默认；执行仍在 ruleGroupEnabled 中核对具体组，不能带开兄弟功能。 */
+    /** 类别展示沿用类别默认；用户逐组选择由 ruleGroupEnabled 单独核对。 */
     fun isTypeDefaultOn(pkg: String, type: String): Boolean {
         val n = SkipType.normalize(type)
-        if (n == SkipType.FEATURE.key && hasDefaultFeatureGroup(pkg)) return true
         if (n in DEFAULT_ON_TYPES) return true
         if (DEFAULT_ON_BY_APP[n]?.contains(pkg) == true) return true
         // F-114（2026-11-18）：订阅 categories[].enable 是订阅作者标注的默认值（GKD 语义），
@@ -1882,6 +1882,8 @@ class Settings private constructor(
         !isRuleDisabled(rule.pkg, rule.id) && ruleGroupEnabled(rule.pkg, rule, true)
 
     private fun ruleGroupEnabled(pkg: String, rule: Rule, ignoreApplication: Boolean): Boolean {
+        // 隐藏组不再有关闭入口，旧的逐组开启记录不能让它继续点击。
+        if (rule.isHiddenBiliMiddleAd) return false
         // 辅助源按来源命名空间读取组开关，绝不与主订阅同名组共用覆盖集合（多订阅接入 R4）。
         val auxKey = rule.nativeSourceKey
         if (rule.isUnifiedGlobalSplash) {
@@ -1910,12 +1912,6 @@ class Settings private constructor(
         // 开屏类（SPLASH）沿用主订阅的默认开口径。
         if (auxKey != null && type != SkipType.SPLASH.key) return false
         if (rule.skipType.isEmpty()) return rule.defaultEnabled ?: true
-        if (typeOverride == null && type !in globalOnTypeKeys() && type == SkipType.FEATURE.key &&
-            DEFAULT_ON_FEATURE_GROUPS.containsKey(pkg) && rule.defaultEnabled == null) {
-            val target = DEFAULT_ON_FEATURE_GROUPS.getValue(pkg)
-            return rule.nativeSubscriptionId == 667L && auxKey == null &&
-                rule.groupKey == target.first && rule.groupName == target.second
-        }
         return typeOverride
             ?: if (type in globalOnTypeKeys()) true else rule.defaultEnabled ?: isTypeDefaultOn(pkg, type)
     }
@@ -2281,12 +2277,6 @@ class Settings private constructor(
          * 升 TYPE_DEFAULT_VERSION 到 4：老用户此前全屏广告是默认开，没有记录 = 关；
          * 但有用户显式开过（enabled_types 里有）的仍然生效 —— 尊重用户选择。
          */
-        // 2026-12-19：只默认开启主订阅这两个推广视频组，不开启整个功能类或跳直播/游戏组。
-        private val DEFAULT_ON_FEATURE_GROUPS = mapOf(
-            "com.ss.android.ugc.aweme" to (24 to "功能类-刷到推广视频时[上滑]"),
-            "com.ss.android.ugc.aweme.lite" to (13 to "功能类-刷到推广视频时[上滑]")
-        )
-
         val DEFAULT_ON_TYPES = setOf(
             SkipType.SPLASH.key,
             SkipType.TEEN.key

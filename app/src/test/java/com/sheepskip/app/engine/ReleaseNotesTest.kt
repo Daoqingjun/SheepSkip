@@ -8,16 +8,16 @@ import org.junit.Test
 class ReleaseNotesTest {
     @Test fun approvedBundledNotesPreserveThreeSectionsAndEveryUserItem() {
         val text = ReleaseNotes.currentBody
-        assertEquals("977494e04975c9dec147e16a6d579dd70887b68b06929545f4d2385909d43deb",
+        assertEquals("65dee42638e86999f2e10bf2aa00bb8a15eed43f2dca5d5d7f32452eabff75db",
             MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
                 .joinToString("") { "%02x".format(it.toInt() and 0xff) })
         assertEquals(listOf("一、视觉优化", "二、功能优化", "三、问题修复"),
             text.lines().filter { it.startsWith("一、") || it.startsWith("二、") || it.startsWith("三、") })
         val sections = text.split(Regex("(?m)^[一二三]、[^\\n]+\\n")).drop(1)
-        assertEquals(listOf(3, 8, 5), sections.map { section -> Regex("(?m)^\\d+\\. ").findAll(section).count() })
-        assertTrue(text.contains("内置7个订阅源"))
-        assertTrue(text.contains("“打开羊跳跳”“快照”“诊断日志”磁贴"))
-        assertTrue(text.contains("同一控件存在多个变种时，优先采用主订阅源规则。"))
+        assertEquals(listOf(3, 8, 5), sections.map { section -> Regex("(?m)^\\d+(?:、|\\.\\s)").findAll(section).count() })
+        assertTrue(text.contains("应用页的筛选新增应用白名单"))
+        assertTrue(text.contains("7、优化信息流广告，广告显示超过2/3面积才允许点击，减少误触"))
+        assertTrue(text.contains("修复安卓10以下异常闪退的bug"))
         assertFalse(text.contains("连续录制"))
     }
 
@@ -78,6 +78,11 @@ class ReleaseNotesTest {
         if (com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_NAME != com.sheepskip.app.BuildConfig.VERSION_NAME) {
             assertTrue(ReleaseNotes.history.any { it.version == com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_NAME })
         }
-        assertFalse(ReleaseNotes.history.any { it.body == ReleaseNotes.currentBody })
+        // 候选版可沿用已确认的上一发布正文，但不能因此丢掉正式版历史。
+        val bundledBody = java.io.File("../update/sheepskip-next-notes.txt").readText().trim()
+        assertEquals(bundledBody, ReleaseNotes.currentBody)
+        if (com.sheepskip.app.BuildConfig.PUBLISHED_VERSION_NAME == com.sheepskip.app.BuildConfig.VERSION_NAME) {
+            assertFalse(ReleaseNotes.history.any { it.body == ReleaseNotes.currentBody })
+        }
     }
 }

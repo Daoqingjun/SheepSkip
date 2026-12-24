@@ -6,6 +6,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class KeepAlivePolicyTest {
+    @Test fun rootPreparationRequiresKnownIdentityAndBoundedLifecycleEvent() {
+        assertFalse(KeepAlivePolicy.allowRootSetup(false, "app_start", false, false))
+        assertTrue(KeepAlivePolicy.allowRootSetup(true, "app_start", false, false))
+        assertTrue(KeepAlivePolicy.allowRootSetup(true, "activity_resume", false, false))
+        assertTrue(KeepAlivePolicy.allowRootSetup(true, "channel_connected", false, true))
+        assertFalse(KeepAlivePolicy.allowRootSetup(false, "activity_resume", false, false))
+        assertFalse(KeepAlivePolicy.allowRootSetup(true, "window_event", false, false))
+        assertFalse(KeepAlivePolicy.allowRootSetup(true, "activity_resume", false, true))
+        assertTrue(KeepAlivePolicy.allowRootSetup(true, "activity_resume", true, true))
+        val root = File("src/main/java/com/sheepskip/app/priv/Privilege.kt").readText()
+        val setup = root.substringAfter("private fun prepareAuthorizedRoot(").substringBefore("fun requestShizukuPermission(")
+        assertTrue(setup.contains("RootShell.alreadyAuthorized()") || setup.contains("uid=0"))
+        assertTrue(setup.contains("pm grant --user ") && setup.contains("android.permission.WRITE_SECURE_SETTINGS"))
+        assertTrue(setup.contains("val user = android.os.Process.myUid() / 100_000"))
+        assertTrue(setup.contains("SkipService.canWriteSecure(context)"))
+        assertTrue(setup.contains("A11yRestore.ensureExempt(context)"))
+        assertFalse(setup.contains("settings put secure "))
+        assertFalse(setup.contains("WRITE_SECURE_SETTINGS'"))
+        val automation = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        val autoSetup = automation.substringAfter("private fun prepareExplicitRoot(").substringBefore("fun start(contextArg")
+        assertTrue(autoSetup.contains("A11yRestore.ensureExempt(context)"))
+        assertTrue(autoSetup.indexOf("A11yRestore.ensureExempt") > autoSetup.indexOf("SkipService.canWriteSecure(context)"))
+    }
+
     @Test fun notificationAndTileOpenAppWithoutTogglingService() {
         val dir = File("src/main/java/com/sheepskip/app")
         val card = dir.resolve("KeepAliveService.kt").readText().substringAfter("private fun buildNotification(").substringBefore(".build()")
@@ -64,10 +88,11 @@ class KeepAlivePolicyTest {
         assertEquals("settings put secure system_opt_enable 1", BrandSetup.SHOW_SYSTEM_OPTIMIZATION)
     }
 
-    @Test fun permissionPreparationRunsBeforeModeAndScopedRecoveryGates() {
+    @Test fun authorizedRootSetupRechecksOnlyThisPackageAndKeepsUserIntentGates() {
         val source = File("src/main/java/com/sheepskip/app/priv/Privilege.kt").readText().replace("\r\n", "\n")
-        val grant = source.substringAfter("fun autoGrantWriteSecure(").substringBefore("fun requestShizukuPermission(")
+        val grant = source.substringAfter("fun autoGrantWriteSecure(").substringBefore("private fun prepareAuthorizedRoot(")
         assertFalse(grant.contains("pm grant"))
+        assertFalse(grant.contains("ensureExempt("))
         assertFalse(grant.contains("BrandSetup.SHOW_SYSTEM_OPTIMIZATION"))
         assertFalse(grant.contains("settings put"))
         val mode = grant.indexOf("if (AutomationRuntime.isSelected(app))")
@@ -79,11 +104,26 @@ class KeepAlivePolicyTest {
         assertFalse(grant.contains("putBoolean("))
         assertFalse(grant.contains("setprop "))
         assertFalse(grant.contains("while ("))
+        val setup = source.substringAfter("private fun prepareAuthorizedRoot(").substringBefore("fun requestShizukuPermission(")
+        assertTrue(setup.contains("RootShell.alreadyAuthorized()"))
+        assertTrue(setup.contains("pm grant --user ") && setup.contains("android.permission.WRITE_SECURE_SETTINGS"))
+        assertTrue(setup.contains("val user = android.os.Process.myUid() / 100_000"))
+        assertTrue(setup.contains("SkipService.canWriteSecure(context)"))
+        assertTrue(setup.contains("A11yRestore.ensureExempt(context)"))
+        assertFalse(setup.contains("settings put secure "))
         val recovery = File("src/main/java/com/sheepskip/app/A11yRestore.kt").readText()
             .substringAfter("fun checkEvent(").substringBefore("private fun append(")
+        val sync = File("src/main/java/com/sheepskip/app/priv/Privilege.kt").readText()
+            .substringAfter("fun autoGrantWriteSecure(").substringBefore("private fun prepareAuthorizedRoot(")
         val prepare = recovery.indexOf("Privilege.autoGrantWriteSecure(context, reason)")
         assertTrue(prepare >= 0 && prepare < recovery.indexOf("ScopedServiceController.blocks(context)"))
         assertTrue(prepare < recovery.indexOf("AutomationRuntime.isSelected(context)"))
+        val automationSource = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        val explicit = automationSource.substringAfter("private fun prepareExplicitRoot(").substringBefore("fun start(contextArg")
+        assertTrue(explicit.contains("val previouslyAuthorized = prefs.getBoolean(\"root_authorized\", false) || RootShell.alreadyAuthorized()"))
+        assertTrue(explicit.contains("val detected = Privilege.exec(context, Privilege.Channel.ROOT, \"id\", 8_000L)"))
+        assertTrue(explicit.indexOf("if (!SkipService.canWriteSecure(context))") < explicit.indexOf("pm grant --user"))
+        assertTrue(explicit.indexOf("A11yRestore.ensureExempt(context)") > explicit.indexOf("SkipService.canWriteSecure(context)"))
     }
 
     @Test fun adbAndShizukuStartsShareAutomaticGrantInsteadOfDuplicatingCommands() {
@@ -140,18 +180,20 @@ class KeepAlivePolicyTest {
         val start = source.substringAfter("override fun onStartCommand(").substringBefore("override fun onDestroy(")
         assertTrue(start.contains("ServiceCompat.startForeground("))
         assertTrue(start.contains("if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0"))
-        assertTrue(start.contains("failForeground(this, error, \"promote\")"))
+        assertTrue(start.contains("failForeground(this, attempt, error, \"promote\")"))
         assertTrue(start.contains("return START_NOT_STICKY"))
         assertTrue(start.contains("return START_STICKY"))
         assertTrue(source.contains("NotificationCompat.PRIORITY_LOW"))
         assertTrue(source.contains("NotificationManager.IMPORTANCE_LOW"))
         assertTrue(source.contains("setSound(null, null)"))
         assertFalse(source.contains("deleteNotificationChannel"))
-        assertTrue(source.contains("startFailure?.let"))
+        assertTrue(source.contains("ForegroundStartException.caused(error)"))
+        assertTrue(source.contains("val request = starts.request(retryFailed)"))
+        assertFalse(source.contains("it === startFailure"))
         assertFalse(start.contains("recordExplicitDisable"))
     }
 
-    @Test fun stoppedOrChangedIntentInvalidatesQueuedRecoveryAndChecksNeverRewriteAuthorization() {
+    @Test fun stoppedOrChangedIntentInvalidatesRecoveryAndOnlyConfirmedRestartCanRewriteAuthorization() {
         val source = File("src/main/java/com/sheepskip/app/A11yRestore.kt").readText()
         assertTrue(source.contains("worker.removeCallbacksAndMessages(recoveryToken)"))
         assertTrue(source.contains("epoch == recoveryEpoch.get()"))
@@ -159,11 +201,16 @@ class KeepAlivePolicyTest {
         val recovery = source.substringAfter("private fun recover(").substringBefore("fun installBootScript(")
         assertTrue(recovery.contains("epoch != recoveryEpoch.get() || stopping || isExplicitOff(context)"))
         assertTrue(recovery.contains("isMainAuthorized(context)"))
-        assertFalse(recovery.contains("Settings.Secure.put"))
-        assertFalse(recovery.contains("ensureExempt("))
-        assertFalse(source.contains("restoreStripped("))
+        assertTrue(recovery.contains("if (!decision.shouldAttempt)"))
+        assertTrue(recovery.contains("acquireAutomaticRecovery(context, reason)"))
+        assertTrue(recovery.indexOf("if (!decision.shouldAttempt)") < recovery.indexOf("Settings.Secure.put"))
         val sync = File("src/main/java/com/sheepskip/app/priv/Privilege.kt").readText()
-            .substringAfter("fun autoGrantWriteSecure(").substringBefore("fun requestShizukuPermission(")
+            .substringAfter("fun autoGrantWriteSecure(").substringBefore("private fun prepareAuthorizedRoot(")
+        assertFalse(recovery.contains("ensureExempt("))
+        assertTrue(sync.contains("prepareAuthorizedRoot(app, reason)"))
+        assertFalse(sync.contains("RootShell.probe(allowPrompt = true)"))
+        assertTrue(sync.contains("val rootKnown = RootShell.alreadyAuthorized()"))
+        assertFalse(source.contains("restoreStripped("))
         assertFalse(sync.contains("ensureExempt("))
         assertFalse(sync.contains("deviceidle whitelist"))
         assertFalse(sync.contains("ensureAutomatic("))
@@ -234,6 +281,9 @@ class KeepAlivePolicyTest {
         assertTrue(command.contains("\${current:+\$current:}com.sheepskip.app"))
         assertEquals(2, Regex("settings --user 0 get secure").findAll(command).count())
         assertEquals(1, Regex("settings --user 0 put secure").findAll(command).count())
+        // libadb 3.1.1 opens shell with ByteBuffer.allocate(command.length() + 1) but writes UTF-8.
+        // Keep the raw shell command ASCII-only; localized labels belong in BrandSetup titles/notes.
+        assertTrue(BrandSetup.EXEMPT_PACKAGE.all { it.code in 0x20..0x7e })
         val setup = File("src/main/java/com/sheepskip/app/priv/BrandSetup.kt").readText()
         val color = setup.substringAfter("private fun colorOsCommands()").substringBefore("private fun genericCommands()")
         assertTrue(color.indexOf("title = \"WSS 授权\"") < color.indexOf("command = EXEMPT_PACKAGE"))

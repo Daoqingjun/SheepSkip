@@ -163,10 +163,7 @@ open class SkipService : AccessibilityService() {
     }
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private val density: Float get() = resources.displayMetrics.density
-    private var toastView: android.widget.TextView? = null
-    private var toastRetry: Runnable? = null
-    private var toastDismiss: Runnable? = null
+    private val skipFeedback by lazy { SkipFeedbackOverlay(this) { instance === this && screenWorkAllowed } }
 
     lateinit var settings: Settings
     lateinit var store: Store
@@ -316,7 +313,8 @@ open class SkipService : AccessibilityService() {
         current: () -> Boolean): List<com.sheepskip.app.engine.SnapshotWindowLayer> {
         val live = windows
         val started = android.os.SystemClock.elapsedRealtime()
-        var nodes = tree.nodes.size
+        // The selected window has its own budget; do not starve other same-app windows.
+        var nodes = 0
         try {
             val candidates = live.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
                 (Build.VERSION.SDK_INT < 30 || it.displayId == android.view.Display.DEFAULT_DISPLAY) }.sortedByDescending { it.layer }
@@ -357,12 +355,13 @@ open class SkipService : AccessibilityService() {
                         ?: session.hostFor(pkg, window.id)?.activity
                     var reason = "captured"
                     val captured = runCatching {
-                        check(current() && android.os.SystemClock.elapsedRealtime() - started < 2000 && nodes < 1800) { "采集预算不足" }
+                        val remaining = com.sheepskip.app.ai.EXTRA_WINDOW_NODES - nodes
+                        check(current() && android.os.SystemClock.elapsedRealtime() - started < 2000 && remaining > 0) { "采集预算不足" }
                         com.sheepskip.app.ai.captureAiNodes(pkg, activity,
                             com.sheepskip.app.ai.AndroidAiCaptureNode(owned).also { root = null },
                             { current() && session.revision(window.id) == revision &&
                                 android.os.SystemClock.elapsedRealtime() - started < 2000 },
-                            android.os.SystemClock::elapsedRealtimeNanos, maskSensitive = true)
+                            android.os.SystemClock::elapsedRealtimeNanos, maskSensitive = true, remainingNodes = remaining)
                     }.onFailure { reason = "未完整读取，请单独重拍" }.getOrNull()
                     nodes += captured?.nodes?.size ?: 0
                     result.add(com.sheepskip.app.engine.SnapshotWindowLayer(window.id, window.layer,
@@ -419,7 +418,7 @@ open class SkipService : AccessibilityService() {
                     if (learningWindow != null) {
                         check(window >= 0 && !settings.isWhitelisted(targetApp) &&
                             (!settings.captureEnabled || recordingStepBatch == settings.captureSince && settings.capturePkg == targetApp) && !settings.silentMode) {
-                            "保护状态已变化，未保存快照"
+                            "窗口、录制或开关状态已变化，未保存快照"
                         }
                         if (android.os.Build.VERSION.SDK_INT < 26) error("当前系统不支持保存控件快照")
                         try {
@@ -434,7 +433,8 @@ open class SkipService : AccessibilityService() {
                             throw SnapshotSaveFailure(e)
                         }
                         RunLog.event("snapshot.saved", "windowId" to window, "route" to "controls",
-                            "nodeCount" to tree.nodes.size, "durationMs" to (android.os.SystemClock.elapsedRealtime() - captured))
+                            "nodeCount" to tree.nodes.size, "status" to if (tree.complete) "complete" else "partial",
+                            "durationMs" to (android.os.SystemClock.elapsedRealtime() - captured))
                     } else check(targetAllowed() && window >= 0) { "采集期间页面已变化" }
                     tree to com.sheepskip.app.ai.AiRecordingContext(connection, window, generation, captured)
                 } finally {
@@ -450,6 +450,9 @@ open class SkipService : AccessibilityService() {
                     RunLog.event("snapshot.nodes_failure", "reason" to when {
                         connectionGeneration != connection || engine !== eng -> "disconnected"
                         directMarkPageGeneration != generation -> "page_changed"
+                        failure.message == "节点采集超时" -> "node_timeout"
+                        failure.message?.startsWith("快照超过") == true -> "node_bytes_limit"
+                        failure.message == "节点文字过长，未保存" -> "node_text_limit"
                         else -> failure.javaClass.simpleName
                     })
                 }
@@ -737,7 +740,7 @@ open class SkipService : AccessibilityService() {
                     if (aiCaptureToken.get() == token) aiCaptureStatus.value =
                         "已采集 ${snapshot.nodes.size} 节点${if (snapshot.complete) "" else "（缺树，不可确认启用）"}，返回助手读取"
                 } catch (_: Exception) {
-                    if (aiCaptureToken.get() == token) aiCaptureStatus.value = "采集未完成：页面变化、受保护或节点不可用，请重试"
+                    if (aiCaptureToken.get() == token) aiCaptureStatus.value = "采集未完成，请确认目标窗口和页面身份后重试"
                 } finally {
                     @Suppress("DEPRECATION")
                     ownedRoot?.recycle()
@@ -777,6 +780,16 @@ open class SkipService : AccessibilityService() {
         }
         if (volumeDownAt > 0 && volumeUpAt > 0 && kotlin.math.abs(volumeDownAt - volumeUpAt) < 1_000L &&
             now - maxOf(volumeDownAt, volumeUpAt) >= 2_500L) A11yRestore.markShortcutToggle()
+        if ((event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN ||
+                event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP) &&
+            com.sheepskip.app.data.LogArchives.status.value.active) {
+            RunLog.event("input.volume",
+                "type" to if (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) "minus" else "plus",
+                "eventType" to event.action, "count" to event.repeatCount,
+                "durationMs" to (event.eventTime - event.downTime),
+                "queueDelayMs" to (android.os.SystemClock.uptimeMillis() - event.eventTime),
+                "cancelled" to event.isCanceled, "consumed" to false)
+        }
         return false // System owns the three-second shortcut and the volume keys.
     }
 
@@ -2004,6 +2017,7 @@ open class SkipService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        skipFeedback.close()
         com.sheepskip.app.data.LogControlOverlay.disconnected(this)
         cancelAiSnapshot()
         learning.cancel("服务断连")
@@ -2023,6 +2037,7 @@ open class SkipService : AccessibilityService() {
             instance = null
             AppState.serviceRunning.value = com.sheepskip.app.priv.AutomationRuntime.active
         }
+        com.sheepskip.app.priv.ScopedServiceController.onMainServiceDisconnected(applicationContext)
         Thread { A11yRestore.recordUnbind(applicationContext, connectionGeneration) }.start()
         return super.onUnbind(intent)
     }
@@ -2042,11 +2057,7 @@ open class SkipService : AccessibilityService() {
         screenCheckQueued.set(false)
         Thread { A11yRestore.recordDestroy(applicationContext, connectionGeneration) }.start()
         unregisterScreenReceiver()
-        toastRetry?.let(mainHandler::removeCallbacks)
-        toastRetry = null
-        toastDismiss?.let(mainHandler::removeCallbacks)
-        toastDismiss = null
-        removeSkipToastOverlay()
+        skipFeedback.close()
         if (instance == null || instance === this) com.sheepskip.app.data.FluidCloudNotification.cancel(this)
         keepAliveView?.let { view ->
             runCatching { (getSystemService(WINDOW_SERVICE) as WindowManager).removeViewImmediate(view) }
@@ -2060,6 +2071,15 @@ open class SkipService : AccessibilityService() {
         engine = null
         RunLog.i("A11Y main destroyed; no settings writes")
         super.onDestroy()
+    }
+
+    /** Framework restart retires local state; the recovery worker owns the settings handoff. */
+    internal fun retireForFrameworkRestart() {
+        retireConnection()
+        if (instance === this) {
+            instance = null
+            AppState.serviceRunning.value = false
+        }
     }
 
     /** Retire the old matching owner during a standard/privileged component handoff. */
@@ -2215,8 +2235,8 @@ open class SkipService : AccessibilityService() {
         if (settings.recordEnabled) store.commitRecord(record, merge = false)
         RunLog.event("record.committed", "pkg" to record.pkg, "ruleId" to record.ruleId,
             "type" to record.category, "success" to true, "enabled" to settings.recordEnabled)
-        // 振动 (轻: 短时长 + 低幅值; 默认关闭, 在「记录」页手动打开)
-        if (settings.vibrateEnabled) {
+        // 仅开屏广告和全局开屏广告可振动；强度、总开关及同次开屏去重保持不变。
+        if (incoming.shouldVibrateOnSkip(settings.vibrateEnabled)) {
             try {
                 val v = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as android.os.VibratorManager
@@ -2250,128 +2270,9 @@ open class SkipService : AccessibilityService() {
      * ColorOS 对后台 Toast 有管控, 这里用无障碍服务专属的悬浮窗
      * (TYPE_ACCESSIBILITY_OVERLAY), 无需额外权限, 位置与样式完全可控。
      */
-    private fun showSkipToast(text: String, record: SkipRecord? = null) {
-        val queuedAt = android.os.SystemClock.elapsedRealtime()
-        RunLog.event("feedback.queued", "pkg" to record?.pkg, "ruleId" to record?.ruleId)
-        mainHandler.post {
-            if (instance !== this) return@post
-            toastRetry?.let(mainHandler::removeCallbacks)
-            toastRetry = null
-            if (tryShowOverlay(text)) {
-                RunLog.event("feedback.shown", "pkg" to record?.pkg, "ruleId" to record?.ruleId,
-                    "route" to "accessibility_overlay", "retry" to 0,
-                    "durationMs" to (android.os.SystemClock.elapsedRealtime() - queuedAt))
-                return@post
-            }
+    private fun showSkipToast(text: String, record: SkipRecord? = null) = skipFeedback.show(text, record)
 
-            // Reconnecting services may not have their window token yet. Retry once,
-            // without showing both a system Toast and the overlay for the same skip.
-            val retry = Runnable {
-                toastRetry = null
-                if (instance !== this) return@Runnable
-                val overlayShown = tryShowOverlay(text)
-                RunLog.event("feedback.retry", "pkg" to record?.pkg, "ruleId" to record?.ruleId,
-                    "success" to overlayShown, "retry" to 1,
-                    "route" to if (overlayShown) "accessibility_overlay" else "system_toast_request",
-                    "durationMs" to (android.os.SystemClock.elapsedRealtime() - queuedAt))
-                if (!overlayShown) {
-                    RunLog.w("TOAST overlay 重试仍失败, 降级系统 Toast")
-                    try {
-                        android.widget.Toast
-                            .makeText(applicationContext, text, android.widget.Toast.LENGTH_SHORT)
-                            .show()
-                    } catch (_: Exception) {}
-                }
-            }
-            toastRetry = retry
-            mainHandler.postDelayed(retry, 150L)
-        }
-    }
-
-    private fun scheduleSkipToastDismiss() {
-        toastDismiss?.let(mainHandler::removeCallbacks)
-        val dismiss = Runnable {
-            toastDismiss = null
-            removeSkipToastOverlay()
-        }
-        toastDismiss = dismiss
-        mainHandler.postDelayed(dismiss, 2_500L)
-    }
-
-    private fun removeSkipToastOverlay() {
-        val view = toastView ?: return
-        toastView = null
-        try {
-            (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeViewImmediate(view)
-        } catch (_: Exception) {}
-    }
-
-    /** 真正把气泡挂上去, 成功返回 true */
-    private fun tryShowOverlay(text: String): Boolean {
-        return try {
-            toastView?.let { view ->
-                view.text = text
-                scheduleSkipToastDismiss()
-                RunLog.i("TOAST overlay refreshed")
-                return true
-            }
-            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            // 透明留边容纳完整阴影，胶囊本身每侧只保留 12dp 文字间距。
-            val shadowInset = dp(14)
-            val tv = object : android.widget.TextView(this) {
-                private val bubbleBounds = android.graphics.RectF()
-                private val bubblePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                    color = 0xD9FFFFFF.toInt()
-                    setShadowLayer(6 * density, 0f, 0f, 0x80303834.toInt())
-                }
-                private val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                    color = 0xFFFFFFFF.toInt()
-                    style = android.graphics.Paint.Style.STROKE
-                    strokeWidth = density
-                }
-
-                override fun onDraw(canvas: android.graphics.Canvas) {
-                    val inset = shadowInset.toFloat()
-                    bubbleBounds.set(inset, inset, width - inset, height - inset)
-                    val radius = minOf(24 * density, bubbleBounds.height() / 2)
-                    canvas.drawRoundRect(bubbleBounds, radius, radius, bubblePaint)
-                    canvas.drawRoundRect(bubbleBounds, radius, radius, borderPaint)
-                    super.onDraw(canvas)
-                }
-            }.apply {
-                this.text = text
-                setTextColor(0xFF174D36.toInt())
-                textSize = 14f
-                gravity = android.view.Gravity.CENTER
-                // 软件绘制仅用于这个短时小窗口，使背景投影在各 Android 版本一致可见。
-                setLayerType(android.view.View.LAYER_TYPE_SOFTWARE, null)
-                setPadding(shadowInset + dp(12), shadowInset + dp(9),
-                    shadowInset + dp(12), shadowInset + dp(9))
-            }
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                android.graphics.PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL
-                y = dp(120) - shadowInset
-            }
-            wm.addView(tv, params)
-            toastView = tv
-            scheduleSkipToastDismiss()
-            RunLog.i("TOAST overlay shown")
-            true
-        } catch (e: Exception) {
-            RunLog.e("TOAST overlay failed: ${e.message}")
-            false
-        }
-    }
-
-    private fun dp(v: Int): Int = (v * density).toInt()
+    private fun removeSkipToastOverlay() = skipFeedback.close()
 
     private fun handleLearn(candidate: LearnCandidate): Boolean {
         if (!settings.captureEnabled || candidate.batch != settings.captureSince ||

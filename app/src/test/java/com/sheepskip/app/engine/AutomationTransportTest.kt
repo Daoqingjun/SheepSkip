@@ -7,6 +7,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AutomationTransportTest {
+    @Test fun auxiliaryGuardRechecksTheHandshakeAfterFailedLaunchAndBoundsRetries() {
+        val source = File("src/main/java/com/sheepskip/app/priv/PrivilegedKeepAlive.kt").readText()
+            .substringAfter("if (channel == Privilege.Channel.NONE) return@execute")
+            .substringBefore("/** Called on recovery worker")
+        assertFalse(source.contains("if (launch.ok) connect()"))
+        assertTrue(source.contains("repeat(2)"))
+        assertTrue(source.indexOf("Privilege.exec(") < source.lastIndexOf("if (connect()) return@execute"))
+        assertTrue(source.contains("generation != intentGeneration.get() || !A11yRestore.shouldRun(app)"))
+        assertFalse(source.contains("enableByUser"))
+        assertFalse(source.contains("disableSelf"))
+    }
+
+    @Test fun privilegedInputChecksTheActualServerAfterLaunchFailureWithoutStoppingAccessibility() {
+        val source = File("src/main/java/com/sheepskip/app/priv/PrivilegedTouch.kt").readText()
+            .substringAfter("fun prepare(").substringBefore("/** A surviving server")
+        assertFalse(source.contains("check(result.ok)"))
+        assertTrue(source.contains("repeat(2)"))
+        val launch = source.indexOf("Privilege.exec(")
+        assertTrue(launch >= 0 && source.indexOf("BinderPrivilege.connectReadyServer()", launch) > launch)
+        assertTrue(source.contains("withTimeoutOrNull(8_000L)"))
+        assertTrue(source.contains("lifecycleBinder?.isBinderAlive == true"))
+        assertTrue(source.contains("if (available) return@withLock"))
+        assertTrue(source.contains("ticket != generation"))
+        assertFalse(source.contains("disableSelf"))
+        assertFalse(source.contains("recordExplicitDisable"))
+    }
+
     @Test fun frameworkServicesUseFreshAppProcessBindersAfterSoftRestart() {
         for (name in listOf("AutomationConnection", "PrivilegedTouch", "ScopedServiceController")) {
             val source = File("src/main/java/com/sheepskip/app/priv/$name.kt").readText()
@@ -17,9 +44,40 @@ class AutomationTransportTest {
         val resolver = File("src/main/java/com/sheepskip/app/priv/PrivilegedSystemServices.kt").readText()
         assertTrue(resolver.contains("android.os.ServiceManager"))
         assertTrue(resolver.contains("binder.isBinderAlive"))
-        assertTrue(resolver.contains("PrivilegeBinderWrapper.fromBinder(binder)"))
+        assertTrue(resolver.contains("PrivilegeBinderWrapper.fromBinder("))
+        assertTrue(resolver.contains("getDeclaredField(\"sCache\")"))
+        assertTrue(resolver.contains("cache[name] === binder && !binder.isBinderAlive"))
+        assertTrue(resolver.contains("cache.remove(name)"))
+        assertFalse(resolver.contains("cache.clear()"))
+        val guard = File("src/main/java/com/sheepskip/app/priv/PrivilegedGuardMain.kt").readText()
+        assertTrue(guard.contains("PrivilegedSystemServices.resolve(\"accessibility\")"))
+        val touch = File("src/main/java/com/sheepskip/app/priv/PrivilegedTouch.kt").readText()
+        val reset = touch.substringAfter("fun frameworkRecreated()").substringBefore("fun stop()")
+        assertTrue(reset.indexOf("generation++") < reset.indexOf("ready = null"))
+        assertTrue(reset.indexOf("ready = null") < reset.indexOf("refresh("))
         assertFalse(resolver.contains("HashMap"))
         assertFalse(resolver.contains("REMOTE_PROCESS"))
+    }
+
+    @Test fun deadBinderIsEvictedOnceAndReplacementMustBeAlive() {
+        fun binder(alive: Boolean): android.os.IBinder = java.lang.reflect.Proxy.newProxyInstance(
+            android.os.IBinder::class.java.classLoader, arrayOf(android.os.IBinder::class.java)) { _, method, _ ->
+                when (method.name) { "isBinderAlive" -> alive; else -> null }
+            } as android.os.IBinder
+        val dead = binder(false)
+        val live = binder(true)
+        var cached = dead
+        var reads = 0
+        var removals = 0
+        val resolved = com.sheepskip.app.priv.PrivilegedSystemServices.resolveLive({ reads++; cached }) {
+            assertSame(dead, it); removals++; cached = live
+        }
+        assertSame(live, resolved)
+        assertEquals(2, reads)
+        assertEquals(1, removals)
+        assertSame(live, com.sheepskip.app.priv.PrivilegedSystemServices.resolveLive({ live }) { fail("live binder removed") })
+        assertNull(com.sheepskip.app.priv.PrivilegedSystemServices.resolveLive({ null }) { fail("missing binder removed") })
+        assertNull(com.sheepskip.app.priv.PrivilegedSystemServices.resolveLive({ dead }) { })
     }
 
     @Test fun unlockAndForegroundReturnReconcileTheExistingSession() {
@@ -36,7 +94,7 @@ class AutomationTransportTest {
 
     @Test fun protectedUnlockBroadcastAcceptsSystemUiOutsideTheSystemUid() {
         val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
-        val register = runtime.substringAfter("fun begin()").substringBefore("fun screenChanged(")
+        val register = runtime.substringAfter("fun prepare()").substringBefore("fun screenChanged(")
         assertTrue(register.contains("Context.RECEIVER_EXPORTED"))
         assertTrue(register.contains("Intent.ACTION_USER_PRESENT"))
         assertTrue(register.contains("Intent.ACTION_USER_UNLOCKED"))

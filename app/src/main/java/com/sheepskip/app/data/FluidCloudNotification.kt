@@ -29,12 +29,13 @@ import com.sheepskip.app.MainActivity
 import com.sheepskip.app.R
 
 /**
- * HyperOS/vivo 使用各自原生岛协议，不退化普通横幅；其他系统保留 Live Update。8 秒撤回。
+ * HyperOS/vivo 未配置厂商接入时使用普通通知；其他系统保留 Live Update。8 秒撤回。
  */
 object FluidCloudNotification {
     internal const val ID = 2780
     internal const val CHANNEL = "sheepskip_fluid_cloud"
     internal const val ISLAND_CHANNEL = "sheepskip_native_island_v2"
+    internal const val BANNER_CHANNEL = "sheepskip_skip_banner"
     internal const val DURATION_MS = 8_000L
     private val mainHandler = Handler(Looper.getMainLooper())
     private var dismiss: Runnable? = null
@@ -46,11 +47,14 @@ object FluidCloudNotification {
             systemProperty("ro.vivo.os.name"))
     }
     /** 仅读缓存的ROM属性；不访问厂商Provider，不申请权限。 */
-    fun unsupportedSystemHint(): String? = if (FluidCloudPolicy.blocked(
-        xiaomiRom, vivoRom, Build.MANUFACTURER, Build.BRAND)) FluidCloudPolicy.UNSUPPORTED else null
+    fun usesBanner() = FluidCloudPolicy.usesBanner(xiaomiRom, vivoRom, Build.MANUFACTURER, Build.BRAND,
+        BuildConfig.XIAOMI_FOCUS_APP_ID.isNotBlank(), BuildConfig.VIVO_ATOMIC_SCENE.isNotBlank())
 
-    private fun channel(system: HyperOsNotificationSupport) =
-        if (system.isXiaomiSystem || vivoRom) ISLAND_CHANNEL else CHANNEL
+    private fun channel(system: HyperOsNotificationSupport) = when {
+        usesBanner() -> BANNER_CHANNEL
+        system.isXiaomiSystem || vivoRom -> ISLAND_CHANNEL
+        else -> CHANNEL
+    }
 
     // Immutable ROM properties are cached; focus permission is read afresh off the main thread.
     private val xiaomiRom by lazy {
@@ -96,13 +100,13 @@ object FluidCloudNotification {
     }
 
     private fun readPermissionHint(context: Context): String? {
-        unsupportedSystemHint()?.let { return it }
         val manager = NotificationManagerCompat.from(context)
         if (!manager.areNotificationsEnabled()) return "请允许通知权限"
         val system = readSystemSupport(context)
         if (Build.VERSION.SDK_INT >= 26 && manager.getNotificationChannel(channel(system))?.importance == NotificationManager.IMPORTANCE_NONE) {
-            return "请开启「流体云上岛」通知类别"
+            return if (usesBanner()) "请开启「跳过提示横幅」通知类别" else "请开启「流体云上岛」通知类别"
         }
+        if (usesBanner()) return null
         if (system.isXiaomiSystem) return system.hint(BuildConfig.XIAOMI_FOCUS_APP_ID.isNotBlank())
         if (vivoRom) return VivoAtomicNotification.hint(BuildConfig.VIVO_ATOMIC_SCENE)
         val canPromote = if (supportsLiveUpdate) runCatching {
@@ -127,13 +131,6 @@ object FluidCloudNotification {
 
     fun show(context: Context, text: String, previewResult: ((String) -> Unit)? = null) {
         val app = context.applicationContext
-        unsupportedSystemHint()?.let {
-            app.getSharedPreferences("sheepskip_settings", Context.MODE_PRIVATE)
-                .edit().putBoolean("fluid_cloud_enabled", false).apply()
-            cancel(app)
-            previewResult?.invoke(it)
-            return
-        }
         notificationScope.launch {
             val requestGeneration = ++generation
             val system = withContext(Dispatchers.IO) { readSystemSupport(app) }
@@ -147,9 +144,10 @@ object FluidCloudNotification {
                     previewResult?.invoke("未发送测试通知，请允许应用通知")
                     return@launch
                 }
+                val bannerFallback = usesBanner()
                 val unavailable = when {
-                    system.isXiaomiSystem && (BuildConfig.XIAOMI_FOCUS_APP_ID.isBlank() ||
-                        !system.includeIsland || system.canShowFocus == false) ->
+                    bannerFallback -> null
+                    system.isXiaomiSystem && (!system.includeIsland || system.canShowFocus == false) ->
                         system.hint(BuildConfig.XIAOMI_FOCUS_APP_ID.isNotBlank()) ?: "当前系统未提供超级岛"
                     vivoRom -> VivoAtomicNotification.hint(BuildConfig.VIVO_ATOMIC_SCENE)
                     else -> null
@@ -168,18 +166,19 @@ object FluidCloudNotification {
                 val notification = buildNotification(app, text, system)
                 @android.annotation.SuppressLint("MissingPermission")
                 manager.notify(ID, notification)
-                if (vivoRom) vivoPosted = true
+                if (vivoRom && !bannerFallback) vivoPosted = true
                 dismiss?.let(mainHandler::removeCallbacks)
                 dismiss = Runnable { cancelPosted(manager); dismiss = null }.also {
                     mainHandler.postDelayed(it, DURATION_MS)
                 }
-                previewResult?.invoke("测试通知已提交，是否上岛请查看状态栏")
+                previewResult?.invoke(if (bannerFallback) "测试通知已提交，系统决定是否显示顶部横幅" else "测试通知已提交，是否上岛请查看状态栏")
                 RunLog.event("feedback.fluid_cloud", "posted" to true,
                     "liveUpdateApi" to supportsLiveUpdate,
                     "xiaomiSystem" to system.isXiaomiSystem, "focusProtocol" to system.focusProtocol,
                     "supportsIsland" to system.supportsIsland, "canShowFocus" to system.canShowFocus,
+                    "fallback" to bannerFallback,
                     "focusTemplate" to notification.extras.containsKey("miui.focus.param"),
-                    "islandTemplate" to (system.useFocusTemplate && system.includeIsland))
+                    "islandTemplate" to (!bannerFallback && system.useFocusTemplate && system.includeIsland))
             } catch (error: Exception) {
                 previewResult?.invoke("测试通知发送失败，请检查通知设置")
                 RunLog.w("FLUID-CLOUD ${error.javaClass.simpleName}: ${error.message}")
@@ -206,9 +205,13 @@ object FluidCloudNotification {
     private fun ensureChannel(context: Context, system: HyperOsNotificationSupport) {
         if (Build.VERSION.SDK_INT < 26) return
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(
-            // 新厂商通道不继承旧横幅通道的高重要性；保留其他系统原来的提升行为。
-            NotificationChannel(channel(system), "流体云上岛",
-                if (system.isXiaomiSystem || vivoRom) NotificationManager.IMPORTANCE_LOW else NotificationManager.IMPORTANCE_DEFAULT).apply {
+            // A separate fallback channel does not inherit a native-island channel's LOW importance.
+            NotificationChannel(channel(system), if (usesBanner()) "跳过提示横幅" else "流体云上岛",
+                when {
+                    usesBanner() -> NotificationManager.IMPORTANCE_HIGH
+                    system.isXiaomiSystem || vivoRom -> NotificationManager.IMPORTANCE_LOW
+                    else -> NotificationManager.IMPORTANCE_DEFAULT
+                }).apply {
                 description = "开屏广告跳过后的实时提示"
                 setSound(null, null)
                 enableVibration(false)
@@ -229,7 +232,7 @@ object FluidCloudNotification {
         }
         val intent = PendingIntent.getActivity(context, ID, Intent(context, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        if (!system.isXiaomiSystem && !vivoRom && Build.VERSION.SDK_INT >= 36 && supportsLiveUpdate) {
+        if (!usesBanner() && !system.isXiaomiSystem && !vivoRom && Build.VERSION.SDK_INT >= 36 && supportsLiveUpdate) {
             runCatching {
                 val builder = Notification.Builder(context, CHANNEL)
                     .setSmallIcon(R.drawable.ic_sheep)
@@ -268,12 +271,15 @@ object FluidCloudNotification {
             .setContentTitle(text)
             .setContentText(body)
             .addAction(0, "查看", intent)
-            .setOngoing(true)
+            .setOngoing(!usesBanner())
             .setOnlyAlertOnce(true)
-            .setSilent(true)
+            .apply {
+                if (usesBanner()) setPriority(NotificationCompat.PRIORITY_HIGH) else setSilent(true)
+            }
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setTimeoutAfter(DURATION_MS)
             .build().apply {
+                if (usesBanner()) return@apply
                 if (system.useFocusTemplate) attachHyperOsExtras(context, this, text, system.includeIsland)
                 else if (vivoRom) extras.putAll(VivoAtomicNotification.extras(context.getString(R.string.app_name),
                     text, BuildConfig.VIVO_ATOMIC_SCENE, Icon.createWithResource(context, R.drawable.ic_sheep),

@@ -243,14 +243,18 @@ object AppIconCache {
         if (bmp == null || bmp.isRecycled) return null
         if (bmp.width !in 1..512 || bmp.height !in 1..512) return null
         return try {
-            val bb = ByteBuffer.allocate(8 + bmp.byteCount)
-            bb.putInt(bmp.width)
-            bb.putInt(bmp.height)
-            bmp.copyPixelsToBuffer(bb)
-            bb.array()
+            encodeIconBuffer(bmp.width, bmp.height, bmp.byteCount) { bmp.copyPixelsToBuffer(it) }
         } catch (_: Throwable) {
             null
         }
+    }
+
+    internal fun encodeIconBuffer(width: Int, height: Int, byteCount: Int, copyPixels: (ByteBuffer) -> Unit): ByteArray {
+        // Android 9's JNI release uses the offset pointer: both position and arrayOffset must be 0.
+        // Copy raw (premultiplied, native-order) pixels separately; keep the v4 header unchanged.
+        val pixels = ByteBuffer.allocate(byteCount)
+        copyPixels(pixels)
+        return ByteBuffer.allocate(8 + byteCount).putInt(width).putInt(height).put(pixels.array()).array()
     }
 
     /** 从旧缓存里原样取出一行图标的字节（增量更新时搬运用）。必须在 [save] 之前调用。 */

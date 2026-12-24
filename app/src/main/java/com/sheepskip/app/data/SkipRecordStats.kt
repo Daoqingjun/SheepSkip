@@ -96,6 +96,14 @@ internal class RuleHitLedger(private val read: () -> String?, private val write:
 internal fun SkipRecord.isAdSkip(currentRule: Rule? = null): Boolean =
     typeKeys(currentRule).any { it in setOf("splash", "global_splash", "full_ad", "local_ad", "segment_ad") }
 
+/** 仅本次命中的开屏类别可振动，不继承会话合并的历史类别。 */
+internal fun SkipRecord.shouldVibrateOnSkip(enabled: Boolean): Boolean {
+    if (!enabled) return false
+    val type = if (skipType.isNotBlank()) SkipType.normalize(skipType)
+        else copy(hitTypes = emptySet()).typeKeys().singleOrNull()
+    return type == SkipType.SPLASH.key || type == Settings.GLOBAL_SPLASH_TYPE
+}
+
 internal fun hitStatsByType(pkg: String, groups: List<RuleHitSummary>): Map<String, SkipHitStats> =
     groups.filter { it.pkg == pkg }.groupBy { it.skipType }.mapValues { (_, items) ->
         SkipHitStats(items.sumOf { it.count.toLong() }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), items.maxOf { it.lastTime })

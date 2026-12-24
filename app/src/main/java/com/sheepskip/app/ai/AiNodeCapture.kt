@@ -14,9 +14,14 @@ internal interface AiCaptureNode {
     fun release()
 }
 
+internal const val SNAPSHOT_NODES = 5_000
+private const val MAX_DIRECT_CHILDREN = 512
+internal const val EXTRA_WINDOW_NODES = SNAPSHOT_NODES + 1_800
+
 internal fun captureAiNodes(appId: String, activity: String?, root: AiCaptureNode,
     current: () -> Boolean, clock: () -> Long = System::nanoTime, maskEmptySearch: Boolean = false,
-    maskSensitive: Boolean = false): AiSnapshot {
+    maskSensitive: Boolean = false, remainingNodes: Int = SNAPSHOT_NODES): AiSnapshot {
+    val maxNodes = minOf(SNAPSHOT_NODES, remainingNodes)
     val started = clock()
     val rows = arrayListOf<AiSnapshotNode>()
     var complete = true
@@ -24,7 +29,12 @@ internal fun captureAiNodes(appId: String, activity: String?, root: AiCaptureNod
         check(current()) { "采集已取消或页面已变化" }
         check(clock() - started <= 2_000_000_000L) { "节点采集超时" }
     }
+    // The active path owns the live handles. Do not recurse on application-provided depth.
+    class Frame(val node: AiCaptureNode, val id: Int, var count: Int = 0, var next: Int = 0)
+    val path = ArrayDeque<Frame>()
     fun visit(node: AiCaptureNode, parent: Int, index: Int, depth: Int) {
+        val frame = Frame(node, rows.size)
+        path.addLast(frame)
         checkCurrent()
         val id = rows.size
         val sensitive = node.sensitive
@@ -44,21 +54,28 @@ internal fun captureAiNodes(appId: String, activity: String?, root: AiCaptureNod
         rows.add(AiSnapshotNode(id, parent, JsonObject(attributes + buildJsonObject {
             put("childCount", count); put("index", index); put("depth", depth)
         })))
-        if (depth >= 64 || rows.size >= 600) { if (count > 0) complete = false; return }
-        for (i in 0 until count) {
-            checkCurrent()
-            if (rows.size >= 600) { complete = false; break }
-            val child = node.child(i)
-            if (child == null) { complete = false; continue }
-            try { visit(child, id, i, depth + 1) } finally { child.release() }
-        }
+        // Keep the reported count for replay, but never claim a clipped branch is complete.
+        frame.count = minOf(count, MAX_DIRECT_CHILDREN)
+        if (frame.count < count) complete = false
     }
     try {
         visit(root, -1, 0, 0)
-        checkCurrent()
-        return AiSnapshot(appId, activity, rows.toList(), complete).also {
-            it.validate()
-            require(Json.encodeToString(AiSnapshot.serializer(), it).encodeToByteArray().size <= 2 * 1024 * 1024) { "快照超过2MiB" }
+        while (path.isNotEmpty()) {
+            val parent = path.last()
+            if (parent.next == parent.count) {
+                path.removeLast().node.release()
+                continue
+            }
+            if (rows.size >= maxNodes) { complete = false; break }
+            checkCurrent()
+            val index = parent.next++
+            val child = parent.node.child(index)
+            if (child == null) { complete = false; continue }
+            visit(child, parent.id, index, path.size)
         }
-    } finally { root.release() }
+        checkCurrent()
+    } finally {
+        while (path.isNotEmpty()) path.removeLast().node.release()
+    }
+    return AiSnapshot(appId, activity, rows, complete).also { it.validate() }
 }

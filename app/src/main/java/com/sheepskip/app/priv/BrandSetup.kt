@@ -21,12 +21,12 @@ object BrandSetup {
         "key=accessibility_turn_off_skip_package; " +
         "current=\$(settings --user 0 get secure \"\$key\") || exit 1; " +
         "[ \"\$current\" != null ] || current=; " +
-        "case \"\$current\" in *[!a-zA-Z0-9_.:]*) echo \"名单读取异常，未修改\" >&2; exit 1;; esac; " +
+        "case \"\$current\" in *[!a-zA-Z0-9_.:]*) echo \"invalid list; unchanged\" >&2; exit 1;; esac; " +
         "case \":\$current:\" in *:com.sheepskip.app:*) ;; *) " +
         "settings --user 0 put secure \"\$key\" \"\${current:+\$current:}com.sheepskip.app\" || exit 1;; esac; " +
         "current=\$(settings --user 0 get secure \"\$key\") || exit 1; " +
-        "case \":\$current:\" in *:com.sheepskip.app:*) echo \"羊跳跳已在豁免名单中\";; " +
-        "*) echo \"豁免名单回读未通过\" >&2; exit 1;; esac"
+        "case \":\$current:\" in *:com.sheepskip.app:*) ;; " +
+        "*) echo \"readback failed\" >&2; exit 1;; esac"
 
     /** 只认厂商 ROM 版本，不把 Android 版本当成 ColorOS 版本。 */
     internal fun shouldShowSystemOptimization(colorOs: Boolean, versions: String): Boolean {

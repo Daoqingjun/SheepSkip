@@ -1,7 +1,6 @@
 package com.sheepskip.app.ui.pages
 import com.sheepskip.app.data.RunLog
 import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.hazeSource
 
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -20,6 +19,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.FilterList
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.automirrored.outlined.*
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
@@ -89,6 +92,9 @@ data class AppEntry(
     val firstInstallTime: Long = 0L,
     /** 预计算好的跳过类型图标 (类型图标 + 是否支持) */
     val typeIcons: List<Pair<String, Boolean>> = emptyList(),
+    val totalRules: Int = 0,
+    val enabledRules: Int = 0,
+    val triggerCount: Int = 0,
     /**
      * 这个应用确实有内容的类型 key (规则库里 + 自学习 + 自定义固化)。
      * 列表上的开关要按它算「有没有哪一项是开着的」, 不能只看「应用级开关」——
@@ -412,12 +418,19 @@ fun toAppEntries(
             true, true, true, true,   // 大类开关已隐藏（2026-11-19），计数不再按分类开关过滤
             learned, userRules
         )
+        val rules = (repo.gkdByApp[b.pkg].orEmpty() + repo.auxByApp[b.pkg].orEmpty().filterNot { it.isHiddenBiliMiddleAd } +
+            learned.filter { it.pkg == b.pkg } + userRules.filter { it.pkg == b.pkg })
+            .distinctBy { it.id }
+        val totalRules = rules.size
+        val enabledRules = rules.count { settings.isRuleGroupEnabled(b.pkg, it) && !settings.isRuleDisabled(b.pkg, it.id) }
         AppEntry(
             pkg = b.pkg,
             name = b.name,
             systemApp = b.systemApp,
             firstInstallTime = b.firstInstallTime,
             typeIcons = typeIconsOf(types),
+            totalRules = totalRules,
+            enabledRules = enabledRules,
             types = types.entries.sortedByDescending { it.value }.map { it.key }
         )
     }
@@ -657,13 +670,17 @@ fun AppsPage(
      * 输入时整屏跟着重算，就是搜索发涩的来源。现在排序与状态判定只做一次，
      * 输入时只在已排好序的行上做一次纯过滤。
      */
-    val allRows = remember(apps, switchKey) {
-        apps.map { app ->
-            val wl = settings.isWhitelisted(app.pkg)
-            val usable = app.pkg !in com.sheepskip.app.engine.RuleEngine.NEVER_SCAN && !wl
+    val hitSummaries by com.sheepskip.app.data.AppState.ruleHits.collectAsStateWithLifecycle()
+    val allRows = remember(apps, switchKey, hitSummaries) {
+        apps.map { originalApp ->
+            val wl = settings.isWhitelisted(originalApp.pkg)
+            val usable = !wl
+            val checked = appSwitchOn(originalApp)
+            val triggers = hitSummaries.filter { it.pkg == originalApp.pkg }.sumOf { it.count }
+            val app = originalApp.copy(enabledRules = if (checked && !wl) originalApp.enabledRules else 0, triggerCount = triggers)
             AppRowUi(
                 app = app,
-                checked = appSwitchOn(app),
+                checked = checked,
                 whitelisted = wl,
                 interactive = usable,
                 hint = null
@@ -671,13 +688,13 @@ fun AppsPage(
         }
     }
     val sortOrder = AppSortOrder.valueOf(settings.appsSortOrder)
-    val hitSummaries by com.sheepskip.app.data.AppState.ruleHits.collectAsStateWithLifecycle()
     val recentSkips = remember(hitSummaries) { recentAdSkips(hitSummaries) }
     val showSystemApps = settings.appsShowSystem
     val showUserApps = settings.appsShowUser
-    val filteredRows = remember(allRows, query, showSystemApps, showUserApps) {
+    val showWhitelistApps = settings.appsShowWhitelist
+    val filteredRows = remember(allRows, query, showSystemApps, showUserApps, showWhitelistApps) {
         allRows.filter { row ->
-            (if (row.app.systemApp) showSystemApps else showUserApps) &&
+            (if (row.whitelisted) showWhitelistApps else if (row.app.systemApp) showSystemApps else showUserApps) &&
                 (query.isBlank() || row.app.name.contains(query, true) || row.app.pkg.contains(query, true))
         }
     }
@@ -718,7 +735,7 @@ fun AppsPage(
                 refreshing = true
                 refreshKey++
             },
-            modifier = Modifier.fillMaxSize().hazeSource(contentHaze).background(ls.background)
+            modifier = Modifier.fillMaxSize().compatHazeSource(contentHaze).background(ls.background)
         ) {
             LSGradientBackdrop(hazeState = backdropHaze)
             if (apps.isEmpty()) {
@@ -741,12 +758,7 @@ fun AppsPage(
 
                 // 页头随列表滚走
                 item {
-                    PageHeader("用于逐个控制启用哪些App。", insetTop = false, itemGap = LsSpace.listGap,
-                        trailing = {
-                            AppsFilterMenu(sortOrder, { settings.appsSortOrder = it.name },
-                                showSystemApps, { settings.appsShowSystem = it },
-                                showUserApps, { settings.appsShowUser = it })
-                        })
+                    PageHeader("点击应用可设置更多规则", insetTop = false, itemGap = LsSpace.listGap)
                 }
                 // 搜索控件始终在采样层外，列表只负责留出它的实测高度。
                 item(key = searchSlot) { Spacer(Modifier.height(searchHeight)) }
@@ -761,7 +773,8 @@ fun AppsPage(
                         sharedScope = sharedScope,
                         animScope = animScope,
                         onCheckedChange = { settings.setAppEnabled(app.pkg, it) },
-                        onClick = { onOpenDetail(app) }
+                        onClick = { onOpenDetail(app) },
+                        onWhitelistClick = { settings.setWhitelisted(app.pkg, false) }
                     )
                 }
             }
@@ -805,6 +818,13 @@ fun AppsPage(
                         settings.setAllAppsAndTypes(
                             targets.map { it.app.pkg }, SkipType.entries.map { t -> t.key }, false
                         )
+                    },
+                    trailing = {
+                        AppsFilterMenu(sortOrder, { settings.appsSortOrder = it.name },
+                            showSystemApps, { settings.appsShowSystem = it },
+                            showUserApps, { settings.appsShowUser = it },
+                            showWhitelistApps, { settings.appsShowWhitelist = it },
+                            buttonSize = 48.dp)
                     }
                 )
             }
@@ -827,7 +847,8 @@ private fun AppRow(
     animScope: androidx.compose.animation.AnimatedVisibilityScope? = null,
     companionSelection: Boolean = false,
     onCheckedChange: ((Boolean) -> Unit)? = null,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onWhitelistClick: (() -> Unit)? = null
 ) {
     val c = ls
     val ctx = LocalContext.current
@@ -859,11 +880,11 @@ private fun AppRow(
      * 现在改成：有类型标记就显示类型标记（信息量最大），没有就显示提示语，
      * 再没有才显示包名。一行一段，长度稳定。
      */
-    val summaryText = remember(app.pkg, app.typeIcons, hint, whitelisted, companionSelection) {
+    val summaryText = remember(app.pkg, app.typeIcons, app.enabledRules, app.totalRules, hint, whitelisted, companionSelection) {
         when {
             companionSelection -> app.pkg
             whitelisted -> "引擎不介入这个应用"
-            app.typeIcons.isNotEmpty() -> app.typeIcons.joinToString("   ") { it.first }
+            app.totalRules > 0 -> "${app.enabledRules}/${app.totalRules}"
             hint != null -> hint
             else -> app.pkg
         }
@@ -897,13 +918,20 @@ private fun AppRow(
             .clearAndSetSemantics {
                 contentDescription = app.name
                 stateDescription = when {
-                    whitelisted -> "白名单，引擎不介入"
+                    whitelisted -> "已白名单，点击移出白名单"
                     checked -> "已开启"
                     else -> "未开启"
                 }
-                onClick(label = if (companionSelection) "切换应用选择" else "打开详情", action = { onClick(); true })
+                onClick(label = when {
+                    companionSelection -> "切换应用选择"
+                    whitelisted && onWhitelistClick != null -> "移出白名单"
+                    else -> "打开详情"
+                }, action = {
+                    if (whitelisted && onWhitelistClick != null) onWhitelistClick() else onClick()
+                    true
+                })
             }
-            .clickable { onClick() }
+            .clickable { if (whitelisted && onWhitelistClick != null) onWhitelistClick() else onClick() }
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -944,7 +972,18 @@ private fun AppRow(
                 maxLines = 1
             )
             Spacer(Modifier.height(2.dp))
-            Text(summaryText, fontSize = 11.sp, color = tertiaryColor, maxLines = 1)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                app.types.take(3).forEach { type ->
+                    Icon(typeVector(type), contentDescription = null, tint = tertiaryColor, modifier = Modifier.size(12.dp))
+                    Spacer(Modifier.width(2.dp))
+                }
+                Text(summaryText, fontSize = 11.sp, color = tertiaryColor, maxLines = 1)
+            }
+        }
+        if (app.triggerCount > 0) {
+            Icon(Icons.Filled.Bolt, contentDescription = "触发 ${app.triggerCount} 次", tint = c.textSecondary, modifier = Modifier.size(15.dp))
+            Text("${app.triggerCount}", fontSize = 11.sp, color = c.textSecondary)
+            Spacer(Modifier.width(6.dp))
         }
         Spacer(Modifier.width(8.dp))
         if (onCheckedChange != null && interactive && !whitelisted) {
@@ -1026,7 +1065,7 @@ internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: 
                 if (ordinaryMode) {
                     LSCard {
                         val canChange = !saving && (runtime.available || settings.scopedServiceEnabled)
-                        SettingRow(title = "启用局部关闭", subtitle = runtime.message,
+                        SettingRow(title = "启用局部关闭",
                             modifier = if (canChange) Modifier else Modifier.then(Modifier.background(c.card)).graphicsLayer { alpha = 0.5f },
                             trailing = {
                                 LSSwitch(checked = settings.scopedServiceEnabled,
@@ -1041,20 +1080,26 @@ internal fun CompanionScopePage(settings: Settings, isCurrent: Boolean, onBack: 
                                         }
                                     })
                             })
-                        Text("需要实际 WSS 授权，以及可用的 ADB / Shizuku / Root 特权前台监听。无轮询；启用后以静默常驻通知保持恢复连接。",
+                        Text("需要WSS授权以及可用的ADB/Shizuku/Root授权以监听目标应用的运行状态，启用后静默常驻通知栏，以便恢复服务。",
                             fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary)
+                        if (settings.scopedServiceEnabled && !runtime.available) {
+                            Spacer(Modifier.height(LsSpace.groupAfter))
+                            Text("当前未生效：${runtime.message}", fontSize = 12.sp, lineHeight = 18.sp,
+                                color = MaterialTheme.colorScheme.error)
+                        }
                     }
                     Spacer(Modifier.height(LsSpace.card))
                 }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    SectionHeader("应用范围", modifier = Modifier.weight(1f))
-                    AppsFilterMenu(order, { settings.setScopeSortOrder(true, it.name) },
-                        showSystem, { settings.setScopeShowsSystem(true, it) },
-                        showUser, { settings.setScopeShowsUser(true, it) })
-                }
+                SectionHeader("要关闭的应用")
                 Spacer(Modifier.height(LsSpace.groupAfter))
                 AppSearchArea(query, { query = it }, rows.size, rows.count { it.pkg in paused }, 0, {}, {},
-                    countText = "${rows.size} 个应用 · 已选择 ${paused.size} 个 · 点击切换")
+                    countText = "${rows.size} 个应用 · 已选择 ${paused.size} 个 · 点击切换",
+                    trailing = {
+                        AppsFilterMenu(order, { settings.setScopeSortOrder(true, it.name) },
+                            showSystem, { settings.setScopeShowsSystem(true, it) },
+                            showUser, { settings.setScopeShowsUser(true, it) },
+                            showWhitelistApps = true, onWhitelistChange = {}, buttonSize = 48.dp)
+                    })
                 if (error != null) Text(error!!, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
             }
             if (bases.isEmpty()) item { Box(Modifier.fillMaxWidth().padding(LsSpace.groupBefore), contentAlignment = Alignment.Center) {
@@ -1087,6 +1132,21 @@ private fun typeIconsOf(types: Map<String, Int>): List<Pair<String, Boolean>> {
         .map { it.icon to true }
 }
 
+private fun typeVector(type: String): ImageVector = when (SkipType.of(type)) {
+    SkipType.SPLASH -> Icons.Outlined.PlayArrow
+    SkipType.TEEN -> Icons.Outlined.Park
+    SkipType.UPDATE -> Icons.Outlined.SystemUpdate
+    SkipType.REVIEW -> Icons.Outlined.StarBorder
+    SkipType.NOTIFY -> Icons.Outlined.NotificationsNone
+    SkipType.LOCATION -> Icons.Outlined.LocationOn
+    SkipType.PERMISSION -> Icons.Outlined.Lock
+    SkipType.LOCAL_AD -> Icons.AutoMirrored.Outlined.ViewList
+    SkipType.FULL_AD -> Icons.Outlined.Fullscreen
+    SkipType.SEGMENT_AD -> Icons.Outlined.ViewCarousel
+    SkipType.FEATURE -> Icons.Outlined.Tune
+    else -> Icons.Outlined.MoreHoriz
+}
+
 /**
  * 把 Drawable 一次性画成 [ImageBitmap]。
  * 在 IO 线程调用, 结果随 AppEntry 一起缓存 —— 列表滚动时不再重复解码图标。
@@ -1115,15 +1175,18 @@ private fun AppsFilterMenu(
     showSystemApps: Boolean,
     onSystemChange: (Boolean) -> Unit,
     showUserApps: Boolean,
-    onUserChange: (Boolean) -> Unit
+    onUserChange: (Boolean) -> Unit,
+    showWhitelistApps: Boolean,
+    onWhitelistChange: (Boolean) -> Unit,
+    buttonSize: androidx.compose.ui.unit.Dp = 36.dp
 ) {
     val c = ls
     var expanded by remember { mutableStateOf(false) }
     Box {
-        IconButton(onClick = { expanded = true }, modifier = Modifier.size(40.dp)
+        IconButton(onClick = { expanded = true }, modifier = Modifier.size(buttonSize)
             .clip(RoundedCornerShape(50)).background(c.card).lsEdge(RoundedCornerShape(50))) {
             Icon(Icons.Filled.FilterList, contentDescription = "筛选与排序", tint = c.textPrimary,
-                modifier = Modifier.size(22.dp))
+                modifier = Modifier.size(19.dp))
         }
         LsDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             Text("排序", fontSize = 12.sp, color = c.textSecondary,
@@ -1143,6 +1206,10 @@ private fun AppsFilterMenu(
                 trailingIcon = { Checkbox(checked = showUserApps, onCheckedChange = null,
                     colors = CheckboxDefaults.colors(checkedColor = c.accentText, checkmarkColor = c.card)) },
                 onClick = { onUserChange(!showUserApps) })
+            DropdownMenuItem(text = { Text("已白名单", color = c.textPrimary) },
+                trailingIcon = { Checkbox(checked = showWhitelistApps, onCheckedChange = null,
+                    colors = CheckboxDefaults.colors(checkedColor = c.accentText, checkmarkColor = c.card)) },
+                onClick = { onWhitelistChange(!showWhitelistApps) })
         }
     }
 }
@@ -1156,7 +1223,9 @@ private fun AppSearchArea(
     whitelistCount: Int,
     onAllOn: () -> Unit,
     onAllOff: () -> Unit,
-    countText: String? = null
+    countText: String? = null,
+    modifier: Modifier = Modifier,
+    trailing: (@Composable () -> Unit)? = null
 ) {
     val c = com.sheepskip.app.ui.theme.ls
     /*
@@ -1171,13 +1240,14 @@ private fun AppSearchArea(
      */
     val focus = remember { androidx.compose.ui.focus.FocusRequester() }
     val kb = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
-    Column {
-        // 搜索框（C17 胶囊：白底 + 全圆角 + 左侧放大镜，高 46dp）
+    Column(modifier) {
+        // 只按搜索行居中，不把下面的计数算进按钮高度；左右由外层页面统一留白。
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(LsSpace.listGap)) {
         Box(
             Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 4.dp)
-                .height(46.dp)
+                .weight(1f)
+                .height(48.dp)
                 .clip(RoundedCornerShape(50))
                 .background(c.card)
                 .lsEdge(RoundedCornerShape(50))
@@ -1233,8 +1303,10 @@ private fun AppSearchArea(
                 }
             }
         }
+        trailing?.invoke()
+        }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(LsSpace.listGap))
 
         /*
          * 只留一行计数（2026-11-20 用户要求「保持简洁」）：

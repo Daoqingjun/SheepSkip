@@ -47,7 +47,7 @@ internal class StructuredRunLog(
             "elapsedMs", "delayMs", "queueDelayMs", "windowCostMs", "rootCostMs",
             "snapshotCostMs", "postWindowCostMs", "finalRootCostMs", "intervalMs",
             "timeoutMs", "remainingMs", "sinceMs", "focusProtocol",
-            "x", "y", "left", "top", "right", "bottom", "width", "height",
+            "x", "y", "left", "top", "right", "bottom", "width", "height", "visibleArea", "fullArea",
         )
         private val booleanFields = setOf(
             "enabled", "allowed", "matched", "success", "handled", "consumed", "valid",

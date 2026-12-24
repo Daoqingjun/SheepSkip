@@ -20,6 +20,10 @@ interface RuleQueryNodes<N : Any> {
     suspend fun match(rule: ResolvedRule, node: N): N?
 
     suspend fun perform(rule: ResolvedRule, node: N): ActionResult
+
+    /** Host opt-in for local snapshot alternatives only; native subscriptions stay unchanged. */
+    fun alternativesKey(rule: ResolvedRule): String? = null
+    fun alternativesRank(rule: ResolvedRule): Long = 0L
 }
 
 /** Shared production rule traversal, also used by simulated nodes. */
@@ -51,7 +55,19 @@ suspend fun <N : Any> queryRules(
     }
     var sourceNode = source
     var sourceUsed = false
-    for (rule in activity.priorityRules) {
+    // Reorder only the slots occupied by one local family. Other rules retain native order.
+    val ordered = activity.priorityRules.toMutableList()
+    val families = ordered.withIndex().filter { nodes.alternativesKey(it.value) != null }
+        .groupBy { nodes.alternativesKey(it.value)!! }
+    for (family in families.values) {
+        val newest = family.asReversed().sortedByDescending { nodes.alternativesRank(it.value) }
+        family.forEachIndexed { index, slot -> ordered[slot.index] = newest[index].value }
+    }
+    val claimed = hashSetOf<String>()
+    for (rule in ordered) {
+        val family = nodes.alternativesKey(rule)
+        // Pending, incomplete or matched is not a complete miss. Never bypass it with an older tap.
+        if (family != null && !claimed.add(family)) continue
         work.selectRule(rule)
         if (!isCurrent()) {
             work.trace(MatchStage.Rule, "query_context_changed", rule)
@@ -108,6 +124,7 @@ suspend fun <N : Any> queryRules(
         if (target == null) {
             work.trace(MatchStage.Selector, "not_matched", rule)
             observed?.invoke(rule, "not_matched", false, null)
+            if (family != null) claimed.remove(family)
             continue
         }
         work.trace(MatchStage.Selector, "matched", rule)

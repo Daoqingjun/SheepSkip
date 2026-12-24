@@ -558,7 +558,15 @@ class Store(private val context: Context) {
         publishLocalRules()
     }
 
-    /** 按包名和 ID 追加或替换一条 USER 规则，不依赖调用方持有的列表快照。 */
+    /** 只改变本条授权，不解除白名单、应用暂停或类别关闭。 */
+    internal fun setCustomRuleEnabled(original: Rule, enabled: Boolean) = synchronized(localRulesLock) {
+        val rule = GkdRuleDocument.currentCustom(validatedLocal().models, original)
+        require(rule.pkg.isNotBlank())
+        val settings = Settings(context)
+        settings.setRuleDisabled(rule.pkg, rule.id, !enabled)
+        check(settings.isRuleDisabled(rule.pkg, rule.id) == !enabled) { "规则开关保存失败，请重试" }
+    }
+
     internal fun changeCustomRule(original: Rule, edit: GkdRuleDocument.CustomEdit?) = synchronized(localRulesLock) {
         val root = readNativeRuleDocument()
         val next = GkdRuleDocument.changeCustom(root, original, edit)
@@ -594,6 +602,19 @@ class Store(private val context: Context) {
         val repo = (context.applicationContext as? com.sheepskip.app.SkipApp)?.repo
         settings.enableConfirmedRule(saved,
             repo?.gkdByApp?.get(rule.pkg).orEmpty() + repo?.auxByApp?.get(rule.pkg).orEmpty() + old)
+    }
+
+    internal fun saveSnapshotRule(rule: Rule, mode: GkdRuleDocument.SnapshotSaveMode = GkdRuleDocument.SnapshotSaveMode.CHECK,
+        expected: List<Rule>? = null): Rule {
+        val saved = synchronized(localRulesLock) {
+            val root = readNativeRuleDocument()
+            val result = GkdRuleDocument.saveSnapshot(root, rule, mode, expected)
+            writeLocalRuleDocument(JSONObject(result.document.toString()))
+            enableNewConfirmedRule(root, result.document, result.rule)
+            result.rule
+        }
+        (context.applicationContext as? com.sheepskip.app.SkipApp)?.repo?.reloadLocal()
+        return saved
     }
 
     /** Append just the confirmed candidate; never rewrite a stale whole learned-rule list. */

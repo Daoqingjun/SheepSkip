@@ -11,7 +11,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SettingsSwitchTest {
-    @Test fun douyinPromotionDefaultsEnableOnlyTheTwoMainSubscriptionGroups() {
+    @Test fun biliMiddleAdRemainsOffEvenWithOldOptInAndRefreshedSubscription() {
+        val pkg = "tv.danmaku.bili"
+        val source = "aux:seed-557"
+        val raw = java.io.File("src/main/assets/auxiliary/557.json5").readText()
+        val loaded = com.sheepskip.app.engine.GkdNativeLoader.load(raw, source)
+        val target = loaded.byApp.getValue(pkg).filter { it.groupKey == 14 }
+        assertEquals(listOf(0, 1), target.map { it.key })
+        assertTrue(target.all { it.defaultEnabled == false && it.groupName == "局部广告-视频播放页中间的广告" })
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF)
+        settings.setAppEnabled(pkg, true)
+        settings.setTypeEnabledFromAppDetail(pkg, SkipType.LOCAL_AD.key, true)
+        settings.setAuxGroupEnabled(pkg, source, target.first().groupName, true)
+        val before = prefs.all
+        assertTrue(target.none { settings.isRuleGroupEnabled(pkg, it) })
+        val refreshed = com.sheepskip.app.engine.GkdNativeLoader.load("""{id:557,name:'test',version:${loaded.subscription.version + 1},
+            apps:[{id:'$pkg',groups:[{key:14,name:'局部广告-改名',enable:true,rules:['[text="new"]']}]}]}""", source)
+        val updated = refreshed.byApp.getValue(pkg).single()
+        assertTrue(updated.isHiddenBiliMiddleAd)
+        assertFalse(Settings(prefs, SELF).isRuleConfiguredEnabled(updated))
+        assertTrue(target.all { it.isHiddenBiliMiddleAd })
+        val first = target.first()
+        val unrelated = listOf(first.copy(pkg = "other.app"), first.copy(groupKey = 15),
+            first.copy(nativeSourceKey = null), first.copy(nativeSourceKey = "aux:custom"),
+            first.copy(nativeSubscriptionId = 667L))
+        assertTrue(unrelated.none { it.isHiddenBiliMiddleAd })
+        assertTrue(settings.isRuleGroupEnabled(pkg, first.copy(groupKey = 15)))
+        assertEquals(before, prefs.all)
+    }
+
+    @Test fun douyinPromotionDefaultsOffUntilExplicitlyEnabled() {
         val loaded = com.sheepskip.app.engine.GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
         for ((pkg, key) in mapOf("com.ss.android.ugc.aweme" to 24, "com.ss.android.ugc.aweme.lite" to 13)) {
             val prefs = preferences()
@@ -19,9 +49,25 @@ class SettingsSwitchTest {
                 hasGlobalSplash = { false }, hasGlobalSplashCandidate = { false })
             val rules = loaded.byApp.getValue(pkg)
             val promotion = rules.single { it.groupKey == key }
-            assertTrue(settings.isAppEnabled(pkg))
-            assertTrue(settings.isTypeEnabled(pkg, SkipType.FEATURE.key))
+            val before = prefs.all
+            assertFalse(settings.isAppEnabled(pkg))
+            assertFalse(settings.isTypeEnabled(pkg, SkipType.FEATURE.key))
+            assertFalse(settings.isRuleGroupEnabled(pkg, promotion))
+            assertFalse(Settings(prefs, SELF).isRuleGroupEnabled(pkg, promotion))
+            assertEquals(before, prefs.all)
+            val defaultCatalog = com.sheepskip.app.engine.GkdExecutionCatalog(listOf(loaded.subscription),
+                loaded.byApp.values.flatten() + loaded.global, li.gkd.app.rule.RuleRuntime(now = { 10_000L }),
+                { null }, settings::isRuleGroupEnabled)
+            assertTrue(defaultCatalog.summary(pkg).appIdToRules[pkg].orEmpty()
+                .none { defaultCatalog.identities.getValue(it).skipType == SkipType.FEATURE.key })
+            settings.setAppEnabled(pkg, true)
+            assertFalse(settings.isRuleGroupEnabled(pkg, promotion))
+            assertFalse(settings.isRuleGroupEnabled(pkg, promotion.copy(nativeSubscriptionId = 666L)))
+            assertFalse(settings.isRuleGroupEnabled(pkg, promotion.copy(nativeSourceKey = "aux:test")))
+            assertFalse(settings.isRuleGroupEnabled(pkg, promotion.copy(defaultEnabled = false)))
+            settings.setGroupEnabled(pkg, promotion.groupName, true)
             assertTrue(settings.isRuleGroupEnabled(pkg, promotion))
+            assertTrue(Settings(prefs, SELF).isRuleGroupEnabled(pkg, promotion))
             val catalog = com.sheepskip.app.engine.GkdExecutionCatalog(listOf(loaded.subscription),
                 loaded.byApp.values.flatten() + loaded.global, li.gkd.app.rule.RuleRuntime(now = { 10_000L }),
                 { null }, settings::isRuleGroupEnabled)
@@ -34,9 +80,6 @@ class SettingsSwitchTest {
             assertEquals("swipe", action)
             assertTrue(rules.filter { it.skipType == SkipType.FEATURE.key && it.groupKey != key }
                 .none { settings.isRuleGroupEnabled(pkg, it) })
-            assertFalse(settings.isRuleGroupEnabled(pkg, promotion.copy(nativeSubscriptionId = 666L)))
-            assertFalse(settings.isRuleGroupEnabled(pkg, promotion.copy(nativeSourceKey = "aux:test")))
-            assertFalse(settings.isRuleGroupEnabled(pkg, promotion.copy(defaultEnabled = false)))
             assertFalse(settings.isGlobalSplashEnabled(pkg))
             settings.setGroupEnabled(pkg, promotion.groupName, false)
             assertFalse(settings.isRuleGroupEnabled(pkg, promotion))
@@ -150,6 +193,53 @@ class SettingsSwitchTest {
         assertFalse(settings.isRuleConfiguredEnabled(models[1]))
         assertTrue(settings.isRuleConfiguredEnabled(models[0]))
     }
+    @Test fun snapshotOverwriteKeepsDisabledIdentityAndLinksBothArchives() {
+        val settings = Settings(preferences(), SELF)
+        val pkg = "app.test"
+        val candidate = LearnCandidate(pkg, "Demo", "$pkg.Home", "关闭", null, null, null,
+            "android.widget.Button", intArrayOf(1,2,3,4), null, 0, 5000, strategy = LearnStrategy.TEXT,
+            skipType = "segment_ad", step = 1, batch = 4000)
+        val doc = com.sheepskip.app.engine.GkdRuleDocument
+        val factory = com.sheepskip.app.engine.LearnedRuleFactory
+        fun sample(at: Long) = doc.load(doc.fromModels(listOf(factory.fromSnapshot(candidate, at)))).models.single()
+        val first = doc.saveSnapshot(doc.empty(), sample(5000), now = 100)
+        settings.enableConfirmedRule(first.rule, emptyList())
+        settings.setRuleDisabled(pkg, first.rule.id, true)
+        val next = doc.saveSnapshot(first.document, sample(6000), com.sheepskip.app.engine.GkdRuleDocument.SnapshotSaveMode.REPLACE, listOf(first.rule), now = 200)
+        assertEquals(first.rule.id, next.rule.id)
+        assertTrue(settings.isRuleDisabled(pkg, next.rule.id))
+        val old = LearningSnapshotStore.Entry(5000, pkg, 10, true)
+        val newer = LearningSnapshotStore.Entry(6000, pkg, 10, true)
+        assertEquals(LearningStatus.SAVED, old.status(settings, listOf(next.rule)))
+        assertEquals(LearningStatus.SAVED, newer.status(settings, listOf(next.rule)))
+        settings.setRuleDisabled(pkg, next.rule.id, false)
+        assertEquals(LearningStatus.ACTIVE, old.status(settings, listOf(next.rule)))
+        assertEquals(LearningStatus.ACTIVE, newer.status(settings, listOf(next.rule)))
+    }
+
+    @Test fun singleCustomSwitchSurvivesReopenWithoutChangingParentsOrSiblings() {
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF)
+        val pkg = "app.test"
+        val rule = com.sheepskip.app.engine.GkdRuleDocument.quickPopupRule(pkg, "App", "提示", "关闭", 1L)
+        val sibling = rule.copy(id="sibling")
+        settings.enableConfirmedRule(rule, emptyList())
+        settings.setRuleDisabled(pkg, sibling.id, true)
+        settings.setRuleDisabled(pkg, rule.id, true)
+        val reopened = Settings(prefs, SELF)
+        assertFalse(reopened.isRuleConfiguredEnabled(rule))
+        assertTrue(reopened.isAppEnabled(pkg))
+        reopened.setRuleDisabled(pkg, rule.id, false)
+        assertTrue(reopened.isRuleConfiguredEnabled(rule))
+        assertFalse(reopened.isRuleConfiguredEnabled(sibling))
+        reopened.setTypeEnabled(pkg, rule.skipType, false)
+        reopened.setAppEnabled(pkg, false)
+        reopened.setRuleDisabled(pkg, rule.id, true)
+        reopened.setRuleDisabled(pkg, rule.id, false)
+        assertFalse(reopened.isAppEnabled(pkg))
+        assertFalse(reopened.isRuleConfiguredEnabled(rule))
+    }
+
     @Test fun newConfirmedRuleEnablesCategoryAndApplicationWithoutRevivingSiblings() {
         val prefs = preferences()
         val settings = Settings(prefs, SELF)
@@ -438,6 +528,25 @@ class SettingsSwitchTest {
         assertTrue(settings.setScopedServiceEnabled(true))
         assertTrue(settings.setScopedServiceEnabled(false))
         assertTrue(settings.serviceScopeApps().isEmpty())
+    }
+
+    @Test fun scopeStopsOrdinaryMatchingButDoesNotChangeAppSwitchOrAutomation() {
+        val prefs = preferences()
+        val s = Settings(prefs, SELF)
+        val before = s.isAppEnabled(APP)
+        s.setServiceScopeApp(APP, true)
+        assertFalse(s.blocksScopedMatch(APP))
+        s.setScopedServiceEnabled(true)
+        assertTrue(s.blocksScopedMatch(APP))
+        assertFalse(s.blocksScopedMatch(OTHER))
+        assertEquals(before, s.isAppEnabled(APP))
+        prefs.edit().putBoolean("automation_mode", true).commit()
+        assertFalse(s.blocksScopedMatch(APP))
+        assertTrue(APP in s.companionPausedApps())
+        prefs.edit().putBoolean("automation_mode", false).commit()
+        assertTrue(s.blocksScopedMatch(APP))
+        s.setServiceScopeApp(APP, false)
+        assertFalse(s.blocksScopedMatch(APP))
     }
 
     @Test fun scopeFiltersInheritLegacyPreferencesAndThenStayShared() {
@@ -1645,6 +1754,65 @@ class SettingsSwitchTest {
         assertEquals(false, settings.appEnabledOverride(APP))
         assertEquals(setOf(APP), settings.textFallbackExcluded())
         assertEquals(setOf(APP), settings.brandAdaptOffSet())
+    }
+
+    @Test fun formerHardExcludedPackagesUseExistingPreferencesInsteadOfAFixedBlock() {
+        for (pkg in listOf("com.oplus.safecenter", "com.coloros.securityguard", "com.android.permissioncontroller")) {
+            val prefs = preferences()
+            val settings = Settings(prefs, SELF, hasDedicatedSplash = { false }, hasGlobalSplash = { false },
+                hasGlobalSplashCandidate = { true })
+            val before = prefs.all
+            assertFalse(settings.isAppSwitchOn(pkg))
+            assertFalse(settings.isGlobalSplashEnabled(pkg))
+            assertEquals(before, prefs.all)
+            settings.setTypeEnabled(pkg, SkipType.FEATURE.key, true)
+            assertTrue(pkg, settings.isAppSwitchOn(pkg))
+            assertFalse("专属类别不能带开全局兜底", settings.isGlobalSplashEnabled(pkg))
+            settings.setGlobalSplashEnabledFromAppDetail(pkg, true)
+            assertTrue(settings.isGlobalSplashEnabled(pkg))
+            settings.setGlobalSplashEnabledFromAppDetail(pkg, false)
+            assertFalse(settings.isGlobalSplashEnabled(pkg))
+            assertTrue(settings.isAppSwitchOn(pkg))
+            settings.setWhitelisted(pkg, true)
+            assertFalse(settings.isAppSwitchOn(pkg))
+            assertFalse(settings.isGlobalSplashEnabled(pkg))
+        }
+    }
+
+    @Test fun oplusInstallerRulesRemainOptInAndRespectManualWhitelistAndOptOuts() {
+        // OnePlus, OPPO and realme share this package; no manufacturer-specific preference rewrite.
+        val pkg = "com.oplus.appdetail"
+        val loaded = com.sheepskip.app.engine.GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
+        val rules = loaded.byApp.getValue(pkg)
+        assertEquals(setOf(1, 2), rules.map { it.groupKey }.toSet())
+        assertTrue(rules.all { it.skipType == SkipType.FEATURE.key })
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF, hasDedicatedSplash = { false }, hasGlobalSplash = { false })
+        val before = prefs.all
+        assertFalse(settings.isWhitelisted(pkg))
+        assertFalse(settings.isAppSwitchOn(pkg))
+        assertTrue(rules.none { settings.isRuleGroupEnabled(pkg, it) })
+        assertEquals(before, prefs.all)
+        settings.setTypeEnabled(pkg, SkipType.FEATURE.key, true)
+        assertTrue(settings.isAppSwitchOn(pkg))
+        assertTrue(rules.all { settings.isRuleGroupEnabled(pkg, it) })
+        val group = rules.first { it.groupKey == 2 }.groupName
+        settings.setGroupEnabled(pkg, group, false)
+        assertTrue(rules.filter { it.groupKey == 2 }.none { settings.isRuleGroupEnabled(pkg, it) })
+        assertTrue(rules.filter { it.groupKey == 1 }.all { settings.isRuleGroupEnabled(pkg, it) })
+        settings.setWhitelisted(pkg, true)
+        assertTrue(settings.isWhitelisted(pkg))
+        assertFalse(settings.isAppSwitchOn(pkg))
+        assertTrue(rules.none { settings.isRuleGroupEnabled(pkg, it) })
+        val reloaded = Settings(prefs, SELF, hasDedicatedSplash = { false }, hasGlobalSplash = { false })
+        assertTrue(reloaded.isWhitelisted(pkg))
+        reloaded.setWhitelisted(pkg, false)
+        assertTrue(reloaded.isAppSwitchOn(pkg))
+        assertTrue(rules.filter { it.groupKey == 2 }.none { reloaded.isRuleGroupEnabled(pkg, it) })
+        reloaded.setAppEnabled(pkg, false)
+        assertFalse(reloaded.isAppSwitchOn(pkg))
+        assertTrue(rules.none { reloaded.isRuleGroupEnabled(pkg, it) })
+        assertTrue(loaded.byApp.getValue("com.android.packageinstaller").all { it.pkg != pkg })
     }
 
     @Test fun defaultSystemWhitelistIsDerivedReadOnlyAndCanBeRemovedAcrossSettingsAndReload() {

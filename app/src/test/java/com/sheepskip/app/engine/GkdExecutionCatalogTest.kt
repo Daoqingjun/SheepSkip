@@ -18,6 +18,62 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GkdExecutionCatalogTest {
+    @Test fun snapshotAlternativesAreNewestFirstAndOnlyACompleteMissFallsBack() = runBlocking {
+        for (outcome in listOf("hit", "miss", "incomplete", "failed", "delay", "cooldown")) {
+            val runtime = RuleRuntime(now = { 10_000L })
+            fun item(at: Long) = GkdRuleDocument.load(GkdRuleDocument.fromModels(listOf(Rule(
+                "learned:app.test:snapshot:$at", RuleSource.LEARNED, RuleCategory.SPLASH,
+                "app.test", "[vid=\"close\"]", activityIds = listOf("app.test.Main"),
+                note = "开屏广告·自建", nativeActionCdMs = 0L)))).models.single()
+            val first = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(), item(10), now = 100)
+            val second = GkdRuleDocument.saveSnapshot(first.document, item(20),
+                GkdRuleDocument.SnapshotSaveMode.KEEP_BOTH, now = 200)
+            val configured = when (outcome) {
+                "cooldown" -> GkdRuleDocument.changeCustom(second.document, second.rule,
+                    GkdRuleDocument.customEdit(second.rule).copy(actionCd = "2000"))
+                "delay" -> GkdRuleDocument.changeCustom(second.document, second.rule,
+                    GkdRuleDocument.customEdit(second.rule).copy(delay = "500"))
+                else -> second.document
+            }
+            val document = GkdRuleDocument.load(configured)
+            val graph = GkdExecutionCatalog(emptyList<Any>(), emptyList(), runtime, { null }, { _, _ -> true },
+                nativeDocuments = listOf(document))
+            val snapshot = ForegroundRuleSnapshot(TopActivity("app.test", "app.test.Main"), false, graph.summary("app.test"))
+            val matched = arrayListOf<String>()
+            val actions = arrayListOf<String>()
+            val latest = snapshot.currentRules.single { graph.identities[it]!!.id == second.rule.id }
+            if (outcome == "cooldown") latest.trigger()
+            val nodes = object : RuleQueryNodes<Int> {
+                override fun alternativesKey(rule: ResolvedRule) = graph.snapshotAlternative(rule)
+                override fun alternativesRank(rule: ResolvedRule) = graph.identities[rule]!!.creationTime ?: 0L
+                override suspend fun root() = 1
+                override fun appId(node: Int) = "app.test"
+                override suspend fun refresh(node: Int) = node
+                override suspend fun match(rule: ResolvedRule, node: Int): Int? {
+                    val id = graph.identities[rule]!!.id
+                    matched += id
+                    if (id == second.rule.id && outcome == "miss") return null
+                    if (id == second.rule.id && outcome == "incomplete")
+                        throw li.gkd.app.matching.query.MatchQueryIncomplete(li.gkd.app.matching.query.MatchQueryIncompleteReason.ChildLimit)
+                    return node
+                }
+                override suspend fun perform(rule: ResolvedRule, node: Int): ActionResult {
+                    actions += graph.identities[rule]!!.id
+                    return ActionResult("clickNode", outcome != "failed")
+                }
+            }
+            queryRules(MatchWork(1, MatchTimingPolicy(), MatchDiagnostics()) { true }, snapshot, nodes,
+                null, false, { true }, { _, _, _ -> }, {}, { _, _, _ -> })
+            assertEquals(outcome, if (outcome == "miss") listOf(second.rule.id, first.rule.id)
+                else if (outcome == "cooldown") emptyList<String>() else listOf(second.rule.id), matched)
+            assertEquals(outcome, when (outcome) {
+                "incomplete", "delay", "cooldown" -> emptyList<String>()
+                "miss" -> listOf(first.rule.id)
+                else -> listOf(second.rule.id)
+            }, actions)
+        }
+    }
+
     @Test fun danmuUsesOneActionPerAppWithoutChangingDedicatedSplash() {
         val pkg = "tv.danmaku.bili"
         val raw = File("src/main/assets/gkd.json5").readText()

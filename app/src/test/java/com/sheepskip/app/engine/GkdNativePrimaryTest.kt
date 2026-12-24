@@ -79,6 +79,113 @@ class GkdNativePrimaryTest {
         assertTrue(runQuery("{actionDelay:800,matches:'[text=\"ad\"]'}", hit = true).isEmpty())
     }
 
+    private fun articleMenuQuery(menuKey: Int? = 20, previousKey: Int? = 0,
+        source: Int? = 2, rootAvailable: Boolean = true, rootPackage: String = "com.tencent.mm",
+        result: Boolean = true, optIn: Boolean = true, incompleteMenu: Boolean = false,
+        current: Boolean = true, forced: Boolean = false, followUpProps: String = "",
+        seedMenu: Boolean = false): List<Int> = runBlocking {
+        val loaded = GkdNativeLoader.load("""{id:667,name:'test',version:1,apps:[{id:'com.tencent.mm',groups:[
+            {key:35,name:'分段广告-公众号文章广告',actionCd:1000,rules:[
+                {key:0,action:'clickCenter',matches:'[id="feedbackTagContainer"]',
+                    excludeMatches:'[text="不感兴趣"]'},
+                {key:20,preKeys:[0],${followUpProps}matches:'[text="关闭此广告"]'},
+                {key:25,preKeys:[0],matches:'[text="不感兴趣"]'},
+                {key:50,preKeys:[25],matches:'[text="与我无关"]'}]}]}]}""")
+        var clock = 10_000L
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten(),
+            RuleRuntime(now = { clock }), { null }, { _, _ -> true })
+        val snapshot = ForegroundRuleSnapshot(TopActivity("com.tencent.mm"), false,
+            graph.summary("com.tencent.mm"))
+        if (seedMenu) snapshot.currentRules.single { it.key == 20 }.trigger()
+        previousKey?.let { key -> snapshot.currentRules.single { it.key == key }.trigger() }
+        clock += 1500 // Entry is eligible again while its menu remains visible.
+        val actions = arrayListOf<Int>()
+        val queryScopes = arrayListOf<Int>()
+        val counts = snapshot.currentRules.associateWith { (it.executionIdentity as RuleExecutionState).actionCount.value }
+        val nodes = object : RuleQueryNodes<Int> {
+            override suspend fun root(): Int? = if (rootAvailable) 1 else null
+            override fun appId(node: Int) = if (node == 1) rootPackage else "com.tencent.mm"
+            override suspend fun refresh(node: Int) = node
+            override suspend fun match(rule: ResolvedRule, node: Int): Int? {
+                queryScopes.add(node)
+                if (incompleteMenu && rule.key == menuKey)
+                    throw MatchQueryIncomplete(MatchQueryIncompleteReason.ChildUnavailable)
+                return when (rule.key) {
+                    0 -> if (node == 1 && menuKey == 25) null else 2
+                    menuKey -> if (node == 1) 3 else null // Menu is a sibling of the event subtree.
+                    else -> null
+                }
+            }
+            override suspend fun perform(rule: ResolvedRule, node: Int): ActionResult {
+                actions.add(checkNotNull(rule.key))
+                return ActionResult("clickCenter", result)
+            }
+        }
+        queryGkdWithSupplements(MatchWork(1, MatchTimingPolicy(), MatchDiagnostics()) { true },
+            graph.tier(snapshot, false), graph.tier(snapshot, true), nodes, source,
+            { current }, { _, _, _ -> }, {}, { rule, _, _ -> rule.trigger() }, forced = forced,
+            isArticleRule = { rule -> optIn && graph.identities[rule]?.let {
+                InAppAdActionSafety.flow(it) == InAppAdActionSafety.Flow.ARTICLE
+            } == true })
+        if (optIn) assertTrue(queryScopes.all { it == 1 })
+        for ((rule, count) in counts) {
+            assertEquals(count + if (result) actions.count { it == rule.key } else 0,                 (rule.executionIdentity as RuleExecutionState).actionCount.value)
+        }
+        actions
+    }
+
+    @Test fun articleMenuOutsideEventSubtreeWinsOverRepeatedEntry() {
+        assertEquals(listOf(20), articleMenuQuery())
+        assertEquals(listOf(20), articleMenuQuery(source = null))
+    }
+
+    @Test fun articleFeedbackAndReasonUseWindowRootAndStopAfterOneDispatch() {
+        assertEquals(listOf(25), articleMenuQuery(menuKey = 25))
+        assertEquals(listOf(50), articleMenuQuery(menuKey = 50, previousKey = 25))
+    }
+
+    @Test fun articleFollowUpMissStillAllowsOneProtectedEntry() {
+        assertEquals(listOf(0), articleMenuQuery(menuKey = null))
+    }
+
+    @Test fun articleMenuCannotBypassMissingPrerequisite() {
+        assertEquals(listOf(0), articleMenuQuery(previousKey = null))
+    }
+
+    @Test fun articleMissingOrForeignRootCannotReplaySourceEntry() {
+        assertTrue(articleMenuQuery(rootAvailable = false).isEmpty())
+        assertTrue(articleMenuQuery(rootPackage = "foreign.app").isEmpty())
+    }
+
+    @Test fun articleFalseMenuActionDoesNotFallBackToEntry() {
+        assertEquals(listOf(20), articleMenuQuery(result = false))
+    }
+
+    @Test fun articleIncompleteMenuCannotBeTreatedAsAbsentAndReopenEntry() {
+        assertTrue(articleMenuQuery(incompleteMenu = true).isEmpty())
+    }
+
+    @Test fun articleActionDelayDoesNotFallThroughToEntry() {
+        assertTrue(articleMenuQuery(followUpProps = "actionDelay:800,").isEmpty())
+    }
+
+    @Test fun articleCoolingFollowUpDoesNotFallThroughToEntry() {
+        assertTrue(articleMenuQuery(followUpProps = "actionCd:5000,", seedMenu = true).isEmpty())
+    }
+
+    @Test fun articleDisabledFollowUpMaximumRemainsDisabled() {
+        assertEquals(listOf(0), articleMenuQuery(followUpProps = "actionMaximum:0,"))
+    }
+
+    @Test fun articleStalePageAndExpiredForcedWindowCannotDispatch() {
+        assertTrue(articleMenuQuery(current = false).isEmpty())
+        assertTrue(articleMenuQuery(forced = true).isEmpty())
+    }
+
+    @Test fun articleRoutingOptOutPreservesNativeSourceOrder() {
+        assertEquals(listOf(0), articleMenuQuery(optIn = false))
+    }
+
     @Test fun supplementalDefinitionsKeepHistoricalIdsButUseNativeStateAndActions() {
         val rules = listOf(model("tap"), model("back", ActionKind.BACK), model("swipe", ActionKind.SWIPE_LEFT))
         val catalog = catalog("{matches:'[text=\"ad\"]'}", rules)

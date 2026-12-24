@@ -25,7 +25,7 @@ class LogIntegrationContractTest {
         assertEquals(1, Regex(Regex.escape("LSCard {")).findAll(logs).count())
         assertTrue(logs.indexOf("title = \"诊断日志\"") < logs.indexOf("LSHorizontalDivider()"))
         assertTrue(logs.indexOf("LSHorizontalDivider()") < logs.indexOf("title = \"更新日志\""))
-        assertTrue(logs.contains("subtitle = \"遇到使用问题或规则不生效可日志反馈。\""))
+        assertTrue(logs.contains("subtitle = \"遇到使用问题或规则不生效可日志反馈\""))
         assertFalse(logs.contains("LSSwitch"))
         assertFalse(about.contains("settings.runLogEnabled ="))
         val page = source("com/sheepskip/app/ui/pages/DiagnosticsPage")

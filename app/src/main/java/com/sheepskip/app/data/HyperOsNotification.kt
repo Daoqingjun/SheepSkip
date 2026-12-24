@@ -3,13 +3,18 @@ package com.sheepskip.app.data
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** 本版本明确不开放需要厂商注册准入的系统；不把 ColorOS 当成 HyperOS。 */
+/** 未配置厂商接入时允许普通通知回退；不把 ColorOS 当成 HyperOS。 */
 internal object FluidCloudPolicy {
-    const val UNSUPPORTED = "该系统不支持，无法开启"
-    fun blocked(xiaomi: Boolean, vivo: Boolean, manufacturer: String, brand: String): Boolean =
-        xiaomi || vivo || listOf(manufacturer, brand).any {
+    const val BANNER_HINT = "应用未入驻该生态开发者，系统会降级为通知横幅"
+    const val BANNER_HINT_MS = 5_000L
+    fun usesBanner(xiaomi: Boolean, vivo: Boolean, manufacturer: String, brand: String,
+        xiaomiConfigured: Boolean, vivoConfigured: Boolean): Boolean = when {
+        xiaomi -> !xiaomiConfigured
+        vivo -> !vivoConfigured
+        else -> listOf(manufacturer, brand).any {
             it.lowercase() in setOf("xiaomi", "redmi", "poco", "vivo", "iqoo")
         }
+    }
     fun countText(today: Int) = "今日已跳${today.coerceAtLeast(0)}次"
 }
 
@@ -30,7 +35,7 @@ internal data class HyperOsNotificationSupport(
             focusProtocol == null || supportsIsland == null || canShowFocus == null -> "未能确认超级岛能力或焦点通知权限"
             else -> null
         }
-        if (!configured && includeIsland) return listOfNotNull(device, "尚未配置小米平台 APP_ID 或完成准入，不发送普通横幅").joinToString("。")
+        if (!configured && includeIsland) return listOfNotNull(device, "尚未配置小米平台 APP_ID 或完成准入，改用普通通知").joinToString("。")
         return device
     }
 

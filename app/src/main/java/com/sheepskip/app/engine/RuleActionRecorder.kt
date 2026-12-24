@@ -51,7 +51,7 @@ internal class RuleActionRecorder(
         if (settings.recordEnabled) store.commitRecord(record, merge = false)
         RunLog.event("record.committed", "pkg" to record.pkg, "ruleId" to record.ruleId,
             "type" to record.category, "success" to true, "enabled" to settings.recordEnabled)
-        if (settings.vibrateEnabled) runCatching {
+        if (incoming.shouldVibrateOnSkip(settings.vibrateEnabled)) runCatching {
             val vibrator = if (Build.VERSION.SDK_INT >= 31)
                 context.getSystemService(android.os.VibratorManager::class.java).defaultVibrator
             else @Suppress("DEPRECATION") (context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator)

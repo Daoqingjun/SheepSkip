@@ -21,12 +21,15 @@ data class AiProviderSettings(
     }
 }
 
-/** Imported immutable GKD node JSON; contains no live AccessibilityNodeInfo references. */
+internal const val SNAPSHOT_IMPORT_BYTES = 4 * 1024 * 1024
+
+/** Detached snapshot. Byte budgets belong to import, storage and transport, not the tree. */
 @Serializable
 data class AiSnapshot(val appId: String, val activityId: String? = null, val nodes: List<AiSnapshotNode>, val complete: Boolean = true) {
     fun validate() {
         require(appId.matches(Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+"))) { "快照包名无效" }
-        require(nodes.size in 1..600) { "快照须包含1至600个节点" }
+        val limit = SNAPSHOT_NODES
+        require(nodes.size in 1..limit) { "快照须包含1至${limit}个节点" }
         val byId = nodes.associateBy { it.id }
         require(byId.size == nodes.size) { "节点ID重复" }
         val roots = nodes.filter { it.pid !in byId }
@@ -47,7 +50,7 @@ data class AiSnapshot(val appId: String, val activityId: String? = null, val nod
     companion object {
         val json = Json { ignoreUnknownKeys = true }
         fun parse(text: String): AiSnapshot {
-            require(text.encodeToByteArray().size <= 2 * 1024 * 1024) { "快照超过2MiB" }
+            require(text.encodeToByteArray().size <= SNAPSHOT_IMPORT_BYTES) { "快照超过4MiB" }
             return json.decodeFromString<AiSnapshot>(text).also { it.validate() }
         }
     }

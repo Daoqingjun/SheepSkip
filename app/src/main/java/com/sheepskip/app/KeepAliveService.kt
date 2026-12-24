@@ -29,6 +29,7 @@ internal fun refreshNotificationForPreference(key: String?, invalidateApps: () -
 /** User-visible background work; FGS is not immortal or necessarily above an a11y binding. */
 class KeepAliveService : Service() {
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private var serviceAttempt: ForegroundStartState.Attempt? = null
     private lateinit var settings: com.sheepskip.app.data.Settings
     private var refreshQueued = false
     private var lastStatsText = ""
@@ -135,39 +136,54 @@ class KeepAliveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val requested = intent?.getLongExtra(ATTEMPT_ID, 0L) ?: 0L
+        val attempt = starts.forService(requested)
+        if (attempt == null || !starts.isActive(attempt)) {
+            // An old/cancelled launch must not stop a newer foreground instance.
+            if (!starts.hasActiveAttempt) stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        serviceAttempt = attempt
         try {
             createChannel()
             lastStatsText = statsText()
             ServiceCompat.startForeground(this, NOTIFY_ID, buildNotification(lastStatsText),
                 if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0)
         } catch (error: Exception) {
-            failForeground(this, error, "promote")
+            failForeground(this, attempt, error, "promote")
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (A11yRestore.isExplicitOff(this)) {
-            running = false
-            finishReady(Result.failure(IllegalStateException("服务已手动停用")))
+        val preparing = com.sheepskip.app.priv.AutomationRuntime.preparingForeground
+        if (A11yRestore.isExplicitOff(this) && !preparing) {
+            starts.stop(attempt)
             stopSelf(); return START_NOT_STICKY
         }
         // A privileged recovery entry must still reconcile when persistent notification is off.
-        A11yRestore.checkEvent(this, "foreground_service")
+        if (!preparing) A11yRestore.checkEvent(this, "foreground_service")
         if (!getSharedPreferences("sheepskip_settings", MODE_PRIVATE)
                 .getBoolean("foreground_service", false) && !com.sheepskip.app.priv.AutomationRuntime.isSelected(this) &&
-                !com.sheepskip.app.priv.ScopedServiceController.needsForeground(this)) {
-            running = false
-            finishReady(Result.failure(IllegalStateException("前台服务未启用")))
+                !com.sheepskip.app.priv.ScopedServiceController.needsForeground(this) && !preparing) {
+            starts.stop(attempt)
             stopSelf(); return START_NOT_STICKY
         }
-        running = true
-        startFailure = null
+        if (!starts.succeed(attempt)) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         queueStats()
-        finishReady(Result.success(Unit))
         KeepAliveRuntime.syncGuard()
         KeepAliveDiagnostics.record(this, "fgs_started")
         RunLog.i("FGS keepalive foreground")
         // 系统允许重建时恢复服务；不对通知清除做自动重发。
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // The OS-owned one-shot job can outlive both this process and :guard. An OEM
+        // may kill us without this callback; process-start recovery is the second entry.
+        A11yRestore.recordTaskRemoved(this)
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
@@ -179,8 +195,7 @@ class KeepAliveService : Service() {
         receiverRegistered = false
         if (instance === this) {
             instance = null
-            running = false
-            finishReady(Result.failure(IllegalStateException("前台服务已停止")))
+            serviceAttempt?.let { starts.stop(it) }
         }
         KeepAliveDiagnostics.record(this, "fgs_destroyed")
         RunLog.i("FGS keepalive destroyed")
@@ -230,35 +245,57 @@ class KeepAliveService : Service() {
     companion object {
         @Volatile private var instance: KeepAliveService? = null
         fun refreshStats() { instance?.let { service -> service.main.post { service.queueStats() } } }
-        @Volatile var running = false
-            private set
-        @Volatile private var startFailure: Throwable? = null
-        internal val failureMessage: String? get() = startFailure?.let { "${it.javaClass.simpleName}: ${it.message.orEmpty().take(160)}" }
-        internal fun causedStartFailure(error: Throwable): Boolean = generateSequence(error) { it.cause }
-            .take(8).any { it === startFailure }
-        private fun markStopped() {
-            running = false
-            finishReady(Result.failure(IllegalStateException("前台服务已停止")))
+        private val starts = ForegroundStartState()
+        private val lifecycle = android.os.Handler(android.os.Looper.getMainLooper())
+        private const val ATTEMPT_ID = "foreground_start_attempt"
+        val running: Boolean get() = starts.running
+        internal val failureMessage: String? get() = starts.failure?.let {
+            "${it.message}; ${it.cause?.javaClass?.simpleName}: ${it.cause?.message.orEmpty()}"
         }
-        private val readyWaiters = mutableListOf<kotlinx.coroutines.CancellableContinuation<Unit>>()
-        private fun finishReady(result: Result<Unit>) {
-            val waiters = synchronized(readyWaiters) { readyWaiters.toList().also { readyWaiters.clear() } }
-            waiters.forEach { if (it.isActive) it.resumeWith(result) }
-        }
-        private fun failForeground(context: Context, error: Throwable, phase: String) {
-            startFailure = error
-            running = false
-            finishReady(Result.failure(error))
-            KeepAliveDiagnostics.record(context, "fgs_failed", phase, "${error.javaClass.simpleName}:${error.message.orEmpty().take(120)}")
+        internal fun causedStartFailure(error: Throwable): Boolean = ForegroundStartException.caused(error)
+        private fun failForeground(context: Context, attempt: ForegroundStartState.Attempt, error: Throwable, phase: String) {
+            if (!starts.fail(attempt, error, phase)) return
+            KeepAliveDiagnostics.record(context, "fgs_failed", "$phase:${attempt.id}",
+                "${error.javaClass.simpleName}:${error.message.orEmpty().take(120)}")
             RunLog.w("FGS $phase failed", error)
-        }
-        internal fun whenReady(waiter: kotlinx.coroutines.CancellableContinuation<Unit>) {
-            synchronized(readyWaiters) {
-                if (running) { waiter.resumeWith(Result.success(Unit)); return }
-                startFailure?.let { waiter.resumeWith(Result.failure(it)); return }
-                readyWaiters.add(waiter)
+            if (error is SecurityException) {
+                // Diagnostic reads only. Unknown does not mean denied; never grant/change an app-op here.
+                val permission = if (Build.VERSION.SDK_INT >= 34) context.checkSelfPermission(
+                    "android.permission.FOREGROUND_SERVICE_SPECIAL_USE").toString() else "not_required"
+                val op = if (Build.VERSION.SDK_INT >= 29) runCatching {
+                    context.getSystemService(android.app.AppOpsManager::class.java).unsafeCheckOpNoThrow(
+                        "android:foreground_service_special_use", android.os.Process.myUid(), context.packageName).toString()
+                }.getOrElse { "unknown:${it.javaClass.simpleName}" } else "not_required"
+                KeepAliveDiagnostics.record(context, "fgs_permission_state", "attempt:${attempt.id}",
+                    "permission=$permission,appOp=$op,target=${context.applicationInfo.targetSdkVersion}")
             }
-            waiter.invokeOnCancellation { synchronized(readyWaiters) { readyWaiters.remove(waiter) } }
+        }
+        internal suspend fun awaitReady(context: Context, retryFailed: Boolean = false) {
+            val attempt = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                requestStart(context, retryFailed)
+            }
+            // Cancelling one waiter does not cancel the shared launch/result.
+            attempt.ready.await()
+        }
+        private fun requestStart(context: Context, retryFailed: Boolean = false): ForegroundStartState.Attempt {
+            val request = starts.request(retryFailed)
+            val attempt = request.attempt
+            if (!request.launch) return attempt
+            val intent = Intent(context, KeepAliveService::class.java).putExtra(ATTEMPT_ID, attempt.id)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+                else context.startService(intent)
+                lifecycle.postDelayed({
+                    if (starts.timeout(attempt)) {
+                        KeepAliveDiagnostics.record(context, "fgs_failed", "timeout:${attempt.id}", "readiness_timeout")
+                        runCatching { context.stopService(Intent(context, KeepAliveService::class.java)) }
+                            .onFailure { RunLog.w("FGS timeout cleanup failed", it) }
+                    }
+                }, 5_000L) // One deadline per launch, never a retry/polling loop.
+            } catch (error: Exception) {
+                failForeground(context, attempt, error, "request")
+            }
+            return attempt
         }
         fun restoreConfigured(context: Context) {
             val configured = context.getSharedPreferences("sheepskip_settings", Context.MODE_PRIVATE)
@@ -271,26 +308,28 @@ class KeepAliveService : Service() {
         private const val NOTIFY_ID = 1001
 
         /** 按开关启停。只在设置变化或回到前台时调用，避免反复启动。 */
-        fun sync(context: Context, enabled: Boolean) {
-            val i = Intent(context, KeepAliveService::class.java)
-            try {
-                val automation = com.sheepskip.app.priv.AutomationRuntime.isSelected(context) &&
-                    (com.sheepskip.app.priv.AutomationRuntime.active || com.sheepskip.app.priv.AutomationRuntime.status.value.busy)
-                if ((enabled || automation || com.sheepskip.app.priv.ScopedServiceController.needsForeground(context)) &&
-                    !A11yRestore.isExplicitOff(context)) {
-                    if (running && !KeepAliveDiagnostics.processName(context).endsWith(":guard")) return
-                    startFailure = null
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        context.startForegroundService(i)
-                    } else {
-                        context.startService(i)
-                    }
-                } else {
-                    markStopped()
-                    context.stopService(i)
-                }
-            } catch (e: Exception) {
-                failForeground(context, e, "request")
+        fun sync(context: Context, enabled: Boolean, retryFailed: Boolean = false) {
+            if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+                lifecycle.post { sync(context, enabled, retryFailed) }
+                return
+            }
+            val preparing = com.sheepskip.app.priv.AutomationRuntime.preparingForeground
+            val automation = com.sheepskip.app.priv.AutomationRuntime.isSelected(context) &&
+                (com.sheepskip.app.priv.AutomationRuntime.active || com.sheepskip.app.priv.AutomationRuntime.status.value.busy)
+            if ((enabled || automation || preparing || com.sheepskip.app.priv.ScopedServiceController.needsForeground(context)) &&
+                (!A11yRestore.isExplicitOff(context) || preparing)) {
+                if (KeepAliveDiagnostics.processName(context).endsWith(":guard")) {
+                    // The main-process service owns readiness; a guard-local deadline cannot observe it.
+                    runCatching {
+                        val intent = Intent(context, KeepAliveService::class.java)
+                        if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+                        else context.startService(intent)
+                    }.onFailure { RunLog.w("FGS guard request failed", it) }
+                } else requestStart(context, retryFailed)
+            } else {
+                starts.stop()
+                runCatching { context.stopService(Intent(context, KeepAliveService::class.java)) }
+                    .onFailure { RunLog.w("FGS stop failed", it) }
             }
         }
     }

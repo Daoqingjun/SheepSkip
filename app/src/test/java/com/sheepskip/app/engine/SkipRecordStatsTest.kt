@@ -6,6 +6,7 @@ import com.sheepskip.app.data.SplashRecordMerger
 import com.sheepskip.app.data.skipStatsByType
 import com.sheepskip.app.data.typeKeys
 import com.sheepskip.app.data.isAdSkip
+import com.sheepskip.app.data.shouldVibrateOnSkip
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -99,6 +100,56 @@ class SkipRecordStatsTest {
         }
         for (type in listOf("splash", "global_splash", "local_ad", "full_ad", "segment_ad"))
             assertTrue(record(type = type).isAdSkip())
+    }
+
+    @Test fun vibrationOnlyAllowsDedicatedAndGlobalSplashWithTheSwitchOn() {
+        for (type in SkipType.entries) {
+            val incoming = record(type = type.key)
+            assertEquals(type.key, type == SkipType.SPLASH, incoming.shouldVibrateOnSkip(true))
+            assertFalse(type.key, incoming.shouldVibrateOnSkip(false))
+        }
+        assertTrue(record(type = Settings.GLOBAL_SPLASH_TYPE).shouldVibrateOnSkip(true))
+        assertFalse(record(type = Settings.GLOBAL_SPLASH_TYPE).shouldVibrateOnSkip(false))
+        assertFalse(record(type = "unknown_type").shouldVibrateOnSkip(true))
+    }
+
+    @Test fun vibrationUsesCurrentTypeNotTheCoarseSceneGroupNameOrMergedHistory() {
+        for (type in listOf("full_ad", "local_ad", "segment_ad", "update", "feature", "other")) {
+            // A stale splash scene/name or merged types must not turn an in-app action into splash feedback.
+            val incoming = record(type = type).copy(hitTypes = setOf("splash", Settings.GLOBAL_SPLASH_TYPE))
+            assertFalse(type, incoming.shouldVibrateOnSkip(true))
+        }
+        val oldHistory = record(type = "").copy(category = "popup", groupName = "全屏广告",
+            hitTypes = setOf("splash", Settings.GLOBAL_SPLASH_TYPE))
+        assertFalse(oldHistory.shouldVibrateOnSkip(true))
+        assertTrue(record().copy(hitTypes = setOf("local_ad")).shouldVibrateOnSkip(true))
+    }
+
+    @Test fun vibrationKeepsLegacySplashClassificationWithoutEnablingOtherTypes() {
+        assertTrue(record(type = "countdown").shouldVibrateOnSkip(true))
+        assertTrue(record(type = "", ruleId = "gkd:global:0:0:0").copy(groupName = "")
+            .shouldVibrateOnSkip(true))
+        assertTrue(record(type = "").copy(groupName = "开屏广告-全局").shouldVibrateOnSkip(true))
+        assertTrue(record(type = "").copy(groupName = "").shouldVibrateOnSkip(true))
+        for (type in listOf("popup", "gesture", "ad"))
+            assertFalse(type, record(type = type).shouldVibrateOnSkip(true))
+    }
+
+    @Test fun bothFeedbackEntrypointsGateIncomingTypeAndKeepSessionDedupeBeforeVibration() {
+        val root = java.io.File("src/main/java/com/sheepskip/app")
+        for ((file, start) in listOf("SkipService.kt" to "private fun handleSkip(",
+                "engine/RuleActionRecorder.kt" to "fun skip(")) {
+            val body = root.resolve(file).readText().substringAfter(start)
+            val gate = "incoming.shouldVibrateOnSkip(settings.vibrateEnabled)"
+            assertTrue(file, body.contains(gate))
+            assertFalse(file, body.contains("if (settings.vibrateEnabled)"))
+            assertTrue(file, body.indexOf("if (!merged.isNew)") < body.indexOf(gate))
+            assertTrue(file, body.indexOf("record.committed") < body.indexOf(gate))
+            assertTrue(file, body.contains("createOneShot(14,"))
+        }
+        val about = root.resolve("ui/pages/AboutPage.kt").readText()
+        assertTrue(about.contains("仅开屏广告和全局开屏广告触发"))
+        assertTrue(about.contains("settings.vibrateEnabled = it"))
     }
 
     @Test fun doubanStepsCountOnceWithoutChangingActionReceipts() {

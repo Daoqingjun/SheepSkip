@@ -29,6 +29,8 @@ object AutomationRuntime {
     private val recoveryPolicy = AutomationRecoveryPolicy()
     @Volatile private var recoveryPending: Runnable? = null
     @Volatile private var recoveryExhausted = false
+    @Volatile private var foregroundPreparation: Long? = null
+    internal val preparingForeground: Boolean get() = foregroundPreparation == generation.get()
 
     private fun cancelConnectionRecovery() {
         recoveryPending?.let(main::removeCallbacks)
@@ -121,6 +123,43 @@ object AutomationRuntime {
         return Privilege.Channel.ROOT
     }
 
+    private fun checkStartPermissions(context: Context) {
+        fun granted(permission: String) = context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+        val op = if (Build.VERSION.SDK_INT >= 34) runCatching {
+            context.getSystemService(android.app.AppOpsManager::class.java).unsafeCheckOpNoThrow(
+                "android:foreground_service_special_use", android.os.Process.myUid(), context.packageName)
+        }.getOrNull() else null
+        val error = AutomationStartRequirements.permissionError(Build.VERSION.SDK_INT,
+            SkipService.canWriteSecure(context),
+            foreground = Build.VERSION.SDK_INT < 28 || granted("android.permission.FOREGROUND_SERVICE"),
+            specialUse = Build.VERSION.SDK_INT < 34 || granted("android.permission.FOREGROUND_SERVICE_SPECIAL_USE"),
+            appOpDenied = op == android.app.AppOpsManager.MODE_IGNORED || op == android.app.AppOpsManager.MODE_ERRORED)
+        check(error == null) { error.orEmpty() }
+    }
+
+    private fun prepareExplicitRoot(context: Context) {
+        val prefs = context.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE)
+        val previouslyAuthorized = prefs.getBoolean("root_authorized", false) || RootShell.alreadyAuthorized()
+        if (!previouslyAuthorized) {
+            val detected = Privilege.exec(context, Privilege.Channel.ROOT, "id", 8_000L)
+            if (!detected.ok || !Regex("(?:^|\\s)uid=0(?:\\D|$)").containsMatchIn(detected.output)) return
+            RootShell.rememberAuthorized()
+            check(prefs.edit().putBoolean("root_authorized", true).commit()) { "Root 已连接，但授权状态保存失败" }
+        }
+        val channel = Privilege.Channel.ROOT
+        val result = Privilege.exec(context, channel, "id", 8_000L)
+        if (!result.ok || !Regex("(?:^|\\s)uid=0(?:\\D|$)").containsMatchIn(result.output)) return
+        if (!SkipService.canWriteSecure(context)) {
+            val pkg = "'" + context.packageName.replace("'", "'\\''") + "'"
+            val user = android.os.Process.myUid() / 100_000
+            Privilege.exec(context, channel,
+                "pm grant --user $user $pkg android.permission.WRITE_SECURE_SETTINGS", 8_000L)
+            check(SkipService.canWriteSecure(context)) { "Root 已连接，但本包 WSS 授权回读失败" }
+        }
+        check(prefs.edit().putBoolean("root_setup_wss_v1", true).commit()) { "Root 权限准备状态保存失败" }
+        A11yRestore.ensureExempt(context)
+    }
+
     fun start(contextArg: Context, explicit: Boolean = true, done: (Boolean) -> Unit = {}) {
         val context = contextArg.applicationContext
         initialize(context)
@@ -145,7 +184,15 @@ object AutomationRuntime {
                 }
                 status.value = Status(busy = true, message = "正在连接特权自动化")
                 var candidate: Session? = null
+                val switchingMode = !selected
+                val previousDesired = desired(context)
+                val previousSilent = Settings(context).silentMode
+                val restoreAccessibility = SkipService.isEnabled(context) && !A11yRestore.isExplicitOff(context)
+                var modeCommitted = false
+                var accessibilitySuspended = false
                 try {
+                    if (explicit) prepareExplicitRoot(context)
+                    checkStartPermissions(context)
                     AutomationConnection.enableHiddenApiAccess()
                     runCatching { BinderPrivilege.connectReadyServer() }
                     val server = runCatching { BinderPrivilege.getServerInfo() }.getOrNull() ?: run {
@@ -173,19 +220,21 @@ object AutomationRuntime {
                     candidate = Session(context, AutomationConnection(context, server), repo)
                     candidate.connection.connect(candidate::event)
                     check(ticket == generation.get()) { "启动已取消" }
-                    // Persist user intent before disabling our ordinary service; its recovery lanes must stand down.
+                    // Prove foreground readiness without persisting a mode change or stopping accessibility.
+                    foregroundPreparation = ticket
+                    KeepAliveService.awaitReady(context, retryFailed = explicit)
+                    candidate.prepare()
+                    checkStartPermissions(context)
+                    check(ticket == generation.get()) { "启动已取消" }
+                    // All prerequisites are ready. Recovery must stand down before ownership handoff.
                     writeIntent(context, true, true)
-                    A11yRestore.recordExplicitEnable(context, true)
+                    modeCommitted = true
                     Settings(context).silentMode = false
-                    // A raw Binder callback does not give an app foreground priority on Android 15+.
-                    KeepAliveService.restoreConfigured(context)
-                    withTimeout(5_000L) {
-                        kotlinx.coroutines.suspendCancellableCoroutine<Unit> { continuation ->
-                            if (KeepAliveService.running) continuation.resumeWith(Result.success(Unit))
-                            else KeepAliveService.whenReady(continuation)
-                        }
+                    val previous = withContext(Dispatchers.Main) {
+                        check(ticket == generation.get()) { "启动已取消" }
+                        accessibilitySuspended = SkipService.instance != null
+                        SkipService.instance?.suspendForAutomation()
                     }
-                    val previous = withContext(Dispatchers.Main) { SkipService.instance?.suspendForAutomation() }
                     withTimeout(5_000L) { previous?.awaitNativeStopped() }
                     PrivilegedKeepAlive.stop()
                     check(ticket == generation.get()) { "启动已取消" }
@@ -195,6 +244,7 @@ object AutomationRuntime {
                     check(ticket == generation.get()) { "启动已取消" }
                     cancelConnectionRecovery()
                     recoveryExhausted = false
+                    A11yRestore.recordExplicitEnable(context, true)
                     status.value = Status(connected = true, matching = candidate.canMatch(), message = "自动化已连接")
                     AppState.serviceRunning.value = true
                     candidate.store.publishRuleHits()
@@ -206,37 +256,41 @@ object AutomationRuntime {
                 } catch (error: Exception) {
                     candidate?.close()
                     session = null
+                    if (switchingMode && modeCommitted && ticket == generation.get()) {
+                        writeIntent(context, false, previousDesired)
+                        Settings(context).silentMode = previousSilent
+                        if (accessibilitySuspended && restoreAccessibility) A11yRestore.restoreAsync(context)
+                    }
                     withContext(NonCancellable) { PureCompanionController.reconcileNow(context) }
-                    status.value = Status(message = error.message ?: error.javaClass.simpleName)
+                    if (ticket == generation.get())
+                        status.value = Status(message = error.message ?: error.javaClass.simpleName)
                     RunLog.w("AUTOMATION start: ${error.javaClass.simpleName}: ${error.message}")
                     KeepAliveDiagnostics.record(context, "automation_start_failed", error.javaClass.simpleName,
                         (error.message ?: "unknown").take(240))
                     if (ticket == generation.get() && selected) {
-                        if (AutomationRecoveryPolicy.isConnectionTimeout(error)) {
+                        if (KeepAliveService.causedStartFailure(error)) {
+                            // Preserve ON intent, but latch this rejection until an explicit start.
+                            recoveryExhausted = true
+                            cancelConnectionRecovery()
+                            KeepAliveService.sync(context, false)
+                        } else if (AutomationRecoveryPolicy.isConnectionTimeout(error)) {
                             // Keep the user's ON intent; each retry builds a fresh connection/client.
                             scheduleConnectionRecovery(context, ticket, error)
-                        } else if (!KeepAliveService.causedStartFailure(error)) {
-                            writeIntent(context, true, false)
-                            runtimeStopAfterFailure(context)
                         } else {
-                            // A rejected FGS launch is not a user OFF command; do not auto-loop.
+                            // A startup error is never evidence that the user requested OFF.
                             recoveryExhausted = true
+                            cancelConnectionRecovery()
                             KeepAliveService.sync(context, false)
                         }
                     }
-                    if (explicit && !selected) A11yRestore.restoreAsync(context)
                     false
+                } finally {
+                    foregroundPreparation = null
+                    if (!selected) KeepAliveService.restoreConfigured(context)
                 }
             }
             main.post { done(ok) }
         }
-    }
-
-    private fun runtimeStopAfterFailure(context: Context) {
-        Settings(context).silentMode = true
-        A11yRestore.recordExplicitDisable(context, true)
-        KeepAliveRuntime.syncGuard()
-        KeepAliveService.sync(context, false)
     }
 
     fun stop(message: String = "已停用", keepSelected: Boolean = true, done: () -> Unit = {}) {
@@ -348,8 +402,11 @@ object AutomationRuntime {
                 }
             }
         }
-        private val recorder = RuleActionRecorder(context, settings, store) { text, _ -> main.post {
-            if (effective) android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
+        private val recorder = RuleActionRecorder(context, settings, store) { text, record -> main.post {
+            if (effective && !PureCompanionController.showSkipFeedback(text, record)) {
+                RunLog.event("feedback.fallback", "route" to "system_toast_request", "reason" to "companion_unavailable")
+                android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
+            }
         } }
         private val activities = hashMapOf<Pair<String, String>, Boolean>()
         private val receiver = object : BroadcastReceiver() {
@@ -444,7 +501,7 @@ object AutomationRuntime {
         private fun isActivity(pkg: String, cls: String) = activities.getOrPut(pkg to cls) {
             runCatching { context.packageManager.getActivityInfo(ComponentName(pkg, cls), 0); true }.getOrDefault(false)
         }
-        fun begin() {
+        fun prepare() {
             readIme()
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON)
@@ -455,6 +512,8 @@ object AutomationRuntime {
             if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
             else context.registerReceiver(receiver, filter)
             receiverRegistered = true
+        }
+        fun begin() {
             screenChanged("session_start")
             // A one-shot task metadata read initializes the payment-page gate without polling.
         }

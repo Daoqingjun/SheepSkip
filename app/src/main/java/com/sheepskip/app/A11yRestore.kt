@@ -16,6 +16,10 @@ import org.json.JSONObject
 
 internal data class RecoveryDecision(val shouldAttempt: Boolean, val reason: String)
 
+internal data class ProcessExitEvidence(
+    val pid: Int, val timeMs: Long, val reason: Int, val status: Int, val description: String?,
+)
+
 internal object A11yRestorePolicy {
     const val STANDARD_SERVICE = "com.google.android.accessibility.selecttospeak.SelectToSpeakService"
     const val PRIVILEGED_SERVICE = "com.google.android.accessibility.selecttospeak.SelectToSpeakServicePrivileged"
@@ -37,6 +41,22 @@ internal object A11yRestorePolicy {
         return others + target
     }
 
+    /** Loss of input may downgrade an authorized variant, never enable or promote a service. */
+    fun inputFallback(
+        entries: List<String>, packageName: String, inputAvailable: Boolean, authorizedNow: Boolean,
+        explicitOff: Boolean, modeBlocked: Boolean, hasWritePermission: Boolean,
+    ): List<String>? {
+        val privileged = "$packageName/$PRIVILEGED_SERVICE"
+        if (inputAvailable || !authorizedNow || explicitOff || modeBlocked || !hasWritePermission ||
+            privileged !in entries) return null
+        val standard = "$packageName/$STANDARD_SERVICE"
+        return entries.map { if (it == privileged) standard else it }.distinct()
+    }
+
+    fun inputFallbackBound(serviceName: String, capabilities: Int): Boolean =
+        serviceName == STANDARD_SERVICE && capabilities and
+            android.accessibilityservice.AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES != 0
+
     fun eventToken(name: String, value: Long): String = "$name:$value"
     fun initialConfirmedOn(authorizedNow: Boolean, hasLedger: Boolean): Boolean = !hasLedger && authorizedNow
     fun clearExplicitOff(explicitOff: Boolean, authorizedNow: Boolean): Boolean = explicitOff && authorizedNow
@@ -57,13 +77,68 @@ internal object A11yRestorePolicy {
         explicitOff -> RecoveryDecision(false, "explicit_user_disable")
         authorizedNow && !needsRebind -> RecoveryDecision(false, "already_authorized")
         !lastKnownOn -> RecoveryDecision(false, "not_previously_enabled")
-        !authorizedNow -> RecoveryDecision(false, "authorization_required")
+        !systemEvent || externalUnknown -> RecoveryDecision(false,
+            if (authorizedNow) "awaiting_system_bind" else "authorization_required")
         !hasWritePermission -> RecoveryDecision(false, "write_permission_missing")
-        else -> RecoveryDecision(false, "awaiting_system_bind")
+        else -> RecoveryDecision(true, "system_event_recovery")
     }
+
+    /** Three opportunities per restart, including the first; never retry immediately. */
+    fun restartRetryDelay(started: Long, attempts: Int, now: Long, lastAttempt: Long = -1L): Long? {
+        if (started < 0L || now < started || attempts !in 0..2) return null
+        val planned = started + longArrayOf(10_000L, 40_000L, 100_000L)[attempts]
+        val due = if (attempts > 0 && lastAttempt >= started)
+            maxOf(planned, lastAttempt + if (attempts == 1) 30_000L else 60_000L) else planned
+        return maxOf(0L, due - now)
+    }
+
+    fun revokeAfterRecovery(recovered: Boolean, repairing: Boolean, explicitOff: Boolean): Boolean =
+        recovered && !repairing && !explicitOff
+
+    fun restartWindow(token: String?, started: Long, now: Long): Boolean =
+        token != null && (token.startsWith("boot:") || token.startsWith("framework:")) &&
+            started >= 0L && now >= started && now - started < 120_000L
+
+    /** The user keeps ON intent across task cleanup, not across an observed/explicit OFF. */
+    fun allowProcessRecovery(
+        previouslyBound: Boolean, explicitOff: Boolean, unknownOff: Boolean, blocked: Boolean,
+        silent: Boolean, modeBlocked: Boolean, sameBoot: Boolean, hasWritePermission: Boolean,
+    ): Boolean = previouslyBound && !explicitOff && !unknownOff && !blocked && !silent &&
+        !modeBlocked && sameBoot && hasWritePermission
+
+    /** Numeric USER_REQUESTED is not proof of who stopped us; known stop-app/force-stop wins. */
+    fun processLossToken(
+        previousPid: Int, startedAt: Long, confirmedOnAt: Long, exit: ProcessExitEvidence?, now: Long,
+    ): String? {
+        if (exit == null || previousPid <= 0 || exit.pid != previousPid || startedAt <= 0L ||
+            confirmedOnAt < startedAt || exit.timeMs < confirmedOnAt || now < exit.timeMs ||
+            now - exit.timeMs > 86_400_000L) return null
+        if (explicitProcessStop(exit)) return null
+        // Do not turn crashes/ANRs/updates into a relaunch loop. Unknown reason=10 is logged as
+        // ambiguous and accepted only with this package's persisted, actually bound ON intent.
+        if (exit.reason != 10 && exit.reason != 3 && !(exit.reason == 2 && exit.status == 9)) return null
+        return "process:${exit.pid}:${exit.timeMs}"
+    }
+
+    fun explicitProcessStop(exit: ProcessExitEvidence?): Boolean {
+        if (exit?.reason != 10) return false
+        val description = exit.description.orEmpty().lowercase(java.util.Locale.ROOT)
+        return listOf("force stop", "force-stop", "force_stop", "stop app", "stop-app", "stop_app")
+            .any { it in description }
+    }
+
+    fun processWindow(token: String?, started: Long, now: Long): Boolean =
+        token?.startsWith("process:") == true && started >= 0L && now >= started && now - started < 120_000L
+
+    fun recoveryWindow(token: String?, started: Long, now: Long): Boolean =
+        restartWindow(token, started, now) || processWindow(token, started, now)
 
     fun shouldRebindDisconnected(authorizedNow: Boolean, connected: Boolean, settledCheck: Boolean): Boolean =
         authorizedNow && !connected && settledCheck
+
+    /** A still-authorized process loss is recoverable without opening a reboot retry window. */
+    fun shouldRecoverAuthorizedProcess(authorizedNow: Boolean, connected: Boolean, settledCheck: Boolean): Boolean =
+        shouldRebindDisconnected(authorizedNow, connected, settledCheck)
 
     fun shouldClearPendingAfterSettledCheck(authorizedNow: Boolean, settledCheck: Boolean): Boolean =
         authorizedNow && settledCheck
@@ -86,6 +161,18 @@ object A11yRestore {
     private const val KEY_BOOT_COUNT = "last_boot_count"
     private const val KEY_PENDING = "pending_system_event_token"
     private const val KEY_ATTEMPTED = "attempted_system_event_token"
+    private const val KEY_RESTART_AT = "restart_event_elapsed"
+    private const val KEY_RESTART_ATTEMPTS = "restart_recovery_attempts"
+    private const val KEY_RESTART_LAST = "restart_recovery_last_elapsed"
+    private const val KEY_RESTART_RECOVERED = "restart_recovery_bound"
+    private const val KEY_RESTART_BLOCKED = "restart_recovery_blocked"
+    private const val KEY_OWNER_PID = "last_main_pid"
+    private const val KEY_OWNER_STARTED = "last_main_started_at"
+    private const val KEY_OWNER_BOUND = "last_main_was_bound"
+    private const val KEY_OWNER_ON_AT = "last_main_bound_at"
+    private const val KEY_PROCESS_EVENT = "last_process_recovery_event"
+    private val processStartedAt = System.currentTimeMillis()
+    private var scheduledRestart: String? = null
     private const val KEY_ENABLED = Settings.Secure.ACCESSIBILITY_ENABLED
     private const val KEY_LIST = Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
     private const val KEY_EXEMPT = "accessibility_turn_off_skip_package"
@@ -95,6 +182,7 @@ object A11yRestore {
     @Volatile private var recoveryQueued = false
     @Volatile private var retryQueued = false
     @Volatile private var stopping = false
+    @Volatile private var repairing = false
     @Volatile private var shortcutOffUntil = 0L
     private var lastObservedAuthorized: Boolean? = null
     private val recoveryEpoch = java.util.concurrent.atomic.AtomicLong()
@@ -103,13 +191,16 @@ object A11yRestore {
     private val recoveryBudget = RecoveryBudget()
     private var budgetLoaded = false
     private var lastBudgetLimit: Pair<String, Long>? = null
+    @Volatile private var inputFallbackGeneration: Long? = null
 
     /** Invalidate before asynchronous teardown; queued work cannot revive an older intent. */
     fun invalidateRecovery() = synchronized(recoveryQueueLock) {
         recoveryEpoch.incrementAndGet()
+        inputFallbackGeneration = null
         worker.removeCallbacksAndMessages(recoveryToken)
         recoveryQueued = false
         retryQueued = false
+        scheduledRestart = null
     }
 
     @Synchronized
@@ -242,15 +333,75 @@ object A11yRestore {
         return false
     }
 
-    /** Channel changes observe authorization; only an explicit user enable may choose a component. */
+    /** Channel loss may restore gestures only while the existing main service stays authorized. */
     fun reconcileInputService(context: Context) {
         val app = context.applicationContext
         postRecovery {
             syncInternalComponents(app)
             KeepAliveDiagnostics.record(app, "a11y_input_observed", result =
                 "authorized=${isMainAuthorized(app)},bound=${SkipService.instance != null}")
+            fallbackInputService(app)
         }
     }
+
+    private fun confirmInputFallback(context: Context): Boolean {
+        val previous = inputFallbackGeneration ?: return false
+        val service = SkipService.instance ?: return false
+        val capabilities = service.serviceInfo?.capabilities ?: 0
+        if (service.connectionGeneration <= previous || service.connectionGeneration != bindGeneration ||
+            !isMainAuthorized(context) || isExplicitOff(context) ||
+            !A11yRestorePolicy.inputFallbackBound(service.javaClass.name, capabilities)) return false
+        inputFallbackGeneration = null
+        append(context, "input_fallback_bound", "privileged_input_unavailable",
+            "standard_bound,capabilities=$capabilities,generation=$bindGeneration")
+        return true
+    }
+
+    private fun fallbackInputService(context: Context) {
+        val epoch = recoveryEpoch.get()
+        fun allowed() = epoch == recoveryEpoch.get() && !stopping && !repairing &&
+            !isExplicitOff(context) && !com.sheepskip.app.data.Settings(context).silentMode &&
+            !com.sheepskip.app.priv.AutomationRuntime.isSelected(context) &&
+            !com.sheepskip.app.priv.ScopedServiceController.blocks(context)
+        fun replacement(): List<String>? {
+            val entries = currentList(context) ?: return null
+            return A11yRestorePolicy.inputFallback(entries, context.packageName,
+                com.sheepskip.app.priv.PrivilegedTouch.available, enabledFlag(context) == true,
+                isExplicitOff(context), !allowed(), SkipService.canWriteSecure(context))
+        }
+        if (replacement() == null) return
+        if (!awaitServiceRegistration(context, A11yRestorePolicy.STANDARD_SERVICE)) return
+        if (!acquireAutomaticRecovery(context, "input_fallback")) return
+        // Re-read after registration/budget IO: a user stop or channel recovery wins.
+        val next = replacement() ?: return
+        try {
+            // One replacement write, not disableSelf/remove-then-add: no artificial OFF edge,
+            // no rollback that could revive a service the user has since disabled. The new
+            // onServiceConnected retires the old execution owner before starting another.
+            val wrote = allowed() && Settings.Secure.putString(context.contentResolver, KEY_LIST, next.joinToString(":"))
+            val actual = currentList(context)
+            val standard = component(context, A11yRestorePolicy.STANDARD_SERVICE).flattenToString()
+            val privileged = component(context, A11yRestorePolicy.PRIVILEGED_SERVICE).flattenToString()
+            if (wrote && actual != null && standard in actual && privileged !in actual && isMainAuthorized(context)) {
+                val previous = bindGeneration
+                inputFallbackGeneration = previous
+                append(context, "input_fallback", "privileged_input_unavailable", "waiting_standard_bind")
+                postRecovery(5_000L) {
+                    if (inputFallbackGeneration == previous && !confirmInputFallback(context)) {
+                        inputFallbackGeneration = null
+                        append(context, "input_fallback", "privileged_input_unavailable", "bind_not_confirmed")
+                    }
+                }
+            } else append(context, "input_fallback", "privileged_input_unavailable", "write_not_confirmed")
+        } catch (error: Exception) {
+            append(context, "input_fallback", "privileged_input_unavailable", "failed:${error.javaClass.simpleName}")
+        }
+    }
+    internal fun mainListed(context: Context): Boolean? = currentList(context)?.any {
+        val component = ComponentName.unflattenFromString(it)
+        component?.packageName == context.packageName && component.className in A11yRestorePolicy.mainServices
+    }
+
     fun isMainAuthorized(context: Context): Boolean = enabledFlag(context) == true &&
         currentList(context)?.let { containsMain(context, it) } == true
 
@@ -297,7 +448,9 @@ object A11yRestore {
     @Synchronized
     fun recordExplicitEnable(context: Context, result: Boolean) {
         if (result) prefs(context).edit().putBoolean(KEY_OFF, false).putBoolean(KEY_ON, true)
-            .putBoolean(KEY_UNKNOWN, false).commit()
+            .putBoolean(KEY_UNKNOWN, false).remove(KEY_RESTART_BLOCKED).remove(KEY_RESTART_RECOVERED)
+            .remove("recovery_awaiting_bind").remove(KEY_RESTART_ATTEMPTS).remove(KEY_RESTART_LAST)
+            .remove(KEY_PENDING).remove(KEY_RESTART_AT).commit()
         append(context, "explicit_user_enable", "user_action", if (result) "success" else "failed")
     }
 
@@ -314,9 +467,21 @@ object A11yRestore {
         if (generation < bindGeneration) return
         bindGeneration = generation
         if (isMainAuthorized(context) && !prefs(context).getBoolean(KEY_OFF, false)) {
-            prefs(context).edit().putBoolean(KEY_ON, true).putBoolean(KEY_UNKNOWN, false).commit()
+            prefs(context).edit().putBoolean(KEY_ON, true).putBoolean(KEY_UNKNOWN, false)
+                .putInt(KEY_OWNER_PID, android.os.Process.myPid()).putLong(KEY_OWNER_STARTED, processStartedAt)
+                .putBoolean(KEY_OWNER_BOUND, true).putLong(KEY_OWNER_ON_AT, System.currentTimeMillis()).commit()
         }
         append(context, "bind", "service_connected", "observed")
+        confirmInputFallback(context)
+        val p = prefs(context)
+        if (isMainAuthorized(context) && !isExplicitOff(context) && p.contains("recovery_awaiting_bind")) {
+            val scoped = p.getString("recovery_awaiting_bind", "").orEmpty() == "scoped_pause_exit"
+            val edit = p.edit().remove("recovery_awaiting_bind")
+            if (!scoped) edit.putBoolean(KEY_RESTART_RECOVERED, true)
+            edit.commit()
+            if (scoped) com.sheepskip.app.priv.ScopedServiceController.onScopedResumeBound(context)
+            append(context, "recovery_bound", "new_service_connected", "success")
+        }
         KeepAliveRuntime.syncGuard()
     }
     fun recordUnbind(context: Context, generation: Long = bindGeneration) {
@@ -379,6 +544,28 @@ object A11yRestore {
             } == true
             if (previouslyEnabled && !p.getBoolean(KEY_OFF, false)) p.edit().putBoolean(KEY_ON, true).commit()
             append(app, "app_start", "application_created", "observed")
+            // A Job/sticky-service/boot receiver can recreate the main process even after BOTH
+            // app processes were removed. Never depend on the old :guard still being alive.
+            val previousPid = p.getInt(KEY_OWNER_PID, -1)
+            val previousExit = if (previousPid != android.os.Process.myPid())
+                KeepAliveDiagnostics.lastMainExit(app, previousPid) else null
+            if (A11yRestorePolicy.explicitProcessStop(previousExit)) {
+                p.edit().putBoolean(KEY_UNKNOWN, true).putBoolean(KEY_OWNER_BOUND, false)
+                    .putBoolean(KEY_RESTART_BLOCKED, true).remove(KEY_PENDING).commit()
+                append(app, "process_recovery_stopped", "explicit_system_stop", "waiting_user_enable")
+            }
+            val cleanupToken = if (previousPid != android.os.Process.myPid() &&
+                processRecoveryAllowed(app, oldBoot >= 0 && oldBoot == boot)) {
+                A11yRestorePolicy.processLossToken(previousPid, p.getLong(KEY_OWNER_STARTED, -1L),
+                    p.getLong(KEY_OWNER_ON_AT, -1L), previousExit, System.currentTimeMillis()).also { token ->
+                    if (previousExit != null) append(app, "process_exit_observed", "main_process_recreated",
+                        "reason=${previousExit.reason},candidate=${token != null},description=${previousExit.description.orEmpty().take(80)}")
+                }
+            } else null
+            if (previousPid != android.os.Process.myPid()) p.edit()
+                .putInt(KEY_OWNER_PID, android.os.Process.myPid()).putLong(KEY_OWNER_STARTED, processStartedAt)
+                .putBoolean(KEY_OWNER_BOUND, false).commit()
+            if (cleanupToken != null) openProcessRecovery(app, cleanupToken)
             when {
                 oldVersion >= 0 && version > oldVersion -> markSystemEvent(app, "my_package_replaced:$version")
                 oldBoot >= 0 && boot >= 0 && boot != oldBoot -> markSystemEvent(app, "boot:$boot")
@@ -387,6 +574,44 @@ object A11yRestore {
             p.edit().putLong(KEY_VERSION, version).putInt(KEY_BOOT_COUNT, boot).commit()
             BootJobService.schedule(app)
         }
+    }
+
+    private fun processRecoveryAllowed(context: Context, sameBoot: Boolean): Boolean {
+        val p = prefs(context)
+        return A11yRestorePolicy.allowProcessRecovery(p.getBoolean(KEY_OWNER_BOUND, false),
+            isExplicitOff(context), p.getBoolean(KEY_UNKNOWN, false), p.getBoolean(KEY_RESTART_BLOCKED, false),
+            com.sheepskip.app.data.Settings(context).silentMode,
+            stopping || com.sheepskip.app.priv.AutomationRuntime.isSelected(context) ||
+                com.sheepskip.app.priv.ScopedServiceController.blocks(context),
+            sameBoot, SkipService.canWriteSecure(context))
+    }
+
+    /** Called before a task-removal callback returns so JobScheduler, not :guard, owns the fallback. */
+    @Synchronized
+    fun recordTaskRemoved(context: Context) {
+        if (!processRecoveryAllowed(context, true) ||
+            prefs(context).getInt(KEY_OWNER_PID, -1) != android.os.Process.myPid()) return
+        openProcessRecovery(context, "process:${android.os.Process.myPid()}:${System.currentTimeMillis()}")
+    }
+
+    private fun openProcessRecovery(context: Context, token: String) {
+        val p = prefs(context)
+        val now = SystemClock.elapsedRealtime()
+        // Repeated callbacks/process creation must not replenish retries or the revocation latch.
+        if (p.getString(KEY_PROCESS_EVENT, null) == token) return
+        if (A11yRestorePolicy.recoveryWindow(p.getString(KEY_PENDING, null),
+                p.getLong(KEY_RESTART_AT, -1L), now)) {
+            // A previous one-shot job may already have run while we were still alive.
+            // Re-arm the OS entry for this new removal, without resetting its write budget.
+            BootJobService.scheduleRetry(context)
+            return
+        }
+        if (!p.edit().putString(KEY_PROCESS_EVENT, token).putString(KEY_PENDING, token)
+                .putLong(KEY_RESTART_AT, now).putInt(KEY_RESTART_ATTEMPTS, 0).remove(KEY_RESTART_LAST)
+                .putBoolean(KEY_RESTART_RECOVERED, false).commit()) return
+        append(context, "process_recovery_pending", "task_or_process_removed", token)
+        BootJobService.scheduleRetry(context)
+        requestRecovery(context, "process_removed", delayedCheck = true)
     }
 
     @Synchronized
@@ -398,17 +623,40 @@ object A11yRestore {
             "my_package_replaced" -> A11yRestorePolicy.eventToken(event, runCatching {
                 context.packageManager.getPackageInfo(context.packageName, 0).versionCode.toLong()
             }.getOrDefault(0L))
-            else -> event.takeIf { it.startsWith("boot:") || it.startsWith("my_package_replaced:") } ?: return
+            else -> event.takeIf { it.startsWith("boot:") || it.startsWith("framework:") || it.startsWith("my_package_replaced:") } ?: return
         }
         // 即使此刻正常也保留延时复核：系统可能在 boot detected 之后才清名单。
         val p = prefs(context)
-        val shouldSchedule = A11yRestorePolicy.shouldSchedule(token, p.getString(KEY_PENDING, null), p.getString(KEY_ATTEMPTED, null))
-        p.edit().putString(KEY_PENDING, token).commit()
+        val shouldSchedule = token != p.getString("last_restart_event", null) ||
+            A11yRestorePolicy.shouldSchedule(token, p.getString(KEY_PENDING, null), p.getString(KEY_ATTEMPTED, null))
+        // A duplicate/previously completed event cannot open another authorization recovery window.
+        val fresh = token != p.getString("last_restart_event", null)
+        if (A11yRestorePolicy.processWindow(p.getString(KEY_PENDING, null),
+                p.getLong(KEY_RESTART_AT, -1L), SystemClock.elapsedRealtime()) &&
+            !token.startsWith("framework:")) {
+            // Some ROMs replay BOOT_COMPLETED on cold launch. It must not overwrite the
+            // cleanup token or give its finite retry budget another fresh start.
+            append(context, "system_event_deferred", token, "process_recovery_pending")
+            return
+        }
+        val edit = p.edit().putString(KEY_PENDING, token)
+        if (fresh && (token.startsWith("boot:") || token.startsWith("framework:"))) {
+            edit.putString("last_restart_event", token).putLong(KEY_RESTART_AT, SystemClock.elapsedRealtime())
+                .putInt(KEY_RESTART_ATTEMPTS, 0).remove(KEY_RESTART_LAST)
+                .putBoolean(KEY_RESTART_RECOVERED, false).putBoolean(KEY_UNKNOWN, false)
+        }
+        edit.commit()
         append(context, token.substringBefore(':'), "system_event_$token", if (isMainAuthorized(context)) "already_authorized" else "detected_off")
         if (shouldSchedule && com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) {
             com.sheepskip.app.priv.AutomationRuntime.checkEvent(context, token)
         } else if (shouldSchedule) requestRecovery(context, token, delayedCheck = true)
         BootJobService.scheduleRetry(context)
+    }
+
+    fun onFrameworkReady(context: Context) {
+        // The old process-local input target may be dead even while its privileged server lives.
+        com.sheepskip.app.priv.PrivilegedTouch.frameworkRecreated()
+        markSystemEvent(context, "framework:${SystemClock.elapsedRealtime()}")
     }
 
     fun onSettingsChanged(context: Context) {
@@ -424,7 +672,11 @@ object A11yRestore {
         lastObservedAuthorized = on
         if (on && (!isExplicitOff(context) || wasOff)) {
             // Only an observed off-to-on edge clears an intentional stop, not a stale ON callback.
-            p.edit().putBoolean(KEY_OFF, false).putBoolean(KEY_ON, true).putBoolean(KEY_UNKNOWN, false).commit()
+            val edit = p.edit().putBoolean(KEY_OFF, false).putBoolean(KEY_ON, true).putBoolean(KEY_UNKNOWN, false)
+            if (wasOff && !repairing && !p.contains("recovery_awaiting_bind")) {
+                edit.remove(KEY_RESTART_BLOCKED).remove(KEY_RESTART_RECOVERED)
+            }
+            edit.commit()
             com.sheepskip.app.data.Settings(context).silentMode = false
         }
         if (!on && SystemClock.elapsedRealtime() < shortcutOffUntil) {
@@ -438,7 +690,15 @@ object A11yRestore {
             append(context, "explicit_user_disable", "volume_shortcut", "observed")
             return
         }
-        if (!on) p.edit().putBoolean(KEY_UNKNOWN, true).commit()
+        if (!on && !repairing) {
+            val edit = p.edit().putBoolean(KEY_UNKNOWN, true).putBoolean(KEY_OWNER_BOUND, false)
+            if (A11yRestorePolicy.revokeAfterRecovery(p.getBoolean(KEY_RESTART_RECOVERED, false),
+                    repairing, isExplicitOff(context))) {
+                edit.putBoolean(KEY_RESTART_BLOCKED, true)
+                append(context, "recovery_stopped", "revoked_after_recovery", "waiting_user_enable")
+            }
+            edit.commit()
+        }
         append(context, "settings_observed", if (on) "enabled_and_listed" else "external_unknown", if (on) "on" else "off_or_unknown")
         if (!on) requestRecovery(context, "settings_changed")
     }
@@ -487,8 +747,75 @@ object A11yRestore {
         val app = context.applicationContext
         postRecovery { recover(app, reason, true) }
     }
+
+    /** Restore after our own scoped suspension; explicit user stop still wins. */
+    fun restoreAfterScopedPause(context: Context, current: () -> Boolean = { true }, onDone: (Boolean) -> Unit = {}) {
+        val app = context.applicationContext
+        postRecovery {
+            val ok = runCatching { restoreScoped(app, current) }.getOrElse {
+                append(app, "scoped_resume_result", "scoped_pause_exit", "failed:${it.javaClass.simpleName}")
+                false
+            }
+            Handler(Looper.getMainLooper()).post { onDone(ok) }
+        }
+    }
+
+    @Synchronized
+    internal fun cancelScopedResume(context: Context) {
+        val p = prefs(context)
+        if (p.getString("recovery_awaiting_bind", null) == "scoped_pause_exit")
+            p.edit().remove("recovery_awaiting_bind").commit()
+    }
+
+    @Synchronized
+    private fun restoreScoped(context: Context, current: () -> Boolean): Boolean {
+        fun allowed() = !stopping && !isExplicitOff(context) && current() &&
+            !com.sheepskip.app.priv.AutomationRuntime.isSelected(context) &&
+            !com.sheepskip.app.data.Settings(context).silentMode &&
+            com.sheepskip.app.priv.ScopedServiceController.blocks(context)
+        if (!allowed() || !SkipService.canWriteSecure(context)) return false
+        val p = prefs(context)
+        val list = currentList(context) ?: return false
+        val selected = list.firstNotNullOfOrNull { entry ->
+            ComponentName.unflattenFromString(entry)?.takeIf {
+                it.packageName == context.packageName && it.className in A11yRestorePolicy.mainServices
+            }?.className
+        } ?: preferredServiceName()
+        if (selected in A11yRestorePolicy.internalServices && !setInternalComponentState(context, selected, true)) return false
+        if (!awaitServiceRegistration(context, selected)) return false
+        val latest = currentList(context) ?: return false
+        val next = A11yRestorePolicy.withoutOwn(latest, context.packageName) + component(context, selected).flattenToString()
+        if (!allowed()) return false
+        val wrote = Settings.Secure.putString(context.contentResolver, KEY_LIST, next.distinct().joinToString(":")) &&
+            Settings.Secure.putInt(context.contentResolver, KEY_ENABLED, 1)
+        val authorized = wrote && isMainAuthorized(context)
+        // recordBind shares this monitor; authorization alone never releases the scoped hold.
+        if (authorized) p.edit().putString("recovery_awaiting_bind", "scoped_pause_exit").commit()
+        append(context, "scoped_resume_result", "scoped_pause_exit", if (authorized) "authorization_restored_waiting_bind" else "write_failed")
+        return authorized
+    }
+
     fun restore(context: Context): Boolean = recover(context, "self_check", false)
     fun tryRecover(context: Context): Boolean = recover(context, "persistent_job", false)
+
+    internal fun mayScheduleRecovery(context: Context): Boolean = !isExplicitOff(context) &&
+        (shouldRun(context) || prefs(context).getBoolean(KEY_ON, false) &&
+            !prefs(context).getBoolean(KEY_RESTART_BLOCKED, false) &&
+            A11yRestorePolicy.recoveryWindow(prefs(context).getString(KEY_PENDING, null),
+                prefs(context).getLong(KEY_RESTART_AT, -1L), SystemClock.elapsedRealtime()))
+
+    private fun scheduleRestartCheck(context: Context, delay: Long) {
+        val token = prefs(context).getString(KEY_PENDING, null) ?: return
+        val key = "$token:${prefs(context).getInt(KEY_RESTART_ATTEMPTS, 0)}"
+        if (scheduledRestart == key) return
+        scheduledRestart = key
+        postRecovery(delay) {
+            if (scheduledRestart != key) return@postRecovery
+            scheduledRestart = null
+            if (prefs(context).getString(KEY_PENDING, null) == token)
+                recover(context, "restart_retry", false)
+        }
+    }
 
     @Synchronized
     private fun recover(context: Context, reason: String, forceRebind: Boolean): Boolean {
@@ -503,19 +830,133 @@ object A11yRestore {
         val enabled = enabledFlag(context) ?: return false
         val authorized = enabled && containsMain(context, list)
         if (authorized && !p.getBoolean(KEY_OFF, false)) p.edit().putBoolean(KEY_ON, true).commit()
-        val needsRebind = forceRebind || A11yRestorePolicy.shouldRebindDisconnected(
-            authorized, SkipService.instance != null,
-            reason.endsWith("_settled") || reason == "persistent_job" || reason == "self_check")
+        val restart = A11yRestorePolicy.restartWindow(p.getString(KEY_PENDING, null),
+            p.getLong(KEY_RESTART_AT, -1L), SystemClock.elapsedRealtime())
+        val cleanup = A11yRestorePolicy.processWindow(p.getString(KEY_PENDING, null),
+            p.getLong(KEY_RESTART_AT, -1L), SystemClock.elapsedRealtime())
+        val windowed = restart || cleanup
+        val needsRebind = forceRebind || (restart && p.getString(KEY_PENDING, "").orEmpty().startsWith("framework:") &&
+            p.getInt(KEY_RESTART_ATTEMPTS, 0) == 0 && !p.contains("recovery_awaiting_bind")) ||
+            A11yRestorePolicy.shouldRebindDisconnected(
+                authorized, SkipService.instance != null,
+                reason.endsWith("_settled") || reason == "persistent_job" || reason == "self_check" ||
+                    reason == "restart_retry")
+        val settledRebindCheck = reason.endsWith("_settled") || reason == "persistent_job" ||
+            reason == "self_check" || reason == "restart_retry"
+        // If the exact accessibility component remains authorized, a missing binding can be
+        // caused by task removal/process death and can be repaired without a reboot token.
+        // A user disabling it in Settings removes that authorization and stays blocked.
+        val authorizedProcessRecovery = A11yRestorePolicy.shouldRecoverAuthorizedProcess(
+            authorized, SkipService.instance != null, settledRebindCheck || forceRebind) &&
+            !p.getBoolean(KEY_OFF, false)
+        val externalUnknown = p.getBoolean(KEY_RESTART_BLOCKED, false) ||
+            (!restart && p.getBoolean(KEY_UNKNOWN, false) && !authorized)
         val decision = A11yRestorePolicy.decide(p.getBoolean(KEY_OFF, false), p.getBoolean(KEY_ON, false),
-            p.getBoolean(KEY_UNKNOWN, false), p.contains(KEY_PENDING), authorized, SkipService.canWriteSecure(context), needsRebind)
-        // 普通模式交由系统重新绑定，后台检查不改授权名单、总开关或豁免设置。
+            externalUnknown, windowed || authorizedProcessRecovery, authorized,
+            SkipService.canWriteSecure(context), needsRebind)
+        fun stillAllowed() = epoch == recoveryEpoch.get() && !stopping && !isExplicitOff(context) &&
+            !com.sheepskip.app.data.Settings(context).silentMode &&
+            !(cleanup && prefs(context).getBoolean(KEY_UNKNOWN, false)) &&
+            !com.sheepskip.app.priv.AutomationRuntime.isSelected(context) &&
+            !com.sheepskip.app.priv.ScopedServiceController.blocks(context)
         if (epoch != recoveryEpoch.get() || stopping || isExplicitOff(context)) return false
-        if (decision.reason == "already_authorized" &&
-            A11yRestorePolicy.shouldClearPendingAfterSettledCheck(authorized, reason.endsWith("_settled"))) {
-            p.edit().remove(KEY_PENDING).commit()
+        if (!decision.shouldAttempt) {
+            // A short successful bind does not reset the restart budget or revocation latch.
+            if (windowed && authorized && !p.getBoolean(KEY_RESTART_BLOCKED, false)) {
+                val delay = A11yRestorePolicy.restartRetryDelay(p.getLong(KEY_RESTART_AT, -1L),
+                    p.getInt(KEY_RESTART_ATTEMPTS, 0), SystemClock.elapsedRealtime(),
+                    p.getLong(KEY_RESTART_LAST, -1L))
+                if (delay != null && delay > 0L) scheduleRestartCheck(context, delay)
+            }
+            append(context, "recovery_check", reason, decision.reason)
+            return authorized && !needsRebind && SkipService.instance != null
         }
-        append(context, "recovery_check", reason, decision.reason)
-        return authorized && !needsRebind && isMainAuthorized(context)
+        if (p.getBoolean(KEY_RESTART_BLOCKED, false)) return false
+        // Rebinding an already-authorized process is a separate, finite path. It must not
+        // require a boot/framework token or consume the reboot retry counters.
+        val delay = if (windowed) A11yRestorePolicy.restartRetryDelay(
+            p.getLong(KEY_RESTART_AT, -1L), p.getInt(KEY_RESTART_ATTEMPTS, 0),
+            SystemClock.elapsedRealtime(), p.getLong(KEY_RESTART_LAST, -1L)) else 0L
+        if (delay == null) {
+            append(context, "recovery_stopped", reason, "restart_attempts_exhausted")
+            return false
+        }
+        if (delay > 0L) {
+            scheduleRestartCheck(context, delay)
+            return false
+        }
+        if (repairing || !acquireAutomaticRecovery(context, reason)) return false
+        val attemptSaved = if (windowed) p.edit()
+            .putInt(KEY_RESTART_ATTEMPTS, p.getInt(KEY_RESTART_ATTEMPTS, 0) + 1)
+            .putLong(KEY_RESTART_LAST, SystemClock.elapsedRealtime()).commit() else true
+        if (!attemptSaved) return false
+        repairing = true
+        var removedOwn: List<String> = emptyList()
+        try {
+            // Retire only our old execution owner on its main lane; never mutate another service.
+            val old = SkipService.instance
+            if (old != null) {
+                val retired = java.util.concurrent.CountDownLatch(1)
+                Handler(Looper.getMainLooper()).post {
+                    try { if (stillAllowed() && SkipService.instance === old) old.retireForFrameworkRestart() }
+                    finally { retired.countDown() }
+                }
+                if (!retired.await(2, java.util.concurrent.TimeUnit.SECONDS)) return false
+            }
+            val selected = list.firstNotNullOfOrNull { entry ->
+                ComponentName.unflattenFromString(entry)?.takeIf {
+                    it.packageName == context.packageName && it.className in A11yRestorePolicy.mainServices
+                }?.className
+            } ?: A11yRestorePolicy.STANDARD_SERVICE
+            if (selected in A11yRestorePolicy.internalServices &&
+                !setInternalComponentState(context, selected, true)) return false
+            if (!awaitServiceRegistration(context, selected) || !stillAllowed()) return false
+            val cr = context.contentResolver
+            if (needsRebind && containsMain(context, currentList(context) ?: return false)) {
+                val before = currentList(context) ?: return false
+                val others = A11yRestorePolicy.withoutOwn(before, context.packageName)
+                if (!Settings.Secure.putString(cr, KEY_LIST, others.joinToString(":"))) return false
+                removedOwn = before.filterNot { it in others }
+                // One finite handoff delay on the background lane, not a polling/heartbeat loop.
+                SystemClock.sleep(800L)
+            }
+            if (!stillAllowed()) return false
+            val latest = currentList(context) ?: return false
+            val next = A11yRestorePolicy.withoutOwn(latest, context.packageName) +
+                component(context, selected).flattenToString()
+            val wrote = stillAllowed() && Settings.Secure.putString(cr, KEY_LIST, next.joinToString(":")) &&
+                stillAllowed() && (enabledFlag(context) == true || Settings.Secure.putInt(cr, KEY_ENABLED, 1))
+            val restored = wrote && isMainAuthorized(context)
+            p.edit().putString(KEY_ATTEMPTED, p.getString(KEY_PENDING, reason)).commit()
+            if (restored) {
+                removedOwn = emptyList()
+                p.edit().putBoolean(KEY_UNKNOWN, false).putString("recovery_awaiting_bind", reason).commit()
+                append(context, "recovery_result", reason, "authorization_restored_waiting_bind")
+                // Binding confirmation is recorded by recordBind, never inferred from a settings write.
+                requestRecovery(context, reason, delayedCheck = true)
+            } else append(context, "recovery_result", reason, "write_failed")
+            return false
+        } catch (error: Exception) {
+            append(context, "recovery_result", reason, "failed_${error.javaClass.simpleName}")
+            return false
+        } finally {
+            // A failed handoff must not lose the pre-existing own entry. Merge current others,
+            // and never roll back over a newer user stop or mode change.
+            if (removedOwn.isNotEmpty() && stillAllowed()) runCatching {
+                val latest = currentList(context) ?: return@runCatching
+                val restored = (latest + removedOwn).distinct()
+                if (latest != restored) Settings.Secure.putString(context.contentResolver, KEY_LIST, restored.joinToString(":"))
+                append(context, "recovery_rollback", reason,
+                    if (currentList(context)?.containsAll(removedOwn) == true) "own_entry_restored" else "failed")
+            }
+            repairing = false
+            val now = SystemClock.elapsedRealtime()
+            val nextDelay = A11yRestorePolicy.restartRetryDelay(p.getLong(KEY_RESTART_AT, -1L),
+                p.getInt(KEY_RESTART_ATTEMPTS, 0), now, p.getLong(KEY_RESTART_LAST, -1L))
+            if (stillAllowed() && !p.getBoolean(KEY_RESTART_BLOCKED, false) && nextDelay != null &&
+                A11yRestorePolicy.recoveryWindow(p.getString(KEY_PENDING, null), p.getLong(KEY_RESTART_AT, -1L), now))
+                scheduleRestartCheck(context, nextDelay)
+        }
     }
 
     /** 历史安装入口：只允许显式后台调用，不在 Application 或绑定回调里自动探测 root。 */

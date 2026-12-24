@@ -36,7 +36,7 @@ sealed interface MatchInput {
         val source: ForegroundSource,
         val identity: ForegroundIdentity,
         val windowId: Int? = null,
-        // Present only for an active-window root read with task-stack evidence available.
+        // Present only for a corroborated active-window root read, never an event source.
         val activeRootLauncherAppId: String? = null,
     ) : MatchInput
 

@@ -431,6 +431,7 @@ fun HomePage(
         }
 
         Spacer(Modifier.height(LsSpace.groupBefore))
+        Spacer(Modifier.height(LsSpace.groupAfter))
 
         /*
          * 最近跳过（2026-11-20 用户纠正：是**最近 10 条跳过记录**，不是 Top10）。

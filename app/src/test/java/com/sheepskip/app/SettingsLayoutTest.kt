@@ -12,6 +12,175 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SettingsLayoutTest {
+    @Test fun homeStatsShareMetricCardInsetsAndKeepTheSameMinimumHeight() {
+        val components = File("src/main/java/com/sheepskip/app/ui/Components.kt").readText()
+        val stat = components.substringAfter("fun StatTile(").substringBefore("fun SubMetric(")
+        val metric = components.substringAfter("fun SubMetric(").substringBefore("fun StatusDot(")
+        for (card in listOf(stat, metric)) {
+            assertTrue(card.contains("padding = LsSpace.page"))
+            assertTrue(card.contains("heightIn(min = 96.dp)"))
+            assertTrue(card.contains("Spacer(Modifier.weight(1f))"))
+        }
+        assertFalse(stat.contains("padding = 12.dp"))
+        assertTrue(stat.contains("if (value == null)"))
+    }
+
+    @Test fun sectionAndCardSubtitlesStayInlineAndSmallBadgesNeverWrap() {
+        val components = File("src/main/java/com/sheepskip/app/ui/Components.kt").readText()
+        val description = components.substringAfter("fun ExpandableDescription(").substringBefore("/** 设置行")
+        assertTrue(description.contains("maxLines = if (expanded) Int.MAX_VALUE else 1"))
+        assertTrue(description.contains("onTextLayout = { if (!expanded) overflows = it.hasVisualOverflow }"))
+        assertTrue(description.contains("KeyboardArrowDown"))
+        assertTrue(components.substringAfter("fun SettingRow(").substringBefore("/**\n * 羊跳跳开关")
+            .contains("Column(Modifier.weight(1f))"))
+        val badge = components.substringAfter("fun TinyBadge(").substringBefore("/**\n * 全局弹窗")
+        assertTrue(badge.contains("maxLines = 1, overflow = TextOverflow.Ellipsis"))
+        val section = components.substringAfter("fun SectionHeader(").substringBefore("/**\n * 统计小卡")
+        assertTrue(section.contains("Spacer(Modifier.width(8.dp))"))
+        assertFalse(section.contains("Column(Modifier.weight(1f))"))
+        val rulesPage = File("src/main/java/com/sheepskip/app/ui/pages/RulesPage.kt").readText()
+        assertFalse(rulesPage.contains("SectionHeader(\"应用白名单\""))
+        assertFalse(rulesPage.contains("private fun WhitelistDialog("))
+        val settingRow = components.substringAfter("fun SettingRow(").substringBefore("/**\n * 羊跳跳开关")
+        assertTrue(settingRow.contains("Column(Modifier.weight(1f))"))
+        assertTrue(settingRow.contains("ExpandableDescription(subtitle, color = c.textSecondary)"))
+        val rules = File("src/main/java/com/sheepskip/app/ui/pages/RulesPage.kt").readText()
+        val subscription = rules.substringAfter("val busy = updating != null || probing").substringBefore("// ---- 全屏品牌广告")
+        val header = rules.substringAfter("private fun RuleCardHeader(").substringBefore("internal fun RulesPage(")
+        assertTrue(header.contains("Row(Modifier.fillMaxWidth()"))
+        assertTrue(header.contains("FlowRow(Modifier.weight(1f),"))
+        assertTrue(header.contains("TinyBadge(badge)\n        }\n        action()"))
+        val title = subscription.substringBefore("FlowRow(Modifier.fillMaxWidth()")
+        assertTrue(title.contains("RuleCardHeader(\"GKD订阅源\", \"仅供学习测试\")"))
+        assertTrue(title.contains("GreenPill(if (busy)"))
+        val details = subscription.substringAfter("FlowRow(Modifier.fillMaxWidth()").substringBefore("Text(\"主订阅\${stats.main}")
+        assertTrue(details.contains("horizontalArrangement = Arrangement.SpaceBetween"))
+        assertTrue(details.contains("maxItemsInEachRow = if (LocalDensity.current.fontScale >= 1.5f) 1 else 2"))
+        assertTrue(details.substringAfter("主订阅源 · id").contains("GreenPill(\"修改订阅源\""))
+        assertTrue(subscription.contains("主订阅\${stats.main}条·辅助源\${stats.auxiliary}条·自定义\${stats.local}条"))
+        assertTrue(subscription.contains("if (busy) \"更新中…\" else \"更新\""))
+        assertTrue(subscription.contains("GreenPill(\"修改订阅源\""))
+        assertTrue(rules.contains("LSHorizontalDivider()\n                    SettingRow(title = \"自定义名单\""))
+        assertFalse(subscription.contains("if (expanded)"))
+        assertFalse(subscription.contains("KeyboardArrowDown"))
+        assertTrue(subscription.contains("maxLines = 1, overflow = TextOverflow.Ellipsis"))
+        val fallback = rules.substringAfter("// ---- 全屏品牌广告").substringBefore("val customCount =")
+        assertTrue(fallback.contains("RuleCardHeader(\"全局开屏广告\", \"默认启用\") {\n                        LSSwitch(checked = settings.fallbackEnabled)"))
+    }
+
+    @Test fun appsFilterSharesOnlyTheSearchRowAndKeepsSymmetricPageInsets() {
+        val source = File("src/main/java/com/sheepskip/app/ui/pages/AppsPage.kt").readText()
+        val pinned = source.substringAfter("if (apps.isNotEmpty()) {").substringBefore("private fun AppRow(")
+        assertTrue(pinned.contains("padding(horizontal = LsSpace.page)"))
+        assertTrue(pinned.contains("trailing = {") && pinned.contains("AppsFilterMenu("))
+        assertTrue(pinned.contains("buttonSize = 48.dp"))
+        assertFalse(pinned.contains("Alignment.CenterEnd") || pinned.contains("padding(end = 44.dp)"))
+        val area = source.substringAfter("private fun AppSearchArea(")
+        val row = area.substringAfter("Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically")
+            .substringBefore("Spacer(Modifier.height(LsSpace.listGap))")
+        assertTrue(row.contains(".weight(1f)") && row.contains(".height(48.dp)"))
+        assertTrue(row.contains("trailing?.invoke()"))
+        assertFalse(row.contains("padding(horizontal = 4.dp)"))
+        assertTrue(area.indexOf("trailing?.invoke()") < area.indexOf("countText ?:"))
+    }
+
+    @Test fun scopedCloseHasOneFullDescriptionAndReusesAppsSearchFilterRow() {
+        val source = File("src/main/java/com/sheepskip/app/ui/pages/AppsPage.kt").readText()
+        val page = source.substringAfter("internal fun CompanionScopePage(").substringBefore("private val IconBg")
+        val description = "需要WSS授权以及可用的ADB/Shizuku/Root授权以监听目标应用的运行状态，启用后静默常驻通知栏，以便恢复服务。"
+        assertEquals(1, page.windowed(description.length).count { it == description })
+        assertTrue(page.contains("SettingRow(title = \"启用局部关闭\","))
+        assertFalse(page.contains("subtitle = runtime.message") || page.contains("ExpandableDescription("))
+        assertFalse(page.contains("需要实际 WSS 授权"))
+        assertTrue(page.contains("LSSwitch(checked = settings.scopedServiceEnabled"))
+        assertTrue(page.contains("settings.scopedServiceEnabled && !runtime.available"))
+        assertTrue(page.contains("当前未生效："))
+        assertTrue(page.contains("SectionHeader(\"要关闭的应用\")"))
+        assertFalse(page.contains("SectionHeader(\"应用范围\""))
+        val search = page.substringAfter("AppSearchArea(query,").substringBefore("if (error != null)")
+        assertTrue(search.contains("trailing = {") && search.contains("AppsFilterMenu("))
+        assertTrue(search.contains("buttonSize = 48.dp"))
+        assertFalse(page.substringBefore("AppSearchArea(query,").contains("AppsFilterMenu("))
+    }
+
+    @Test fun settingsContactLinksAreActionableAndFaqAndGroupTextAreSelectable() {
+        val about = File("src/main/java/com/sheepskip/app/ui/pages/AboutPage.kt").readText()
+        assertTrue(about.contains("PageHeader(\"个性设置更顺手\")"))
+        assertFalse(about.contains("。\""))
+        assertTrue(about.contains("title = \"作者\"") && about.contains("Text(\"道清\""))
+        assertTrue(about.contains("fun followAuthor() = openLink(\"https://www.coolapk.com/u/54937\", \"作者酷安主页\")"))
+        val author = about.substringAfter("title = \"作者\"").substringBefore("title = \"数据存储\"")
+        assertTrue(author.contains("GreenPill(\"关注\", onClick = { followAuthor() }, small = true)"))
+        assertFalse(about.contains("showAuthorQr") || about.contains("author_wechat_qr"))
+        assertFalse(about.contains("mp.weixin.qq.com") || about.contains("weixin.qq.com/r/mp/"))
+        assertFalse(about.contains("com.tencent.mm") || about.contains("关注公众号"))
+        assertTrue(about.contains("https://qm.qq.com/q/SAh44tCXGa"))
+        assertTrue(about.contains("GreenPill(\"申请加入\""))
+        val group = about.substringAfter("Text(\"交流反馈群\"").substringBefore("GreenPill(\"申请加入\"")
+        assertTrue(group.contains("SelectionContainer") && group.contains("1132870600"))
+        assertTrue(about.contains("上岛显示提示语、跳过次数等"))
+        val faq = File("src/main/java/com/sheepskip/app/ui/pages/FaqPage.kt").readText()
+        assertTrue(faq.substringAfter("private fun FaqItem(").contains("SelectionContainer(Modifier.weight(1f))"))
+        assertTrue(faq.contains("SelectionContainer {\n                        Text(\n                            body.replace"))
+        val setting = File("src/main/java/com/sheepskip/app/ui/Components.kt").readText()
+            .substringAfter("fun SettingRow(").substringBefore("/**\n * 羊跳跳开关")
+        assertTrue(setting.contains("maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis"))
+    }
+
+    @Test fun appDetailCategoryCountFollowsNameAndDescriptionPrecedesSourceAndHits() {
+        val source = File("src/main/java/com/sheepskip/app/ui/pages/AppDetailPage.kt").readText()
+        val title = source.substringAfter("Text(t.label,").substringBefore("if (hasContent) TypeHitHistory")
+        assertTrue(title.contains("Spacer(Modifier.width(LsSpace.listGap))"))
+        assertTrue(title.contains("\"\$enabledCount/\$count\""))
+        assertFalse(title.contains("Spacer(Modifier.weight(1f))"))
+        val group = source.substringAfter("// 组名是").substringBefore("LSSwitch(\n                                        checked = groupOn")
+        assertTrue(group.indexOf("Text(desc,") in 0 until group.indexOf("val source = rs.first().nativeSourceKey"))
+        assertTrue(group.indexOf("val source = rs.first().nativeSourceKey") < group.indexOf("val stats ="))
+        assertTrue(group.contains("padding(start = LsSpace.listGap, top = 4.dp)"))
+        assertTrue(group.contains("Modifier.weight(1f, fill = false)"))
+    }
+
+    @Test fun appDetailWhitelistSpacingIsSymmetricAndCustomRowsAlignWithSubscriptions() {
+        val source = File("src/main/java/com/sheepskip/app/ui/pages/AppDetailPage.kt").readText()
+        val before = source.substringBefore("// 白名单优先").trimEnd()
+        val after = source.substringAfter("// 白名单优先").substringBefore("if (manualRules.isNotEmpty())").trimEnd()
+        assertTrue("白名单卡片上方使用公共卡间距", before.endsWith("Spacer(Modifier.height(LsSpace.card))"))
+        assertTrue("白名单卡片下方使用同一间距", after.endsWith("Spacer(Modifier.height(LsSpace.card))"))
+        val children = source.substringAfter("AnimatedVisibility(visible = tExpanded)")
+        val custom = children.substringAfter("tCustom.forEach { rule ->").substringBefore("tGroups.forEach")
+        val groups = children.substringAfter("tGroups.forEach")
+        val textInset = "Column(Modifier.weight(1f).padding(start = LsSpace.listGap, end = LsSpace.listGap))"
+        assertTrue("自定义规则文字与订阅规则使用相同内边距", custom.contains(textInset))
+        assertTrue(groups.contains(textInset))
+        assertTrue("只缩进文字列，开关保持靠右", custom.contains("Row(Modifier.fillMaxWidth().padding(vertical = LsSpace.listGap)"))
+    }
+
+    @Test fun quickPopupCommitsInPlaceAndManualCardsShowTitleAndConfirmedTrash() {
+        val source = File("src/main/java/com/sheepskip/app/ui/pages/AppDetailPage.kt").readText()
+        val dialog = source.substringAfter("// 参考李跳跳：").substringBefore("fun AppIconLarge(")
+        assertFalse(source.contains("onAddRule"))
+        assertTrue(dialog.contains("GkdRuleDocument.quickPopupRule("))
+        assertTrue(dialog.contains("Text(\"窗口文案或控件id\","))
+        val settings = File("src/main/java/com/sheepskip/app/ui/pages/AboutPage.kt").readText()
+        assertTrue(settings.contains("SectionHeader(\"增强保活\", hint = \"增强后台运行的稳定性\")"))
+        assertTrue(dialog.contains("要关闭的弹窗文案、控件id"))
+        assertTrue(dialog.contains("RadioButton(selected = backClose"))
+        assertTrue(dialog.contains("val useBack = backClose"))
+        assertTrue(dialog.contains("createdAt, useBack"))
+        assertTrue(dialog.contains("store.upsertUserRule(rule, confirmed = true)"))
+        assertTrue(dialog.indexOf("store.upsertUserRule") < dialog.indexOf("showAddDialog = false\n                            Toast"))
+        assertTrue(dialog.contains("withContext(Dispatchers.IO)") && dialog.contains("if (!saving)"))
+        assertTrue(dialog.contains("repo.reloadLocal()") && dialog.contains("AppState.userRules.value = repo.localUser()"))
+        assertTrue(dialog.contains("saveError = e.message") && dialog.contains("val createdAt = remember(pkg)"))
+        assertFalse(dialog.contains("onBack()") || dialog.contains("AddRulePage("))
+        val cards = source.substringAfter("if (manualRules.isNotEmpty())").substringBefore("// 逐类型设置")
+        assertTrue(cards.contains("SectionHeader(\"自定义规则\")") && cards.contains("LSCard("))
+        assertTrue(cards.contains("customRuleTitle(rule.note.ifBlank"))
+        assertTrue(cards.contains("pendingDelete = rule") && cards.contains("Icons.Outlined.Delete"))
+        assertTrue(source.contains("store.deleteManualRule(pkg, rule.id)"))
+        assertTrue(source.indexOf("// 白名单优先") < source.indexOf("if (manualRules.isNotEmpty())"))
+    }
+
     @Test fun recordingEntryIsHiddenWhileExistingBatchCardsHaveConfirmedDeletion() {
         val root = File("src/main/java/com/sheepskip/app")
         val page = root.resolve("ui/pages/RulesPage.kt").readText()
@@ -192,7 +361,7 @@ class SettingsLayoutTest {
         val rules = pages.resolve("RulesPage.kt").readText()
         assertTrue(rules.contains("SectionHeader(\"规则设置\", hint = \"支持自定义订阅源与规则\")"))
         assertEquals(1, Regex("规则总数").findAll(rules).count())
-        assertTrue(rules.contains("辅助去重新增 \${stats.auxiliary} 条"))
+        assertTrue(rules.contains("主订阅\${stats.main}条·辅助源\${stats.auxiliary}条·自定义\${stats.local}条"))
         assertFalse(rules.contains("含未启用规则"))
     }
 
@@ -243,8 +412,8 @@ class SettingsLayoutTest {
     }
 
     @Test fun oldGeneratedNotesUseConfirmedLabelWithoutChangingPersonalNotes() {
-        assertEquals("全屏广告 · 已确认", customRuleTitle("演示学习 · 全屏广告 · 用户确认"))
-        assertEquals("开屏广告 · 已确认", customRuleTitle("开屏广告 · 已确认"))
+        assertEquals("全屏广告·自建", customRuleTitle("演示学习 · 全屏广告 · 用户确认"))
+        assertEquals("开屏广告·自建", customRuleTitle("开屏广告 · 已确认"))
         assertEquals("学习助手 · 用户确认后关闭", customRuleTitle("学习助手 · 用户确认后关闭"))
     }
 
@@ -356,7 +525,7 @@ class SettingsLayoutTest {
         val snapshotEditor = editor.substringAfter("private fun SnapshotEditor(")
         assertTrue(snapshotEditor.indexOf("// 固定在滚动内容之外") < snapshotEditor.indexOf("else \"确认保存\""))
         assertFalse(editor.contains("保存草稿"))
-        assertTrue(editor.indexOf("layer.verify(id, edited)") in 0 until editor.indexOf("store.upsertLearnedRule(edited.copy(appName = name))"))
+        assertTrue(editor.indexOf("layer.verify(id, edited)") in 0 until editor.indexOf("store.saveSnapshotRule(edited.copy(appName = name), mode, expected)"))
         assertTrue(editor.contains("validation?.isSuccess == true"))
         assertTrue(editor.contains("validation = withContext(Dispatchers.Default)"))
         assertTrue(editor.contains("LaunchedEffect(frame, picked, original, edit)"))
@@ -377,6 +546,69 @@ class SettingsLayoutTest {
             assertTrue(source.contains("Icons.Outlined.Delete"))
             assertTrue(source.contains(".padding(11.dp), tint = c.textTertiary"))
         }
+    }
+
+    @Test fun snapshotImageLoaderIsReachableWithoutTappingAndKeepsNativeVerification() {
+        val editor = File("src/main/java/com/sheepskip/app/ui/pages/SavedLearningControls.kt").readText()
+        val fixed = editor.substringAfter("// 固定在滚动内容之外")
+        assertFalse(fixed.contains("OutlinePill("))
+        assertFalse(fixed.contains("分享快照"))
+        assertEquals(2, Regex("""Button\(enabled""").findAll(fixed).count())
+        assertTrue(fixed.contains("if (anchor) loadImageMarker()"))
+        assertTrue(editor.contains("SnapshotLearning.imageMarkers(frame.tree,target.first,frame.width,frame.height)"))
+        assertTrue(editor.contains("choices.singleOrNull()?.takeIf { it.selector != null }"))
+        assertTrue(editor.contains("LsAlertDialog(onDismissRequest = { imageChoices = null }"))
+        assertTrue(editor.contains("candidate.selector != null && !selecting"))
+        val model = File("src/main/java/com/sheepskip/app/engine/LearningSnapshotStore.kt").readText()
+        val loader = model.substringAfter("fun withImageMarker(").substringBefore("companion object")
+        assertTrue(loader.contains("SnapshotLearning.imageMarkers"))
+        assertTrue(loader.contains("SnapshotLearning.verify(tree,targetId,updated)"))
+        val modelSource = File("src/main/java/com/sheepskip/app/engine/SnapshotLearning.kt").readText()
+        val hitTest = modelSource.substringAfter("fun pick(tree: AiSnapshot,").substringBefore("fun anchor(")
+        assertTrue(hitTest.contains("ancestorContainers"))
+        assertTrue(hitTest.contains("branchContainers"))
+        assertTrue(hitTest.contains("outer.pid in ancestors(inner.id)"))
+        assertFalse(hitTest.contains("sortedByDescending { it.attr.int(\"index\")"))
+        assertFalse(modelSource.contains("structuralPath("))
+        assertTrue(loader.contains("MarkedRegion(marker.targetSelector,guard,checkNotNull(item.activity))"))
+    }
+
+    @Test fun snapshotListSharesSavedFilesDirectlyWithoutEditorButtonsOrExtraConsent() {
+        val root = File("src/main/java/com/sheepskip/app")
+        val source = root.resolve("ui/pages/SavedLearningControls.kt").readText()
+        val list = source.substringAfter("internal fun SavedLearningControls(").substringBefore("private sealed interface SnapshotView")
+        val editor = source.substringAfter("private fun SnapshotEditor(")
+        assertTrue(list.contains("onShare = if (saved.recording) null else ({ share(saved) })"))
+        assertTrue(list.contains("if (!idle || sharing != null || saved.recording) return"))
+        assertTrue(list.contains("archive.load(saved.savedAt)"))
+        assertTrue(list.contains("archive.load(saved.savedAt) == snapshot"))
+        assertTrue(list.contains("SnapshotShareFiles.write(context.cacheDir, snapshot"))
+        assertTrue(list.contains("includeScreenshot = snapshot.screenshotPng != null"))
+        assertTrue(list.contains("withContext(Dispatchers.IO)"))
+        assertTrue(list.contains("if (currentIdle)"))
+        assertTrue(list.contains("FileProvider.getUriForFile"))
+        assertTrue(list.contains("Intent.ACTION_SEND"))
+        assertTrue(list.contains("Intent.EXTRA_STREAM"))
+        assertTrue(list.contains("ClipData.newRawUri"))
+        assertTrue(list.contains("FLAG_GRANT_READ_URI_PERMISSION"))
+        assertFalse(list.contains("FLAG_GRANT_WRITE_URI_PERMISSION") || list.contains("startRecording"))
+        assertFalse(list.contains("validation?.isSuccess") || list.contains("SnapshotLearning.verify"))
+        assertFalse(source.contains("shareDialog") || source.contains("shareScreenshot"))
+        assertFalse(source.contains("分享快照？") || source.contains("继续分享"))
+        assertFalse(editor.contains("分享快照") || editor.contains("SnapshotShareFiles"))
+        val paths = File("src/main/res/xml/file_paths.xml").readText()
+        assertTrue(paths.contains("<cache-path name=\"snapshot_shares\" path=\"snapshot-shares/\" />"))
+        assertFalse(paths.contains("<root-path") || paths.contains("path=\".\""))
+    }
+
+    @Test fun snapshotCardAlignsIconMarginsWithoutShrinkingDeleteTouchTarget() {
+        val source = File("src/main/java/com/sheepskip/app/ui/pages/SavedLearningControls.kt").readText()
+        val card = source.substringAfter("internal fun LearningCard(").substringBefore("internal fun SavedLearningControls(")
+        assertTrue(card.contains("LSCard(padding = 0.dp)"))
+        assertTrue(card.contains("start = LsSpace.card, end = LsSpace.card - 11.dp"))
+        assertTrue(card.contains("Icons.Outlined.Share, \"分享快照\""))
+        assertTrue(card.contains("Icons.Outlined.Delete, deleteLabel, Modifier.size(44.dp)"))
+        assertTrue(card.contains(".clickable(enabled = enabled, onClick = onDelete).padding(11.dp)"))
     }
 
     @Test fun ruleCoverageEntryDoesNotClaimAutomaticLearning() {
@@ -437,7 +669,7 @@ class SettingsLayoutTest {
         val page = root.resolve("ui/pages/AppsPage.kt").readText().substringAfter("fun AppsPage(").substringBefore("private fun AppRow(")
         assertEquals(1, Regex("AppSearchArea\\(").findAll(page).count())
         assertFalse(page.contains("searchScrolledAway") || page.contains("108.dp"))
-        assertTrue(page.indexOf(".hazeSource(contentHaze)") in 0 until page.indexOf("CollapsingTitle("))
+        assertTrue(page.indexOf(".compatHazeSource(contentHaze)") in 0 until page.indexOf("CollapsingTitle("))
         assertTrue(page.indexOf("CollapsingTitle(") < page.indexOf("AppSearchArea("))
         assertTrue(page.contains("pinnedHeight = ") && page.contains(".onSizeChanged"))
         assertTrue(root.resolve("MainActivity.kt").readText().contains("if (mainPage && !appsTab)"))
@@ -470,7 +702,7 @@ class SettingsLayoutTest {
             val after = source.substringAfter("PageHeader(\"")
             if (page == "Home" || page == "About") {
                 assertFalse(after.substringBefore("GreenGradientCard").contains("Spacer("))
-                if (page == "About") assertTrue(after.startsWith("个性设置更顺手。\""))
+                if (page == "About") assertTrue(after.startsWith("个性设置更顺手\""))
             } else {
                 val gap = if (page == "Rules") "LsSpace.rulesGap" else "LsSpace.listGap"
                 assertTrue(source.contains(if (page == "Rules") "Arrangement.spacedBy(if (learningPage) LsSpace.card else LsSpace.rulesGap)" else "Arrangement.spacedBy($gap)"))
@@ -581,8 +813,8 @@ class SettingsLayoutTest {
         assertEquals(1, failed)
 
         val about = File("src/main/java/com/sheepskip/app/ui/pages/AboutPage.kt").readText()
-        assertTrue(about.contains("title = \"Github项目地址\""))
-        assertTrue(about.contains("Intent(Intent.ACTION_VIEW, android.net.Uri.parse(projectUrl))"))
+        assertTrue(about.contains("title = \"本项目Github源码\""))
+        assertTrue(about.contains("Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))"))
         assertTrue(about.contains("Intent.createChooser(intent, \"使用浏览器打开\")"))
         assertFalse(about.contains("CATEGORY_APP_BROWSER"))
         assertFalse(about.contains("resolveActivity(context.packageManager)"))
@@ -591,12 +823,13 @@ class SettingsLayoutTest {
 
     @Test fun statementPagesKeepLicensesAndSharedNavigation() {
         val about = File("src/main/java/com/sheepskip/app/ui/pages/AboutPage.kt").readText()
-        assertTrue(about.contains("title = \"Github项目地址\""))
+        assertTrue(about.contains("title = \"本项目Github源码\""))
         assertFalse(about.contains("title = \"无障碍快捷键\""))
         assertFalse(about.contains("始终使用浅色界面"))
         assertTrue(about.contains("onOpenStatement(kind)"))
         assertTrue(about.indexOf("SectionHeader(\"常见问题\"") < about.indexOf("KeepAliveSettings(settings,"))
         assertTrue(about.indexOf("KeepAliveSettings(settings,") < about.indexOf("SectionHeader(\"外观\""))
+        assertTrue(about.contains("subtitle = \"解锁更多权限，保活更稳定\""))
         val statement = File("src/main/java/com/sheepskip/app/ui/pages/StatementPage.kt").readText()
         assertTrue(statement.contains("SubpageHeader(title, onBack, scroll)"))
         assertTrue(statement.contains("SubpageIntro("))

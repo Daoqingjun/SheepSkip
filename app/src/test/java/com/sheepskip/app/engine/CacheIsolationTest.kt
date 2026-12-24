@@ -37,6 +37,34 @@ class CacheIsolationTest {
         } finally { file.delete() }
     }
 
+    @Test fun iconEncodingUsesZeroOffsetBufferAndPreservesRawPixels() {
+        val raw = byteArrayOf(0x33, 0x22, 0x11, 0xff.toByte(), 0x33, 0x2b, 0x22, 0x80.toByte())
+        var copies = 0
+        val encoded = AppIconCache.encodeIconBuffer(2, 1, raw.size) { pixels ->
+            assertEquals(0, pixels.position())
+            assertEquals(0, pixels.arrayOffset())
+            assertEquals(raw.size, pixels.remaining())
+            pixels.put(raw)
+            copies++
+        }
+        assertEquals(1, copies)
+        val data = java.nio.ByteBuffer.wrap(encoded)
+        assertEquals(2, data.int)
+        assertEquals(1, data.int)
+        val payload = ByteArray(raw.size)
+        data.get(payload)
+        assertArrayEquals(raw, payload)
+        assertFalse(data.hasRemaining())
+    }
+
+    @Test fun bitmapEncodingUsesTheTestedRawCopyPathNotArgbIntegerConversion() {
+        val source = File("src/main/java/com/sheepskip/app/data/AppIconCache.kt").readText()
+            .substringAfter("fun encodeIcon(bmp:").substringBefore("internal fun encodeIconBuffer(")
+        assertTrue(source.contains("encodeIconBuffer(bmp.width, bmp.height, bmp.byteCount)"))
+        assertTrue(source.contains("bmp.copyPixelsToBuffer(it)"))
+        assertFalse(source.contains("getPixels("))
+    }
+
     @Test fun apkInstallAndAssetChangesInvalidateIndependently() {
         val key = RuleCache.baselineKey(141, 100L, "asset-a")
         assertEquals(key, RuleCache.baselineKey(141, 100L, "asset-a"))

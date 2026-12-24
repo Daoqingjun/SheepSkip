@@ -244,7 +244,7 @@ internal class GkdExecutionHost(
         if (changed || definitionsChanged || suspended || foregroundState.screenResetPending) {
             val next = currentCatalog.summary(pkg)
             val value = ForegroundRuleSnapshot(TopActivity(pkg, activity),
-                blockMatch = !settings.isAppEnabled(pkg) || settings.isWhitelisted(pkg) || pkg == service.packageName ||
+                blockMatch = settings.blocksScopedMatch(pkg) || !settings.isAppEnabled(pkg) || settings.isWhitelisted(pkg) || pkg == service.packageName ||
                     pkg == launcher || pkg == "com.android.systemui", ruleSummary = next)
             val time = runtime.now()
             if (changed || foregroundState.screenResetPending) input.invalidatePage()
@@ -465,12 +465,35 @@ internal class GkdExecutionHost(
     }
 
     private sealed interface ActiveRoot {
-        data class Node(val node: AccessibilityNodeInfo) : ActiveRoot
+        data class Node(val node: AccessibilityNodeInfo, val activeWindowId: Int? = null) : ActiveRoot
         data class BlockedSystemUi(val windowId: Int) : ActiveRoot
     }
 
+    private fun activeAppWindowId(windows: List<android.view.accessibility.AccessibilityWindowInfo>): Int? =
+        GkdActiveAppWindow.select(windows.map {
+            GkdActiveAppWindow(it.id, it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION,
+                it.isActive, it.isFocused, Build.VERSION.SDK_INT < 30 || it.displayId == Display.DEFAULT_DISPLAY)
+        })
+
     /** Same non-privileged active-window proof as AndroidMatchHost around blocked SystemUI. */
     private fun readActiveRoot(): ActiveRoot? {
+        val launcherConflict = synchronized(lock) {
+            launcher.isNotBlank() && input.foreground.pending?.appId == launcher &&
+                input.foreground.confirmed.appId !in setOf(launcher, service.packageName, "com.android.systemui")
+        }
+        if (launcherConflict) {
+            // Only on this conflict: pair the root with unambiguous active/focus metadata
+            // before AND after the read. No source node or cached root carries this proof.
+            val proof = runCatching {
+                val windows = readWindows()
+                val id = activeAppWindowId(windows) ?: return@runCatching null
+                val node = windows.single { it.id == id }.root ?: return@runCatching null
+                if (node.windowId != id || activeAppWindowId(readWindows()) != id) return@runCatching null
+                ActiveRoot.Node(node.setGeneratedTime(), id)
+            }.getOrNull()
+            if (proof != null) return proof
+            // Missing/ambiguous window metadata keeps the original conservative confirmation path.
+        }
         val checkSystemUi = synchronized(lock) {
             input.foreground.pending?.appId == "com.android.systemui" ||
                 input.foreground.confirmed.appId == "com.android.systemui" ||
@@ -495,6 +518,7 @@ internal class GkdExecutionHost(
             if (rootRequest?.isCompleted == false && rootRequestPage === page) return rootRequest
             rootRequest?.cancel()
             rootRequestPage = page
+            val state = input.latestState
             scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 try {
                     RunLog.countWork(com.sheepskip.app.data.DiagnosticWork.ROOT_SUBMITTED)
@@ -513,13 +537,16 @@ internal class GkdExecutionHost(
                         }
                         return@launch
                     }
-                    val node = (result as ActiveRoot.Node).node
+                    val root = result as ActiveRoot.Node
+                    val node = root.node
                     val pkg = node.packageName?.toString() ?: return@launch
                     info(pkg)
                     val accepted = synchronized(lock) {
                         if (closed || !allowed() || catalog == null || revision != settings.revision.intValue ||
+                            root.activeWindowId != null && input.latestState !== state ||
                             !input.acceptRoot(page, node.windowId, pkg, coordinator.policy.value,
-                                rememberForSnapshot = pkg != launcher && pkg != service.packageName && pkg != "com.android.systemui")) false
+                                rememberForSnapshot = pkg != launcher && pkg != service.packageName && pkg != "com.android.systemui",
+                                activeWindowId = root.activeWindowId, launcherAppId = launcher)) false
                         else {
                             update()
                             rootNode = PageNode(input.page, node)
@@ -599,8 +626,8 @@ internal class GkdExecutionHost(
     private suspend fun query(work: MatchWork, byEvent: Boolean = false, forced: Boolean = false) {
         work.ensureCurrent()
         val start = synchronized(lock) {
-            if (!allowed() || closed || suspended || input.foreground.pending != null ||
-                revision != settings.revision.intValue) return
+            if (!allowed() || closed || suspended || settings.blocksScopedMatch(snapshot.topActivity.appId) ||
+                input.foreground.pending != null || revision != settings.revision.intValue) return
             QueryStart(snapshot, input.page, catalog, appRecordSession, activityRecordSession)
         }
         val value = start.snapshot
@@ -636,6 +663,9 @@ internal class GkdExecutionHost(
         context.queryRunId = work.id
         context.queryPage = start.page
         val nodes = object : RuleQueryNodes<AccessibilityNodeInfo> {
+            override fun alternativesKey(rule: ResolvedRule) = start.catalog?.snapshotAlternative(rule)
+            override fun alternativesRank(rule: ResolvedRule) = start.catalog?.identities?.get(rule)
+                ?.let(GkdRuleDocument::snapshotRank) ?: 0L
             override suspend fun root() = queryRootNode().also { if (it == null) requestRoot() }
             override fun appId(node: AccessibilityNodeInfo) = node.packageName?.toString()
             override suspend fun refresh(node: AccessibilityNodeInfo) = context.refresh(node)
@@ -683,14 +713,37 @@ internal class GkdExecutionHost(
                 var actionNode = node
                 return withContext(GkdActionGuard {
                     synchronized(lock) {
-                        !closed && !suspended && allowed() && input.page === start.page &&
+                        !closed && !suspended && allowed() && !settings.blocksScopedMatch(value.topActivity.appId) && input.page === start.page &&
                             input.foreground.pending == null && revision == settings.revision.intValue &&
                             input.isCurrentWindow(node.windowId, node.packageName?.toString()) &&
                             input.isCurrentWindow(actionNode.windowId, actionNode.packageName?.toString()) &&
                             enabled(value.topActivity.appId, model)
                     } && safeTarget() && actionAllowed(model, node) && (actionNode == node || actionAllowed(model, actionNode))
                 } + actionContext + (model.learnedTap?.let(::TapContext) ?: kotlin.coroutines.EmptyCoroutineContext)) {
-                    if (!SplashNodeClickPolicy.applies(value.topActivity.appId, model.category))
+                    // Article follow-up rules use native prerequisites only; guard the ad entry, not its menu.
+                    val adFlow = InAppAdActionSafety.flow(model, rule.parameters.preKeys)
+                    if (adFlow != null) {
+                        // Only inspect an already matched target; no follow-up polling or post-action reads.
+                        val size = li.gkd.app.util.ScreenUtils.getSize()
+                        val checked = reader.query {
+                            InAppAdTargetReader.inspect(adFlow, node,
+                                InAppAdActionSafety.Box(0, 0, size.width, size.height), context.rootCache.value,
+                                reader, coordinator.policy.value.rootWaitMillis)
+                        }
+                        val decision = checked.decision
+                        actionNode = checked.target
+                        if (!decision.allowed) {
+                            diagnostic("native.action", checkNotNull(decision.reason),
+                                value.topActivity.appId, model.id, "visibleArea" to decision.visibleArea,
+                                "fullArea" to decision.fullArea, "taskId" to work.id,
+                                "status" to decision.detail, "depth" to decision.depth,
+                                "left" to decision.part?.box?.left, "top" to decision.part?.box?.top,
+                                "right" to decision.part?.box?.right, "bottom" to decision.part?.box?.bottom,
+                                "width" to decision.part?.parentWidth, "height" to decision.part?.parentHeight,
+                                "visible" to decision.part?.visible, "enabled" to decision.part?.enabled)
+                            ActionResult("none", false)
+                        } else ActionPerformer.getAction(action).perform(actionNode, rule.parameters)
+                    } else if (!SplashNodeClickPolicy.applies(value.topActivity.appId, model.category))
                         ActionPerformer.getAction(action).perform(node, rule.parameters)
                     else if (!SplashNodeClickPolicy.useNode(action, rule.parameters.position != null,
                             rule.parameters.swipeArg != null, model.learnedRegion))
@@ -760,7 +813,7 @@ internal class GkdExecutionHost(
                                 } == true
                             }, current = {
                                 synchronized(lock) {
-                                    !closed && !suspended && allowed() && input.page === start.page &&
+                                    !closed && !suspended && allowed() && !settings.blocksScopedMatch(value.topActivity.appId) && input.page === start.page &&
                                         input.foreground.pending == null && revision == settings.revision.intValue &&
                                         input.isCurrentWindow(node.windowId, node.packageName?.toString()) &&
                                         enabled(value.topActivity.appId, model)
@@ -788,6 +841,9 @@ internal class GkdExecutionHost(
                 correctApp = { requestRoot() },
                 forced = forced,
                 isGlobalSplash = { catalog.identities[it]?.isUnifiedGlobalSplash == true },
+                isArticleRule = { rule -> catalog.identities[rule]?.let {
+                    InAppAdActionSafety.flow(it) == InAppAdActionSafety.Flow.ARTICLE
+                } == true },
                 observed = { rule, reason, matched, result ->
                     observedRule(rule, reason, matched, result, catalog, value.topActivity, work.id)
                 },

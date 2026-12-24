@@ -121,7 +121,7 @@ private fun AiRuleAssistantContent(store: com.sheepskip.app.data.Store, isCurren
                                 ensureActive()
                                 val n = stream.read(buffer)
                                 if (n < 0) break
-                                require(out.size() + n <= 2 * 1024 * 1024)
+                                require(out.size() + n <= SNAPSHOT_IMPORT_BYTES) { "快照超过4MiB" }
                                 out.write(buffer, 0, n)
                             }
                             AiSnapshot.parse(out.toString("UTF-8"))

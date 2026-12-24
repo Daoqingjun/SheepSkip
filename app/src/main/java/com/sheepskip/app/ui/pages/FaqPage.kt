@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.Icon
@@ -368,13 +369,9 @@ private fun FaqItem(
                     },
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    title,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = c.textPrimary,
-                    modifier = Modifier.weight(1f)
-                )
+                SelectionContainer(Modifier.weight(1f)) {
+                    Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                }
                 Icon(
                     Icons.Filled.ExpandMore,
                     contentDescription = null,
@@ -386,12 +383,14 @@ private fun FaqItem(
                 Column(Modifier.padding(horizontal = 14.dp)) {
                     Spacer(Modifier.height(8.dp))
                     // 正文里的 **强调** 直接去掉星号显示纯文本，避免再引一套富文本解析
-                    Text(
-                        body.replace("**", ""),
-                        fontSize = 12.5.sp,
-                        lineHeight = 19.sp,
-                        color = c.textSecondary
-                    )
+                    SelectionContainer {
+                        Text(
+                            body.replace("**", ""),
+                            fontSize = 12.5.sp,
+                            lineHeight = 19.sp,
+                            color = c.textSecondary
+                        )
+                    }
                     code.forEach { CodeBlock(it) }
                 }
             }
@@ -423,18 +422,18 @@ private fun CodeBlock(command: String) {
          * AccessibilityGuideCloseActivity 从中间劈成两半，读的人根本认不出这是同一个词。
          * 宁可让它超出去能划动，也不要在词中间断行；反正旁边就是「复制」。
          */
-        Text(
-            command,
-            fontSize = 10.5.sp,
-            lineHeight = 16.sp,
-            fontFamily = FontFamily.Monospace,
-            color = c.textPrimary,
-            softWrap = false,
-            maxLines = 1,
-            modifier = Modifier
-                .weight(1f)
-                .horizontalScroll(rememberScrollState())
-        )
+        SelectionContainer(Modifier.weight(1f)) {
+            Text(
+                command,
+                fontSize = 10.5.sp,
+                lineHeight = 16.sp,
+                fontFamily = FontFamily.Monospace,
+                color = c.textPrimary,
+                softWrap = false,
+                maxLines = 1,
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            )
+        }
         Text(
             "复制",
             fontSize = 11.sp,

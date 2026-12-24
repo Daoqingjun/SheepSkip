@@ -513,6 +513,11 @@ data class Rule(
         if (id != "learned:$pkg:$stamp" && id != "user:$pkg:$stamp") return null
         return stamp.takeIf { it.length == 13 && it.all(Char::isDigit) }?.toLongOrNull()?.takeIf { it > 0 }
     }
+    // 火山虾的播放页中间广告会误点。保留订阅定义用于增量合并，按稳定组身份隐藏并停用。
+    internal val isHiddenBiliMiddleAd: Boolean
+        get() = groupKey == 14 && pkg == "tv.danmaku.bili" &&
+            nativeSubscriptionId == 557L && nativeSourceKey == "aux:seed-557"
+
     internal val requiresDanmuConsent: Boolean
         get() = nativeSourceKey == null && nativeSubscriptionId == 667L && groupKey == 4 &&
             SplashTargetGuard.isBili(pkg) && groupName == "功能类-自动[关闭]弹幕"

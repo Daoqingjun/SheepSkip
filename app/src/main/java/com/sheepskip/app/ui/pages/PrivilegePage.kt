@@ -57,6 +57,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
 import rikka.shizuku.Shizuku
 
+internal fun formatSetupCommandResult(title: String, result: Privilege.Result): String {
+    val status = if (result.ok) "执行成功" else "执行失败" +
+        if (result.exitCode >= 0) "（返回码 ${result.exitCode}）" else ""
+    val detail = (result.error?.takeIf { it.isNotBlank() } ?: result.output).trim().take(200)
+    return "$title：$status" + if (detail.isNotEmpty()) "\n$detail" else ""
+}
+
 /**
  * 特权服务页。
  *
@@ -155,8 +162,7 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier) {
             val r = Privilege.exec(context, channel, command, timeoutMs)
             main.post {
                 busy = false
-                lastResult = "${title}：${if (r.ok) "成功" else "失败"}" +
-                    (r.error ?: r.output.take(200).ifEmpty { "退出码 ${r.exitCode}" })
+                lastResult = formatSetupCommandResult(title, r)
                 PrivilegeService.log(lastResult!!)
             }
         }.start()

@@ -179,13 +179,40 @@ internal object SnapshotLearning {
     private fun AiSnapshotNode.usable() = value("visibleToUser") == "true" && value("enabled") == "true" &&
         value("editable") != "true" && attr.int("width") > 0 && attr.int("height") > 0
     private fun AiSnapshotNode.small(w: Int, h: Int) = attr.int("width") <= w * .42 && attr.int("height") <= h * .18
-    private fun AiSnapshotNode.stable() = LearnedRuleFactory.stableVid(value("vid")) != null ||
-        value("id")?.let { LearnedRuleFactory.stableVid(it.substringAfterLast('/')) } != null ||
-        value("text") != null || value("desc") != null
     private val adId = Regex("(?i)(?:^|_)(?:ad|ads|advert|splash|interstitial|promotion)(?:_|$)|splashad|adcontainer|adlayout")
+    private val genericIds = setOf("root", "content", "container", "contentview", "image", "imageview",
+        "button", "button1", "button2", "button3", "text1", "text2", "title", "message")
+    private fun AiSnapshotNode.controlId(): String? = LearnedRuleFactory.stableVid(
+        value("id")?.substringAfterLast('/') ?: value("vid"))?.takeUnless { it.lowercase() in genericIds }
+
+    // A window or drawing surface is not the button at the point, even with a unique ID.
+    private fun AiSnapshotNode.stable(root: AiSnapshotNode): Boolean {
+        if (pid < 0 || (attr.int("left") <= root.attr.int("left") && attr.int("top") <= root.attr.int("top") &&
+                attr.int("right") >= root.attr.int("right") && attr.int("bottom") >= root.attr.int("bottom") &&
+                value("name")?.endsWith("Button") != true && value("name")?.endsWith("TextView") != true)) return false
+        val name = value("name").orEmpty()
+        if (name.endsWith("WebView") || name.endsWith("SurfaceView")) return false
+        val label = value("text") != null || value("desc") != null
+        val id = controlId()
+        if (id != null && closeId.containsMatchIn(id)) return true
+        if (id != null && (id.endsWith("_container", true) || id.endsWith("_layout", true) ||
+                id.equals("popup_dialog", true) || id.equals("adcontainer", true))) return false
+        if (attr.int("childCount") > 0 && !label && value("clickable") != "true") return false
+        return label || id != null && (!adId.containsMatchIn(id) || value("clickable") == "true")
+    }
+
+    // Only a recognized update heading may lose a version suffix, never an ID, amount or action label.
+    private val updateHeading = Regex("""^(发现新版本|检测到新版本|有新版本|版本更新|更新提示|版本升级|升级提示|检查到更新)[\s:：]*[vV]?\s*\d+(?:\.\d+)+(?:[-_+][a-zA-Z0-9.]+)?\s*$""")
+    private fun markerSelector(key: String, value: String, nodes: List<AiSnapshotNode>): String? {
+        val prefix = if (key == "text" || key == "desc") updateHeading.matchEntire(value)?.groupValues?.get(1) else null
+        if (prefix == null) return "[$key=${JsonPrimitive(value)}][visibleToUser=true]"
+        if (nodes.count { it.value("visibleToUser") == "true" &&
+                it.attr[key]?.jsonPrimitive?.contentOrNull?.startsWith(prefix) == true } != 1) return null
+        return "[$key^=${JsonPrimitive(prefix)}][visibleToUser=true]"
+    }
     private val clues = listOf("扭一扭", "扭动手机", "摇一摇", "点击或上滑", "第三方应用", "跳过广告", "滑动查看详情", "广告剩余", "Shake")
     private val prompts = listOf(
-        SkipType.UPDATE to Regex("发现新版本|有新版本|版本更新|更新提示|版本升级|立即更新|立即升级|检查到更新|升级提示"),
+        SkipType.UPDATE to Regex("发现新版本|检测到新版本|有新版本|版本更新|更新提示|版本升级|立即更新|立即升级|检查到更新|升级提示"),
         SkipType.REVIEW to Regex("去评价|去评分|给个好评|给我们评分|给我们评价|评价一下|满意度调查|邀请您评价"),
         SkipType.FEATURE to Regex("完善身份|补充身份|完善个人信息|完善资料|稍后认证|立即认证"),
         SkipType.NOTIFY to Regex("公告|重要通知|开启通知|消息提醒|通知权限"),
@@ -203,6 +230,11 @@ internal object SnapshotLearning {
     // but still check uniqueness against the entire window that GKD will query.
     private fun panelNodes(tree: AiSnapshot, target: AiSnapshotNode): List<AiSnapshotNode> {
         val byId = tree.nodes.associateBy { it.id }
+        anonymousImageModal(tree,target.id,tree.nodes.first().attr.int("width"),
+            tree.nodes.first().attr.int("height"))?.let { modal ->
+            val ids = scopeIds(tree,byId.getValue(modal.panelId))
+            return tree.nodes.filter { it.id in ids }
+        }
         fun ancestors(node: AiSnapshotNode) = generateSequence(node) { byId[it.pid] }.take(32)
         val panel = ancestors(target).drop(1).firstOrNull { node ->
             val name = node.value("vid").orEmpty() + " " + node.value("name").orEmpty()
@@ -226,7 +258,8 @@ internal object SnapshotLearning {
                         node.value("clickable") != "true" && value.length >= 4 && !value.all(Char::isDigit)
                 }
                 if (type == null || visible.count { it.value(key) == value } != 1) return@mapNotNull null
-                node to ("[$key=${JsonPrimitive(value)}][visibleToUser=true]" to type)
+                val marker = markerSelector(key, value, visible) ?: return@mapNotNull null
+                node to (marker to type)
             }
             // Prefer siblings in the same panel, then a heading rather than another action.
             hits.minWithOrNull(compareBy({ it.first.pid != target.pid }, { it.first.value("clickable") == "true" }))
@@ -256,30 +289,281 @@ internal object SnapshotLearning {
         return null
     }
 
-    fun pick(tree: AiSnapshot, x: Int, y: Int, w: Int, h: Int, pointOnly: Boolean): AiSnapshotNode? {
+    data class ImageMarker(val nodeId: Int, val label: String, val selector: String?, val issue: String? = null,
+        val targetSelector: String? = null)
+
+    private data class AnonymousImageModal(val panelId: Int, val imageId: Int,
+        val imageSelector: String, val closeSelector: String)
+
+    // A full-screen host is not itself an identifying marker. An anonymous modal
+    // needs the complete local scrim / one-image card / close-image sibling motif.
+    // These native predicates must hold together at runtime, not merely in a saved path.
+    private fun anonymousImageModal(tree: AiSnapshot, targetId: Int, w: Int, h: Int): AnonymousImageModal? {
+        val byId = tree.nodes.associateBy { it.id }
+        val target = byId[targetId] ?: return null
+        val panel = byId[target.pid] ?: return null
+        if (panel.pid !in byId || panel.value("name") != "android.view.ViewGroup" || !panel.usable() ||
+            panel.value("clickable") != "false" || panel.attr.int("childCount") != 3 ||
+            panel.attr.int("left") > 0 || panel.attr.int("top") > 0 ||
+            panel.attr.int("right") < w || panel.attr.int("bottom") < h ||
+            target.value("name") != "android.widget.ImageView" || !target.usable() ||
+            !target.small(w,h) || target.value("clickable") != "false" ||
+            target.attr.int("childCount") != 0 || target.attr.int("index") != 2) return null
+        val children = tree.nodes.filter { it.pid == panel.id }.associateBy { it.attr.int("index") }
+        val scrim = children[0] ?: return null
+        val card = children[1] ?: return null
+        if (children.size != 3 || children[2]?.id != targetId ||
+            scrim.value("name") != "android.widget.Button" || !scrim.usable() ||
+            scrim.value("clickable") != "true" || scrim.attr.int("childCount") != 0 ||
+            listOf("left","top","right","bottom").any { scrim.attr.int(it) != panel.attr.int(it) } ||
+            card.value("name") != "android.view.ViewGroup" || !card.usable() ||
+            card.value("clickable") != "true" || card.attr.int("childCount") != 1) return null
+        val image = tree.nodes.singleOrNull { it.pid == card.id } ?: return null
+        if (image.value("name") != "android.widget.ImageView" || !image.usable() || image.small(w,h) ||
+            image.attr.int("index") != 0 || image.attr.int("childCount") != 0 ||
+            image.value("clickable") != "false" || image.attr.int("bottom") > target.attr.int("top") ||
+            target.attr.int("left") < image.attr.int("left") || target.attr.int("right") > image.attr.int("right")) return null
+        val modalSelector = buildString {
+            append("[name=\"android.view.ViewGroup\"][visibleToUser=true][clickable=false][childCount=3]")
+            for ((path, child) in listOf("getChild(0)" to scrim, "getChild(1)" to card,
+                    "getChild(1).getChild(0)" to image, "getChild(2)" to target)) {
+                append("[$path.name=${JsonPrimitive(child.value("name"))}]")
+                append("[$path.childCount=${child.attr.int("childCount")}]")
+                append("[$path.clickable=${child.value("clickable")}][$path.visibleToUser=true]")
+            }
+            // Verify the local motif at runtime, without a frozen root path or pixel sizes.
+            for (edge in listOf("left","top","right","bottom")) {
+                append("[getChild(0).$edge=$edge]")
+                append("[getChild(1).getChild(0).$edge=getChild(1).$edge]")
+            }
+            append("[left=0][top=0]")
+            append("[getChild(1).left>0][getChild(1).top>0]")
+            append("[getChild(1).right<width][getChild(1).bottom<height]")
+            append("[getChild(1).width.times(100)>width.times(42) || getChild(1).height.times(100)>height.times(18)]")
+            append("[getChild(2).width>0][getChild(2).height>0]")
+            append("[getChild(2).width.times(100)<=width.times(42)]")
+            append("[getChild(2).height.times(100)<=height.times(18)]")
+            append("[getChild(1).bottom<=getChild(2).top]")
+            append("[getChild(2).left>=getChild(1).left][getChild(2).right<=getChild(1).right]")
+        }
+        return AnonymousImageModal(panel.id,image.id,
+            "$modalSelector > [name=\"android.view.ViewGroup\"][index=1] > " +
+                "[name=\"android.widget.ImageView\"][index=0]",
+            "$modalSelector > [name=\"android.widget.ImageView\"][index=2]")
+    }
+
+    private val imagePanelId = Regex("(?i)dialog|popup|poster|promo|campaign|interstitial")
+
+    // Accessibility traversal order is not Z order. Build one detached index per selection.
+    private class ImageScopes(val tree: AiSnapshot, val w: Int, val h: Int) {
+        val byId = tree.nodes.associateBy { it.id }
+        private val children = tree.nodes.groupBy { it.pid }
+        private val imageCounts = hashMapOf<Int, Int>()
+
+        init {
+            val stack = ArrayDeque<Pair<AiSnapshotNode, Boolean>>()
+            tree.nodes.filter { it.pid !in byId }.forEach { stack.addLast(it to false) }
+            val visited = hashSetOf<Int>()
+            while (stack.isNotEmpty()) {
+                val (node, exiting) = stack.removeLast()
+                if (exiting) {
+                    val image = node.usable() && !node.small(w,h) && node.value("name")?.endsWith("ImageView") == true
+                    imageCounts[node.id] = (if (image) 1 else 0) +
+                        children[node.id].orEmpty().sumOf { imageCounts[it.id] ?: 0 }
+                } else if (visited.add(node.id)) {
+                    stack.addLast(node to true)
+                    children[node.id].orEmpty().forEach { stack.addLast(it to false) }
+                }
+            }
+        }
+
+        fun find(targetId: Int): AiSnapshotNode? {
+            val target = byId[targetId] ?: return null
+            return generateSequence(byId[target.pid]) { byId[it.pid] }.take(tree.nodes.size).firstOrNull { panel ->
+                panel.pid in byId && panel.usable() && !panel.small(w,h) &&
+                    (panel.attr.int("width") < w || panel.attr.int("height") < h) &&
+                    panel.attr.int("left") <= target.attr.int("left") &&
+                    panel.attr.int("top") <= target.attr.int("top") &&
+                    panel.attr.int("right") >= target.attr.int("right") &&
+                    panel.attr.int("bottom") >= target.attr.int("bottom") &&
+                    (imagePanelId.containsMatchIn(panel.value("vid").orEmpty() + panel.value("id").orEmpty() +
+                        panel.value("name").orEmpty()) ||
+                        (imageCounts[panel.id] ?: 0) > (imageCounts[target.id] ?: 0))
+            }
+        }
+    }
+
+    private fun imageScope(tree: AiSnapshot, targetId: Int, w: Int, h: Int): AiSnapshotNode? =
+        anonymousImageModal(tree,targetId,w,h)?.let { modal -> tree.nodes.single { it.id == modal.panelId } }
+            ?: ImageScopes(tree,w,h).find(targetId)
+
+    private fun scopeIds(tree: AiSnapshot, panel: AiSnapshotNode): Set<Int> {
+        val children = tree.nodes.groupBy { it.pid }
+        val ids = hashSetOf<Int>()
+        val queue = ArrayDeque<AiSnapshotNode>().apply { add(panel) }
+        while (queue.isNotEmpty()) {
+            val node = queue.removeFirst()
+            if (ids.add(node.id)) queue.addAll(children[node.id].orEmpty())
+        }
+        return ids
+    }
+
+    /** Detached same-panel candidates: independent identity or a verified local modal motif. */
+    fun imageMarkers(tree: AiSnapshot, targetId: Int, w: Int, h: Int): List<ImageMarker> {
+        tree.validate()
+        require(tree.complete) { "控件树不完整，请重新采集" }
+        val adapter = com.sheepskip.app.ai.AiSnapshotAdapter(tree)
+        require(!adapter.incomplete) { "控件树结构不完整，请重新采集" }
+        val target = tree.nodes.single { it.id == targetId }
+        require(target.usable()) { "操作目标不可用，请重新选择" }
+        val byId = tree.nodes.associateBy { it.id }
+        val modal = anonymousImageModal(tree,targetId,w,h)
+        val panel = modal?.let { byId.getValue(it.panelId) } ?: imageScope(tree,targetId,w,h) ?: return emptyList()
+        val ids = scopeIds(tree,panel) - scopeIds(tree,target)
+        val images = tree.nodes.filter { it.id in ids && it.usable() && !it.small(w,h) &&
+            it.value("name")?.endsWith("ImageView") == true }
+        if (modal != null) require(images.map { it.id } == listOf(modal.imageId)) {
+            "匿名弹窗图片结构不唯一，请从控件树核对"
+        }
+        val candidates = images.ifEmpty { listOf(panel).filter { it.id in ids } }
+        fun unique(selector: String, node: AiSnapshotNode): Boolean {
+            val compiled = SelectorCache.compile(selector) ?: return false
+            // Each detached replay has its own budget; earlier candidates must not exhaust later ones.
+            val replay = com.sheepskip.app.ai.AiSnapshotAdapter(tree)
+            return tree.nodes.mapNotNull { compiled.match(it,replay)?.id }.toSet() == setOf(node.id)
+        }
+        return candidates.map { node ->
+            var selector = if (modal?.imageId == node.id) modal.imageSelector
+                else imageSelector(tree,node)?.takeIf { unique(it,node) }
+            // Prefer an independently identified ancestor when available.
+            if (selector == null) {
+                var current = node
+                var suffix = ""
+                while (current.id != panel.id) {
+                    val name = current.value("name") ?: break
+                    suffix = " > [name=${JsonPrimitive(name)}][index=${current.attr.int("index")}][visibleToUser=true]" + suffix
+                    val parent = byId[current.pid] ?: break
+                    val anchor = imageSelector(tree,parent)
+                    if (anchor != null && unique(anchor,parent)) {
+                        selector = (anchor + suffix).takeIf { unique(it,node) }
+                        break
+                    }
+                    current = parent
+                }
+            }
+            val targetSelector = modal?.closeSelector
+            if (modal != null && (selector == null || !unique(selector,node) || !unique(modal.closeSelector,target))) {
+                selector = null
+            }
+            ImageMarker(node.id, "${if (images.isEmpty()) "弹窗容器" else "图片"} #${node.id} · " +
+                (node.value("vid") ?: node.value("id") ?: node.value("desc") ?: node.value("name").orEmpty()),
+                selector, if (selector == null)
+                    "缺少独立唯一的 ID、描述或可靠同层弹窗结构，不能仅凭外框作标识" else null,
+                targetSelector = targetSelector.takeIf { selector != null })
+        }
+    }
+
+    fun pick(tree: AiSnapshot, x: Int, y: Int, w: Int, h: Int, pointOnly: Boolean, within: Set<Int>? = null): AiSnapshotNode? {
         if (x !in 0 until w || y !in 0 until h) return null
         fun contains(n: AiSnapshotNode) = x in n.attr.int("left") until n.attr.int("right") &&
             y in n.attr.int("top") until n.attr.int("bottom")
         if (tree.nodes.any { it.value("editable") == "true" && contains(it) }) return null
-        val hits = tree.nodes.filter { n -> n.usable() && contains(n) }
-        return hits.minWithOrNull(compareBy<AiSnapshotNode> {
-            when {
-                !pointOnly && it.small(w,h) && it.stable() -> 0
-                it.small(w,h) -> 1
-                else -> 2
+        var hits = tree.nodes.filter { n -> (within == null || n.id in within) && n.usable() && contains(n) }
+        // Match GKD's snapshot hit testing: discard ancestors whose bounds contain
+        // another hit, then discard branch containers that only wrap a smaller hit.
+        // Accessibility traversal order is not Z order, so never infer layering from node index.
+        val byId = tree.nodes.associateBy { it.id }
+        fun ancestors(id: Int): Sequence<Int> = sequence {
+            var parent = byId[id]?.pid
+            var remaining = tree.nodes.size
+            while (parent != null && parent in byId && remaining-- > 0) {
+                yield(parent)
+                parent = byId[parent]?.pid
             }
-        }.thenBy { it.attr.int("width").toLong() * it.attr.int("height") }.thenByDescending { it.attr.int("depth") })
+        }
+        fun containsNode(outer: AiSnapshotNode, inner: AiSnapshotNode) =
+            outer.attr.int("left") <= inner.attr.int("left") && outer.attr.int("top") <= inner.attr.int("top") &&
+                outer.attr.int("right") >= inner.attr.int("right") && outer.attr.int("bottom") >= inner.attr.int("bottom")
+        val hitIds = hits.mapTo(hashSetOf()) { it.id }
+        val ancestorContainers = hits.asSequence().flatMap { hit -> ancestors(hit.id)
+            .filter { it in hitIds && containsNode(byId.getValue(it),hit) } }.toSet()
+        hits = hits.filterNot { it.id in ancestorContainers }
+        val branchContainers = hits.filter { outer -> hits.any { inner ->
+            inner.id != outer.id && (outer.pid in ancestors(inner.id) || outer.pid !in byId) &&
+                containsNode(outer,inner) && !containsNode(inner,outer)
+        } }.mapTo(hashSetOf()) { it.id }
+        hits = hits.filterNot { it.id in branchContainers }
+        // Area, not semantic strength: a large home image with an ID must not
+        // steal a small close control. Equal unrelated leaves stay ambiguous.
+        val ordered = hits.sortedBy { it.attr.int("width").toLong() * it.attr.int("height") }
+        val first = ordered.firstOrNull() ?: return null
+        val area = first.attr.int("width").toLong() * first.attr.int("height")
+        if (ordered.drop(1).any { it.attr.int("width").toLong() * it.attr.int("height") == area }) return null
+        return first
     }
 
     fun anchor(tree: AiSnapshot, x: Int, y: Int, w: Int, h: Int, targetId: Int? = null): String {
-        val node = pick(tree,x,y,w,h,false) ?: error("请选择弹窗或页面内可辨认的标题或标识")
+        val within = targetId?.let { imageScope(tree,it,w,h) }?.let { scopeIds(tree,it) }
+        val node = pick(tree,x,y,w,h,false,within) ?: error("请选择操作目标所在弹窗内的独立标识，不能选择下层页面")
         require(node.id != targetId) { "标识须独立于操作目标，请另选标题或控件" }
         val key = listOf("text", "desc", "vid").firstOrNull { key ->
             val value = node.value(key) ?: return@firstOrNull false
             value.length in 2..60 && value !in setOf("关闭", "确定", "取消", "返回", "首页", "搜索", "content") &&
                 !value.all(Char::isDigit) && tree.nodes.count { it.value(key) == value } == 1
         } ?: error("标识为空、太常见或有重复，请另选独有标题或控件")
-        return "[$key=${JsonPrimitive(node.value(key))}][visibleToUser=true]"
+        return requireNotNull(markerSelector(key, checkNotNull(node.value(key)), tree.nodes)) {
+            "更新标题有重复，请另选独有标识"
+        }
+    }
+
+    /** Explicit marker only: a small badge over a poster is not the poster, and the poster is never the tap. */
+    fun imageAnchor(tree: AiSnapshot, x: Int, y: Int, w: Int, h: Int, targetId: Int): Pair<Int, String> {
+        require(tree.complete && x in 0 until w && y in 0 until h) { "请在完整快照中选择图片" }
+        val hits = tree.nodes.filter { x in it.attr.int("left") until it.attr.int("right") &&
+            y in it.attr.int("top") until it.attr.int("bottom") }
+        require(hits.none { it.value("editable") == "true" }) { "不能使用输入区域作为标识" }
+        if (imageScope(tree,targetId,w,h) != null) {
+            val markers = imageMarkers(tree,targetId,w,h).filter { marker -> hits.any { it.id == marker.nodeId } }
+            require(markers.size <= 1) { "多张图片重叠，请使用智能载入的候选列表" }
+            val marker = requireNotNull(markers.singleOrNull()) { "此处不属于目标弹窗的图片，请使用智能载入图片标识" }
+            return marker.nodeId to requireNotNull(marker.selector) { marker.issue.orEmpty() }
+        }
+        val candidates = hits.filter { it.usable() && !it.small(w,h) }
+        val images = candidates.filter { it.value("name")?.endsWith("ImageView") == true }
+        require(images.size <= 1) { "多张图片重叠，请选不重叠的位置" }
+        val image = images.singleOrNull()
+        require(image?.id != targetId) { "图片标识不能与操作目标相同" }
+        if (image != null) imageSelector(tree, image)?.let { return image.id to it }
+        // An anonymous image may use its own panel, never the feed behind it.
+        val panelId = Regex("(?i)dialog|popup|poster|promo|campaign|interstitial|splash|banner")
+        val panels = candidates.filter { node ->
+            node.id != targetId && node.pid >= 0 && (image == null || node.id == image.pid) &&
+                (node.attr.int("width") < w || node.attr.int("height") < h) &&
+                panelId.containsMatchIn((node.value("vid") ?: node.value("id")).orEmpty().substringAfterLast('/'))
+        }
+        val panel = requireNotNull(panels.singleOrNull()) { "未找到唯一图片或弹窗容器，请改选其他标识" }
+        return panel.id to requireNotNull(imageSelector(tree,panel)) { "容器没有唯一 ID 或描述，请改选其他标识" }
+    }
+
+    private fun imageSelector(tree: AiSnapshot, node: AiSnapshotNode): String? {
+        for (key in listOf("vid", "id", "desc")) {
+            val value = node.value(key) ?: continue
+            val local = value.substringAfterLast('/')
+            if (local.lowercase() in setOf("content","root","container","image","imageview","图片","关闭","返回","首页")) continue
+            if (key == "desc") {
+                if (value.length !in 2..60 || value.all(Char::isDigit)) continue
+            } else if (LearnedRuleFactory.stableVid(local) == null) continue
+            if (tree.nodes.count { it.value(key) == value } == 1)
+                return "[$key=${JsonPrimitive(value)}][visibleToUser=true]"
+        }
+        return null
+    }
+
+    private val closeId = Regex("(?:^|_)(?:close|dismiss|cancel)(?:_|$)", RegexOption.IGNORE_CASE)
+
+    private fun isCloseIdentity(key: String, value: String): Boolean = when (key) {
+        "id", "vid" -> LearnedRuleFactory.stableVid(value.substringAfterLast('/'))?.let(closeId::containsMatchIn) == true
+        else -> value.lowercase() in setOf("关闭", "关闭弹窗", "关闭广告", "取消", "暂不更新", "close", "dismiss")
     }
 
     /** Replay the generated native document against detached nodes, never the live application. */
@@ -295,22 +579,28 @@ internal object SnapshotLearning {
             val target = tree.nodes.singleOrNull { it.id == targetId }
                 ?: error("目标控件不存在")
             val adapter = com.sheepskip.app.ai.AiSnapshotAdapter(tree)
-            require(!rule.learnedRegion && rule.position == null && target.stable() &&
+            require(!rule.learnedRegion && rule.position == null && target.stable(tree.nodes.first()) &&
                 (LearnedRuleFactory.stableVid(target.value("vid")) != null ||
                     target.value("id")?.let { LearnedRuleFactory.stableVid(it.substringAfterLast('/')) } != null ||
                     listOfNotNull(target.value("text"), target.value("desc")).any(GlobalSplashPolicy::isDefaultLabel) ||
                     SkipType.of(rule.skipType) != SkipType.SPLASH &&
                         listOfNotNull(target.value("text"), target.value("desc")).isNotEmpty()) &&
-                target.usable() && target.attr.int("width") * 100L <= tree.nodes.first().attr.int("width") * 42L &&
-                target.attr.int("height") * 100L <= tree.nodes.first().attr.int("height") * 18L &&
-                rule.actionKind in setOf(ActionKind.CLICK, ActionKind.CLICK_NODE, ActionKind.CLICK_CENTER) &&
+                target.usable() &&
+                rule.actionKind in setOf(ActionKind.CLICK, ActionKind.CLICK_NODE, ActionKind.CLICK_CENTER, ActionKind.BACK) &&
                 listOf("vid", "id", "text", "desc").any { key ->
                     val value = target.value(key) ?: return@any false
-                    val selector = SelectorCache.compile("[$key=${JsonPrimitive(value)}]") ?: return@any false
-                    // A target identity must actually be part of the saved selector, not just the captured node.
-                    rule.matchSelector.orEmpty().contains("[$key=${JsonPrimitive(value)}]") &&
-                        selector.match(target, adapter) != null
-                }) { "区域、通用目标或非点击动作仍须独立页面标识" }
+                    val identity = "[$key=${JsonPrimitive(value)}]"
+                    val selector = SelectorCache.compile(identity) ?: return@any false
+                    if (rule.actionKind == ActionKind.BACK) {
+                        // Only the exact visible close control can replace an independent popup marker.
+                        val name = target.value("name") ?: return@any false
+                        if (!isCloseIdentity(key, value) || tree.activityId.isNullOrBlank() ||
+                            rule.matchSelector != "$identity[name=${JsonPrimitive(name)}][visibleToUser=true]" ||
+                            tree.nodes.count { selector.match(it, adapter) != null } != 1) return@any false
+                    }
+                    rule.matchSelector.orEmpty().contains(identity) && selector.match(target, adapter) != null
+                }) { if (rule.actionKind == ActionKind.BACK) "返回需要唯一的关闭控件，请补选弹窗标识"
+                    else "区域、通用目标或此动作仍须独立页面标识" }
         }
         val document = GkdRuleDocument.fromModels(listOf(rule))
         val hit = com.sheepskip.app.ai.reviewAiCandidate(tree, setOf(targetId), document.toString(),
@@ -320,13 +610,18 @@ internal object SnapshotLearning {
 
     fun draft(tree: AiSnapshot, x: Int, y: Int, w: Int, h: Int, pointOnly: Boolean, now: Long,
         controlsOnly: Boolean = false): LearnCandidate {
-        val node = pick(tree,x,y,w,h,pointOnly) ?: error("这里没有可定位的页面区域，请重新选择")
+        val node = requireNotNull(pick(tree,x,y,w,h,pointOnly)) {
+            "这里没有可唯一定位的页面区域，请重新选点"
+        }
         val a = node.attr
         val activity = tree.activityId?.takeIf { com.sheepskip.app.SkipService.learningPageAllowed(tree.appId, it, "com.sheepskip.app") }
-            ?: error("页面受保护或缺少页面身份，请重新录制")
+            ?: error("无法确认页面身份，请重新打开该页面再拍")
         val bounds = intArrayOf(a.int("left"), a.int("top"), a.int("right"), a.int("bottom"))
         val small = node.small(w,h)
-        require(!controlsOnly || (small && !pointOnly)) { "这里没有独立小控件，请另选目标或改用画面定格" }
+        val semantic = !pointOnly && node.stable(tree.nodes.first())
+        require(!controlsOnly || (!pointOnly && (small || semantic))) {
+            "这里没有独立可辨认控件，请另选目标或改用画面定格"
+        }
         val panel = panelNodes(tree, node)
         val prompt = prompt(tree, node, panel)
         val ad = if (prompt == null) evidence(tree, node.id, panel) else null
@@ -336,14 +631,14 @@ internal object SnapshotLearning {
             ad != null -> SkipType.FULL_AD.key
             else -> SkipType.OTHER.key
         }
-        val id = node.value("id").takeIf { small }
-        val text = node.value("text").takeIf { small }
-        val desc = node.value("desc").takeIf { small }
+        val id = node.value("id")
+        val text = node.value("text")
+        val desc = node.value("desc")
         val parent = tree.nodes.find { it.id == node.pid }
         // Bare “跳过” is also used by onboarding. A genuine countdown still needs the
         // variable-digit selector so two simultaneous timers cannot look artificially unique.
         val countdown = listOfNotNull(text, desc).any { it.any(Char::isDigit) && GlobalSplashPolicy.isDefaultLabel(it) }
-        val base = LearnCandidate(tree.appId, tree.appId, activity, text, id, node.value("vid").takeIf { small }, desc,
+        val base = LearnCandidate(tree.appId, tree.appId, activity, text, id, node.value("vid"), desc,
             node.value("name"), bounds, parent?.value("id"), a.int("index"), now,
             skipType = prompt?.second?.key ?: LearnedRuleFactory.guessType(text,id,desc,fallback).let {
                 if (it == SkipType.SPLASH.key && fallback == SkipType.OTHER.key && !countdown) fallback else it
@@ -356,13 +651,22 @@ internal object SnapshotLearning {
         fun unique(selector: Selector): Boolean = selector.match(node,adapter)?.id == node.id &&
             tree.nodes.none { it.id != node.id && selector.match(it,adapter) != null }
         var predicate: String? = null
-        if (!pointOnly && small && node.stable()) {
-            val vid = LearnedRuleFactory.stableVid(base.vid)
-            // Preserve explicit skip labels: an ID can be reused for a different action later.
-            if (vid != null && tree.nodes.count { it.value("vid") == vid } == 1 &&
-                listOfNotNull(text,desc).none(GlobalSplashPolicy::isDefaultLabel)) {
-                val byId = base.copy(strategy = LearnStrategy.VIEW_ID)
-                if (unique(checkNotNull(LearnedRuleFactory.create(byId).compiled))) return byId
+        if (semantic) {
+            // Never use a literal countdown to distinguish two otherwise interchangeable targets.
+            if (listOfNotNull(text, desc).none(GlobalSplashPolicy::isDefaultLabel)) {
+                fun uniqueCandidate(item: LearnCandidate) = unique(checkNotNull(LearnedRuleFactory.create(item).compiled))
+                if (node.controlId() != null) {
+                    val byId = base.copy(strategy = LearnStrategy.VIEW_ID)
+                    if (uniqueCandidate(byId)) return byId
+                }
+                if (text != null && !text.all(Char::isDigit) && updateHeading.matchEntire(text) == null) {
+                    val byText = base.copy(strategy = LearnStrategy.TEXT)
+                    if (uniqueCandidate(byText)) return byText
+                }
+                if (desc != null && !desc.all(Char::isDigit) && updateHeading.matchEntire(desc) == null) {
+                    val byDesc = base.copy(text = null, viewId = null, vid = null)
+                    if (uniqueCandidate(byDesc)) return byDesc
+                }
             }
             val initial = LearnedRuleFactory.create(base)
             if (unique(checkNotNull(initial.compiled))) return base
@@ -382,10 +686,21 @@ internal object SnapshotLearning {
             predicate = initial.matchSelector + suffix
         }
         val region = run {
+            require(!controlsOnly || small) { "未找到唯一控件，请另选目标或改用画面定格" }
             require(tree.complete) { "控件树不完整，无法核对区域，请重拍或选择有文字的控件" }
             require(bounds[0] >= 0 && bounds[1] >= 0 && bounds[2] <= w && bounds[3] <= h) { "区域超出画面，请重新选择" }
             val name = node.value("name") ?: error("缺少控件类型")
-            val selector = buildString {
+            // A stable control or its direct parent can locate the same point after a resize.
+            // Keep the selected node as the action target; never substitute the parent's center.
+            val relative = when {
+                pointOnly && node.stable(tree.nodes.first()) && node.controlId() != null ->
+                    LearnedRuleFactory.create(base.copy(strategy = LearnStrategy.VIEW_ID)).matchSelector
+                predicate == null && parent != null && parent.pid >= 0 && parent.controlId() != null &&
+                    LearnedRuleFactory.stableVid(parent.value("vid")) != null ->
+                    "[name=${JsonPrimitive(name)}][visibleToUser=true][parent.vid=${JsonPrimitive(parent.value("vid"))}][index=${base.index}]"
+                else -> null
+            }?.takeIf { unique(checkNotNull(SelectorCache.compile(it))) }
+            val selector = relative ?: buildString {
                 // enabled is available during capture, not in GKD's native selector schema.
                 append(predicate ?: "[name=${JsonPrimitive(name)}][visibleToUser=true]")
                 if (predicate == null) LearnedRuleFactory.stableVid(node.value("vid"))?.let { append("[vid=${JsonPrimitive(it)}]") }

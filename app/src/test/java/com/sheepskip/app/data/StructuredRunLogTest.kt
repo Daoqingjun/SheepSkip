@@ -15,6 +15,20 @@ class StructuredRunLogTest {
         fun log(runId: String = "test-run") = StructuredRunLog({ wall }, { monotonic }, runId)
     }
 
+    @Test fun adAdmissionEvidenceKeepsAreasAndCodesButNotNodeText() {
+        val log = Clock().log()
+        log.sampleEvent("ad", 2000L, "native.action", arrayOf(
+            "reason" to "ad_button_unproven", "status" to "bounds_transform", "depth" to 2,
+            "visibleArea" to 300_000L, "fullArea" to 500_000L,
+            "width" to 80L, "height" to 40L, "visible" to true, "text" to "private"))
+        val fields = Json.parseToJsonElement(log.snapshot().diagnostics.records.single())
+            .jsonObject.getValue("fields").jsonObject
+        assertEquals(300_000L, fields.getValue("visibleArea").jsonPrimitive.long)
+        assertEquals(500_000L, fields.getValue("fullArea").jsonPrimitive.long)
+        assertEquals("bounds_transform", fields.getValue("status").jsonPrimitive.content)
+        assertFalse(fields.containsKey("text"))
+    }
+
     @Test fun actionCoordinatesAndInjectionMetadataSurviveExportWithoutExtraNodeReads() {
         val log = Clock().log()
         log.event("action.position", arrayOf("ruleId" to "learned:app.demo:1", "pkg" to "app.demo",

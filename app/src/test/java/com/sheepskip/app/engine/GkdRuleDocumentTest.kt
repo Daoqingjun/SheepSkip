@@ -6,6 +6,55 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GkdRuleDocumentTest {
+    @Test fun quickPopupUsesButtonTextAndPreservesTitleAndNativeSemantics() {
+        val rule = GkdRuleDocument.quickPopupRule("app.test", "App", "  关闭提示  ", "我知道了", 1234L)
+        assertEquals("user:app.test:1234", rule.id)
+        assertEquals("关闭提示", rule.note)
+        assertEquals("[text*=\"我知道了\"]", rule.matchSelector)
+        assertEquals("full_ad", rule.skipType)
+        assertEquals(RuleSource.USER, rule.source)
+        assertEquals(RuleCategory.POPUP, rule.category)
+        assertEquals(ActionKind.CLICK, rule.actionKind)
+        assertEquals(ActionKind.BACK, GkdRuleDocument.quickPopupRule("app.test", "App", "", "弹窗", 1235L, back = true).actionKind)
+        assertEquals("match", rule.resetMatch)
+        assertEquals(1, rule.nativeActionMaximum)
+        assertEquals(1000L, rule.nativeActionCdMs)
+        assertTrue(com.sheepskip.app.data.Store.isManualRule(rule))
+        val root = GkdRuleDocument.upsertLocal(GkdRuleDocument.empty(), rule)
+        val saved = GkdRuleDocument.load(root).models.single()
+        assertEquals(rule.id, saved.id)
+        assertEquals(rule.note, saved.note)
+        assertEquals(rule.matchSelector, saved.matchSelector)
+        assertEquals(root, GkdRuleDocument.upsertLocal(root, rule))
+    }
+
+    @Test fun quickPopupAcceptsExplicitIdsAndSelectorsButDoesNotGuessBareId() {
+        assertEquals("[id=\"app.test:id/close\"]",
+            GkdRuleDocument.quickPopupRule("app.test", "App", "关闭", "app.test:id/close", 1L).matchSelector)
+        assertEquals("[vid=\"btn_close\"]",
+            GkdRuleDocument.quickPopupRule("app.test", "App", "关闭", "[vid=\"btn_close\"]", 1L).matchSelector)
+        assertEquals("[text*=\"btn_close\"]",
+            GkdRuleDocument.quickPopupRule("app.test", "App", "关闭", "btn_close", 1L).matchSelector)
+        assertNotNull(SelectorCache.compile(
+            GkdRuleDocument.quickPopupRule("app.test", "App", "特殊文案", "a\"b\\c", 1L).matchSelector))
+        assertEquals("快捷弹窗 · 关闭", GkdRuleDocument.quickPopupRule("app.test", "App", "", "关闭", 2L).note)
+        for ((title, target) in listOf("关闭" to "  ", "关闭" to "a\nb", "关闭" to "[unknownAttr=true]")) {
+            assertThrows(IllegalArgumentException::class.java) {
+                GkdRuleDocument.quickPopupRule("app.test", "App", title, target, 1L)
+            }
+        }
+    }
+
+    @Test fun quickPopupDeleteOnlyRemovesAddressedRuleAndKeepsSibling() {
+        val first = GkdRuleDocument.quickPopupRule("app.test", "App", "关闭A", "知道了", 1L)
+        val second = GkdRuleDocument.quickPopupRule("app.test", "App", "关闭B", "稍后再说", 2L)
+        val root = GkdRuleDocument.upsertLocal(GkdRuleDocument.upsertLocal(GkdRuleDocument.empty(), first, now = 1L), second, now = 2L)
+        assertEquals(2, GkdRuleDocument.load(root).models.size)
+        val next = GkdRuleDocument.replace(root, emptyList()) { it.id == first.id && it.pkg == first.pkg }
+        assertEquals(listOf(second.id), GkdRuleDocument.load(next).models.map { it.id })
+        assertEquals(second.nativeRuleJson, GkdRuleDocument.load(next).models.single().nativeRuleJson)
+    }
+
     @Test fun manualCreationUsesTheSameNativeEditorAndCategoryMetadata() {
         val original=GkdRuleDocument.newManualRule("app.test","App",1234L)
         val initial=GkdRuleDocument.customEdit(original)
@@ -15,7 +64,7 @@ class GkdRuleDocumentTest {
             .copy(action="back",matchTime="5000",actionMaximum="2")
         val changed=GkdRuleDocument.load(GkdRuleDocument.changeCustom(GkdRuleDocument.fromModels(listOf(original)),original,edit)).models.single()
         assertEquals("update",changed.skipType)
-        assertEquals("更新提示 · 已确认",changed.note)
+        assertEquals("更新提示·自建",changed.note)
         assertEquals(ActionKind.BACK,changed.actionKind)
         assertEquals(5000L,changed.nativeMatchTimeMs)
         assertEquals(2,changed.nativeActionMaximum)
@@ -27,13 +76,99 @@ class GkdRuleDocumentTest {
     @Test fun categoryChangeUpdatesOnlyGeneratedNotesAndKeepsExplicitExecutionFields() {
         val generated = GkdRuleDocument.CustomEdit("[text=\"知道了\"]","其他 · 已确认","",skipType="other")
         val updated = GkdRuleDocument.changeType(generated,"other",SkipType.UPDATE)
-        assertEquals("更新提示 · 已确认",updated.note)
+        assertEquals("更新提示·自建",updated.note)
         assertEquals("update",updated.skipType)
         val customized = generated.copy(note="只关这个提示")
         assertEquals(customized.note,GkdRuleDocument.changeType(customized,"other",SkipType.UPDATE).note)
         val splash = generated.copy(skipType="splash",note="开屏广告 · 已确认",matchTime="10000")
         assertEquals("10000",GkdRuleDocument.changeType(splash,"splash",SkipType.UPDATE).matchTime)
         assertEquals("5000",GkdRuleDocument.changeType(splash.copy(matchTime="5000"),"splash",SkipType.UPDATE).matchTime)
+    }
+
+    private fun snapshot(at: Long, selector: String = "[vid=\"close\"]", action: ActionKind = ActionKind.CLICK) =
+        GkdRuleDocument.load(GkdRuleDocument.fromModels(listOf(Rule(
+            "learned:app.test:snapshot:$at", RuleSource.LEARNED, RuleCategory.SPLASH, "app.test", selector,
+            activityIds = listOf("app.test.Main"), contextSelectors = listOf("[text=\"广告\"]"),
+            actionKind = action, skipType = SkipType.SPLASH.key, learnedTap = LearnedTap(),
+            note = "开屏广告·自建", nativeActionCdMs = 0L)))).models.single()
+
+    @Test fun snapshotSameFrameUpdatesOneTargetButDoesNotReplaceAnother() {
+        val first = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(), snapshot(10), now = 100)
+        val again = GkdRuleDocument.saveSnapshot(first.document, snapshot(10), now = 101)
+        assertEquals(first.rule.id, again.rule.id)
+        assertEquals(1, GkdRuleDocument.load(again.document).models.size)
+        val other = GkdRuleDocument.saveSnapshot(again.document, snapshot(10, "[vid=\"dismiss\"]"), now = 102)
+        assertNotEquals(first.rule.id, other.rule.id)
+        assertEquals("开屏广告·自建2", other.rule.note)
+        assertEquals(2, GkdRuleDocument.load(other.document).models.size)
+    }
+
+    @Test fun snapshotAcrossFramesRequiresChoiceAndOverwriteRetainsIdentity() {
+        val first = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(), snapshot(10), now = 100)
+        val conflict = assertThrows(GkdRuleDocument.SnapshotDuplicates::class.java) {
+            GkdRuleDocument.saveSnapshot(first.document, snapshot(20), now = 200)
+        }
+        val overwritten = GkdRuleDocument.saveSnapshot(first.document, snapshot(20),
+            GkdRuleDocument.SnapshotSaveMode.REPLACE, conflict.rules, now = 201)
+        assertEquals(first.rule.id, overwritten.rule.id)
+        assertEquals(first.rule.key, overwritten.rule.key)
+        assertEquals(1, GkdRuleDocument.load(overwritten.document).models.size)
+        // Reopening the newer snapshot remains an update, despite retaining the original ID.
+        assertEquals(first.rule.id, GkdRuleDocument.saveSnapshot(overwritten.document, snapshot(20), now = 202).rule.id)
+        val both = GkdRuleDocument.saveSnapshot(first.document, snapshot(20),
+            GkdRuleDocument.SnapshotSaveMode.KEEP_BOTH, conflict.rules, now = 203)
+        assertNotEquals(first.rule.id, both.rule.id)
+        assertEquals("开屏广告·自建2", both.rule.note)
+        assertEquals(2, GkdRuleDocument.load(both.document).models.size)
+    }
+
+    @Test fun snapshotDuplicateScopeSeparatesActionsPagesAndPopupMarkers() {
+        val rule = snapshot(10)
+        assertNotEquals(GkdRuleDocument.snapshotKey(rule), GkdRuleDocument.snapshotKey(snapshot(20, action = ActionKind.BACK)))
+        fun changed(edit: GkdRuleDocument.CustomEdit) = GkdRuleDocument.load(GkdRuleDocument.changeCustom(
+            GkdRuleDocument.fromModels(listOf(rule)), rule, edit)).models.single()
+        assertNotEquals(GkdRuleDocument.snapshotKey(rule), GkdRuleDocument.snapshotKey(
+            changed(GkdRuleDocument.customEdit(rule).copy(activityIds = "app.test.Other"))))
+        val raw = GkdRuleDocument.parse(rule.nativeRuleJson!!)
+        assertNotEquals(GkdRuleDocument.snapshotKey(rule), GkdRuleDocument.snapshotKey(rule.copy(
+            nativeRuleJson = JsonObject(raw + ("matches" to JsonArray(listOf(
+                JsonPrimitive("[text=\"更新\"]"), JsonPrimitive(rule.matchSelector))))).toString())))
+        assertEquals(GkdRuleDocument.snapshotKey(rule), GkdRuleDocument.snapshotKey(
+            changed(GkdRuleDocument.customEdit(rule).copy(note = "私人备注", delay = "500"))))
+    }
+
+    @Test fun snapshotNamingCountsLegacyTitlesAndEditedIdentityDoesNotOverwriteAnotherTarget() {
+        val original = snapshot(10)
+        val legacy = GkdRuleDocument.load(GkdRuleDocument.changeCustom(
+            GkdRuleDocument.fromModels(listOf(original)), original,
+            GkdRuleDocument.customEdit(original).copy(note = "开屏广告 · 已确认"))).models.single()
+        val old = GkdRuleDocument.upsertLocal(GkdRuleDocument.empty(), legacy, now = 100)
+        val added = GkdRuleDocument.saveSnapshot(old, snapshot(20),
+            GkdRuleDocument.SnapshotSaveMode.KEEP_BOTH, now = 200)
+        assertEquals("开屏广告·自建2", added.rule.note)
+        val first = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(), snapshot(30), now = 300)
+        val edited = GkdRuleDocument.changeCustom(first.document, first.rule,
+            GkdRuleDocument.customEdit(first.rule).copy(targets = "[vid=\"other_button\"]"))
+        val restored = GkdRuleDocument.saveSnapshot(edited, snapshot(30), now = 301)
+        assertNotEquals(first.rule.id, restored.rule.id)
+        assertEquals(2, GkdRuleDocument.load(restored.document).models.size)
+        assertEquals("[vid=\"other_button\"]", GkdRuleDocument.load(restored.document).models
+            .single { it.id == first.rule.id }.matchSelector)
+    }
+
+    @Test fun snapshotOverwriteRejectsStaleConfirmationAndPreservesOtherEntries() {
+        val first = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(), snapshot(10), now = 100)
+        val changed = GkdRuleDocument.changeCustom(first.document, first.rule,
+            GkdRuleDocument.customEdit(first.rule).copy(note = "后来编辑"))
+        assertThrows(GkdRuleDocument.CustomRuleConflict::class.java) {
+            GkdRuleDocument.saveSnapshot(changed, snapshot(20), GkdRuleDocument.SnapshotSaveMode.REPLACE,
+                listOf(first.rule), now = 200)
+        }
+        val fresh = GkdRuleDocument.load(changed).models.single()
+        val result = GkdRuleDocument.saveSnapshot(changed, snapshot(20), GkdRuleDocument.SnapshotSaveMode.REPLACE,
+            listOf(fresh), now = 201)
+        assertEquals("后来编辑", result.rule.note)
+        assertEquals(first.rule.id, result.rule.id)
     }
 
     private fun doc(groups: String, extra: String = "") = GkdRuleDocument.parse("""{
@@ -63,6 +198,23 @@ class GkdRuleDocumentTest {
         assertThrows(IllegalArgumentException::class.java) { GkdRuleDocument.changeCustom(next, target, null) }
         assertThrows(IllegalArgumentException::class.java) { GkdRuleDocument.changeCustom(next, loaded.models.first(), null) }
         assertFalse(GkdRuleDocument.load(GkdRuleDocument.changeCustom(next, saved, null)).models.any { it.id == "learn" })
+    }
+
+    @Test fun sameIdEditPublishesNewDocumentAndRequiresFreshDeleteConfirmation() {
+        val root = doc(group)
+        val before = GkdRuleDocument.load(root)
+        val state = kotlinx.coroutines.flow.MutableStateFlow(before)
+        val original = before.models.single { it.key == 2 }
+        val changed = GkdRuleDocument.changeCustom(root, original, GkdRuleDocument.customEdit(original).copy(note="编辑后的规则"))
+        state.value = GkdRuleDocument.load(changed)
+        val fresh = state.value.models.single { it.key == 2 }
+        assertEquals(original, fresh) // Engine identity intentionally has not changed.
+        assertEquals("编辑后的规则",fresh.note)
+        assertThrows(GkdRuleDocument.CustomRuleConflict::class.java) { GkdRuleDocument.changeCustom(changed,original,null) }
+        val after = GkdRuleDocument.load(GkdRuleDocument.changeCustom(changed,fresh,null))
+        assertEquals(setOf(0,1),after.models.map { it.key }.toSet())
+        assertThrows(GkdRuleDocument.CustomRuleConflict::class.java) { GkdRuleDocument.currentCustom(after.models,fresh) }
+        assertThrows(GkdRuleDocument.CustomRuleConflict::class.java) { GkdRuleDocument.currentCustom(before.models, original.copy(pkg="other.app")) }
     }
 
     @Test fun manualAlternativesStayOneNativeEntryAndMalformedInputFails() {

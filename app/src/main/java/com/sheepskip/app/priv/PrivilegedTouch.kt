@@ -61,12 +61,36 @@ internal object PrivilegedTouch {
                     AutomationConnection.enableHiddenApiAccess()
                     BinderPrivilege.connectReadyServer()
                     if (runCatching { BinderPrivilege.getServerInfo() }.getOrNull() == null) {
-                        val result = Privilege.exec(context, channel, BinderPrivilege.nativeStarterCommand, 15_000L)
-                        check(result.ok) { "privileged_input_start_failed" }
-                        withTimeout(8_000L) { BinderPrivilege.serverState.first { it != null } }
+                        repeat(2) {
+                            if (!enabled || ticket != generation) return@withLock
+                            val result = Privilege.exec(context, channel, BinderPrivilege.nativeStarterCommand, 15_000L)
+                            RunLog.event("privileged_input.start", "attempt" to it + 1,
+                                "commandOk" to result.ok, "exitCode" to result.exitCode)
+                            // The server may be alive despite a failed bootstrap/closed output pipe.
+                            BinderPrivilege.connectReadyServer()
+                            val server = withTimeoutOrNull(8_000L) {
+                                BinderPrivilege.serverState.first { it?.lifecycleBinder?.isBinderAlive == true }
+                            }
+                            if (!enabled || ticket != generation) return@withLock
+                            refresh(server)
+                            if (available) return@withLock
+                        }
+                        error("privileged_input_not_ready_after_two_attempts")
                     }
                     if (enabled && ticket == generation) refresh(BinderPrivilege.getServerInfo())
                 }.onFailure { RunLog.w("PRIV_TOUCH start failed: ${it.javaClass.simpleName}") }
+            }
+        }
+    }
+
+    /** A surviving server does not imply its old framework input target is alive. */
+    @Synchronized fun frameworkRecreated() {
+        generation++
+        ready = null
+        notifyInputChanged()
+        if (enabled && initialized) scope.launch {
+            startLock.withLock {
+                if (enabled) refresh(runCatching { BinderPrivilege.getServerInfo() }.getOrNull())
             }
         }
     }
@@ -80,7 +104,12 @@ internal object PrivilegedTouch {
 
     // null: nothing attempted, ordinary accessibility may handle it. false: never replay input.
     private suspend fun inject(action: String, vararg fields: Pair<String, Any?>, block: suspend (PrivilegeInput) -> Unit): Boolean? {
-        val owner = ready?.takeIf { enabled && it.server.lifecycleBinder.isBinderAlive } ?: return null
+        val owner = ready ?: return null
+        if (!enabled || !owner.server.lifecycleBinder.isBinderAlive) {
+            synchronized(this) { if (ready === owner) ready = null }
+            notifyInputChanged()
+            return null // Nothing submitted; the service handoff handles future matches.
+        }
         val permitted = runCatching {
             BinderPrivilege.checkServerPermission("android.permission.INJECT_EVENTS") == PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)

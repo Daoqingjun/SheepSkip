@@ -178,6 +178,15 @@ class ForegroundTracker(
         if (source == ForegroundSource.ActiveWindow) {
             val candidate = pending
             if (candidate != null && candidate.appId != value.appId) {
+                // Only a fresh, focused active-window root may disprove a late launcher
+                // callback without task-stack permission. Event sources/old roots never do.
+                if (!activeRootLauncherAppId.isNullOrBlank() &&
+                    candidate.appId == activeRootLauncherAppId &&
+                    pendingSource == ForegroundSource.Accessibility && same &&
+                    value.appId != activeRootLauncherAppId &&
+                    task?.appId?.let { it != value.appId } != true) {
+                    return confirm(confirmed, ForegroundDecisionReason.StaleObservationDiscarded)
+                }
                 return decision(ForegroundDecisionReason.ForegroundConflict)
             }
             val next = if (same) confirmed else value

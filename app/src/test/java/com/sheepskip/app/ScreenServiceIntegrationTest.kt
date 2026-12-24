@@ -153,6 +153,10 @@ class ScreenServiceIntegrationTest {
         val keyHandler = section("override fun onKeyEvent(", "private fun retireConnection(")
         assertTrue(keyHandler.contains("return false // System owns"))
         assertFalse(keyHandler.contains("return true"))
+        val log = keyHandler.indexOf("RunLog.event(\"input.volume\"")
+        assertTrue(keyHandler.indexOf("LogArchives.status.value.active") in 0 until log)
+        assertTrue(keyHandler.contains("event.repeatCount") && keyHandler.contains("event.eventTime - event.downTime"))
+        assertFalse(keyHandler.contains("AudioManager") || keyHandler.contains("adjustStreamVolume"))
     }
 
     @Test fun explicitManualCaptureIsIndependentOfPaymentAndKeepsOwnershipAndMasking() {

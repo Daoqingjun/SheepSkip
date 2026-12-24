@@ -11,8 +11,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.automirrored.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,6 +50,11 @@ import com.sheepskip.app.ui.theme.LsSpace
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import com.sheepskip.app.engine.GkdRuleDocument
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 详情页大图标的**进程级缓存**。
@@ -83,7 +93,6 @@ fun AppDetailPage(
     settings: Settings,
     repo: RuleRepository,
     onBack: () -> Unit,
-    onAddRule: (pkg: String) -> Unit,
     /**
      * 2.0 共享元素转场的作用域。
      *
@@ -99,6 +108,7 @@ fun AppDetailPage(
 ) {
     val c = ls
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     SubscribeSettings(settings)
     // 自学习 / 自定义规则也要算进「这个应用支持什么」—— 开屏自动固化的规则就存在这里
     val learned by AppState.learnedRules.collectAsState()
@@ -109,8 +119,12 @@ fun AppDetailPage(
     val applicationContext = context.applicationContext
     val store = remember(applicationContext) { Store(applicationContext) }
     var pendingDelete by remember(pkg) { mutableStateOf<Rule?>(null) }
+    var ruleQuery by rememberSaveable(pkg) { mutableStateOf("") }
+    var searchOpen by rememberSaveable(pkg) { mutableStateOf(false) }
+    val typeRevision by repo.typeRevision.collectAsState()
     val types = remember(
         pkg,
+        typeRevision,
         settings.revision.intValue,
         settings.gkdSplash,
         settings.gkdPopup,
@@ -129,8 +143,6 @@ fun AppDetailPage(
     val hasAnyRule = remember(pkg, settings.revision.intValue, learned, userRules) {
         repo.hasAnyRule(pkg, learned, userRules)
     }
-    // 系统安全组件等硬排除应用不扫描，不能通过详情开关解除。
-    val muted = pkg in RuleEngine.NEVER_SCAN
     /*
      * 白名单状态。
      *
@@ -138,7 +150,7 @@ fun AppDetailPage(
      * 这里直接读当前值即可 (不需要再包一层 remember —— 包了反而会读到旧值)。
      */
     val whitelisted = settings.isWhitelisted(pkg)
-    val defaultSystemWhitelist = !muted && repo.isDefaultWhitelistedSystemApp(pkg)
+    val defaultSystemWhitelist = repo.isDefaultWhitelistedSystemApp(pkg)
     /*
      * 这个应用已经有的「专属适配规则」(固化出来的)。
      *
@@ -193,7 +205,28 @@ fun AppDetailPage(
 
 
     val scroll = rememberScrollState()
-    SubpageHeader("应用详情", onBack, scroll) { top ->
+    SubpageHeader("$appName 规则", onBack, scroll, trailing = {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (searchOpen) {
+                OutlinedTextField(
+                    value = ruleQuery,
+                    onValueChange = { ruleQuery = it },
+                    modifier = Modifier.width(190.dp).height(48.dp),
+                    singleLine = true,
+                    placeholder = { Text("搜索规则", fontSize = 12.sp) },
+                    trailingIcon = null,
+                    shape = RoundedCornerShape(18.dp)
+                )
+            }
+            IconButton(onClick = {
+                if (searchOpen) ruleQuery = ""
+                searchOpen = !searchOpen
+            }, modifier = Modifier.size(40.dp)) {
+                Icon(if (searchOpen) Icons.Filled.Close else Icons.Filled.Search,
+                    contentDescription = if (searchOpen) "关闭搜索并清空" else "搜索规则", tint = c.textPrimary)
+            }
+        }
+    }) { top ->
         Column(
             Modifier
                 .fillMaxSize()
@@ -211,11 +244,22 @@ fun AppDetailPage(
                 AppIconLarge(icon, appName, sharedScope, animScope, pkg)
                 Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(appName, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(appName, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = c.textPrimary,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val appVersion = remember(pkg) {
+                            runCatching { context.packageManager.getPackageInfo(pkg, 0).versionName }
+                                .getOrNull().orEmpty()
+                        }
+                        if (appVersion.isNotBlank()) {
+                            Spacer(Modifier.width(6.dp))
+                            Text("v$appVersion", fontSize = 10.sp, color = c.textTertiary, maxLines = 1)
+                        }
+                    }
                     Spacer(Modifier.height(4.dp))
-                    Text(pkg, fontSize = 12.5.sp, color = c.textSecondary)
+                    Text(pkg, fontSize = 12.5.sp, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (muted || whitelisted) {
+                if (whitelisted) {
                     LSSwitch(checked = false, interactive = false, onCheckedChange = {})
                 } else {
                     // 总开关只暂停此应用，不改类别和分组的持久选择。
@@ -223,12 +267,7 @@ fun AppDetailPage(
                 }
             }
 
-            if (settings.appEnabledOverride(pkg) != null) {
-                TextButton(onClick = { settings.resetAppToDefault(pkg) }) {
-                    Text("恢复应用默认状态", color = c.accentText, fontSize = 12.sp)
-                }
-            }
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(LsSpace.card))
 
             // 白名单优先于所有规则；系统默认免扫描与原生全局 scope 例外沿用仓库判定。
             LSCard {
@@ -247,11 +286,11 @@ fun AppDetailPage(
                         Text(
                             when {
                                 defaultSystemWhitelist && whitelisted ->
-                                    "系统应用默认免扫描，不执行规则、不学习。关闭此开关可移出白名单。"
+                                    "系统应用默认加入白名单，不扫描界面、不执行规则、不学习；带有专属规则的应用例外。关闭此开关可移出白名单。"
                                 defaultSystemWhitelist ->
-                                    "已移出系统默认白名单，可按需启用现有规则；开启此开关可恢复免扫描。"
+                                    "已移出系统应用默认白名单，可按需启用现有规则；开启此开关可恢复免扫描。"
                                 else ->
-                                    "加入后不扫描界面、不执行规则、不学习，可随时移出。系统应用默认免扫描，全局规则明确适用的应用除外。"
+                                    "加入后不扫描界面、不执行规则、不学习，可随时移出。系统应用默认加入白名单，带有专属规则的应用例外。"
                             },
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
@@ -263,71 +302,47 @@ fun AppDetailPage(
                 }
             }
 
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(LsSpace.card))
 
             if (manualRules.isNotEmpty()) {
-                Text(
-                    "手动添加的规则 · ${manualRules.size} 条",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = c.textPrimary,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 4.dp)
-                )
+                SectionHeader("自定义规则")
+                Spacer(Modifier.height(LsSpace.groupAfter))
                 manualRules.forEachIndexed { index, rule ->
-                    if (index > 0) LSHorizontalDivider()
-                    Row(
-                        Modifier.fillMaxWidth().padding(start = 4.dp, top = 4.dp, bottom = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                rule.matchSelector,
-                                fontSize = 14.sp,
-                                color = c.textPrimary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            rule.actionSelector?.let { selector ->
-                                Text(
-                                    "点击：$selector",
-                                    fontSize = 12.sp,
-                                    color = c.textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                    if (index > 0) Spacer(Modifier.height(LsSpace.listGap))
+                    LSCard(padding = LsSpace.listGap) {
+                        Row(Modifier.fillMaxWidth().padding(start = LsSpace.listGap),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(customRuleTitle(rule.note.ifBlank { rule.matchSelector }),
+                                modifier = Modifier.weight(1f), fontSize = 14.sp, lineHeight = 20.sp,
+                                color = c.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            IconButton(onClick = { pendingDelete = rule }) {
+                                Icon(Icons.Outlined.Delete,
+                                    contentDescription = "删除自定义规则：${rule.note.ifBlank { rule.matchSelector }}",
+                                    tint = c.textSecondary)
                             }
-                        }
-                        IconButton(onClick = { pendingDelete = rule }) {
-                            Icon(
-                                Icons.Outlined.Delete,
-                                contentDescription = "删除手动规则：${rule.matchSelector}",
-                                tint = c.textSecondary
-                            )
                         }
                     }
                 }
-                Spacer(Modifier.height(20.dp))
+                Spacer(Modifier.height(LsSpace.card))
             }
 
             // 逐类型设置
-            Text(
-                "跳过类型",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = c.textPrimary,
-                modifier = Modifier.padding(start = 4.dp, bottom = 4.dp)
-            )
+            Row(
+                Modifier.fillMaxWidth().padding(start = 4.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("跳过类型", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+                Spacer(Modifier.weight(1f))
+                if (settings.appEnabledOverride(pkg) != null) {
+                    TextButton(
+                        onClick = { settings.resetAppToDefault(pkg) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) { Text("恢复默认规则", color = c.accentText, fontSize = 14.sp, fontWeight = FontWeight.Medium) }
+                }
+            }
             // 一个应用什么广告都没有时, 先把结论说在卡片上面, 免得用户逐行去数「暂无」
             val allEmpty = !hasAnyRule
-            if (muted) {
-                Text(
-                    "此系统组件已硬性排除扫描，不受白名单和类型开关影响。",
-                    fontSize = 12.sp,
-                    color = c.textTertiary,
-                    lineHeight = 18.sp,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
-                )
-            } else if (whitelisted) {
+            if (whitelisted) {
                 Text(
                     "已加入白名单，下面的类型开关暂时不参与运算。\n" +
                         "把上面的「加入白名单」关掉，就能恢复按类型跳过。",
@@ -367,9 +382,9 @@ fun AppDetailPage(
              *   - 开关写的是 `disabled_groups`（组名），与引擎的过滤判据一致；
              *   - 组所属的**类型**开关关着时，组开关灰着（组开着也不生效）。
              */
-            val groupRows = remember(pkg, userRules, settings.revision.intValue) {
+            val groupRows = remember(pkg, userRules, settings.revision.intValue, typeRevision) {
                 (repo.gkdByApp[pkg].orEmpty() + repo.auxByApp[pkg].orEmpty())
-                    .filter { it.groupName.isNotEmpty() }
+                    .filter { it.groupName.isNotEmpty() && !it.isHiddenBiliMiddleAd }
                     .groupBy { it.nativeSourceKey to it.groupName }
                     .map { (key, rs) ->
                         Triple(key.second, rs.first().groupDesc, rs)
@@ -394,7 +409,7 @@ fun AppDetailPage(
                     it.third.first().skipType.ifEmpty { SkipType.OTHER.key }
                 }
             }
-            var expandedType by remember(pkg) { mutableStateOf<String?>(null) }
+            var expandedTypes by remember(pkg) { mutableStateOf<Set<String>>(emptySet()) }
             /*
              * 每个分组**最近一次命中**的时间（2026-11-22 用户要求「不要发现一个修一个」）。
              *
@@ -418,7 +433,7 @@ fun AppDetailPage(
             }
 
             LSHorizontalDivider()
-            val globalSplashUsable = hasGlobalSplash && !muted && !whitelisted
+            val globalSplashUsable = hasGlobalSplash && !whitelisted
             val globalSplashOn = settings.isGlobalSplashEnabled(pkg) &&
                 globalSplashRules.any { settings.isRuleGroupEnabled(pkg, it) }
             Row(
@@ -435,7 +450,6 @@ fun AppDetailPage(
                     Text(
                         when {
                             !hasGlobalSplash -> "不在通用规则范围"
-                            muted -> "已排除扫描"
                             whitelisted -> "白名单中，不参与跳过"
                             settings.typeEnabledOverride(pkg, Settings.GLOBAL_SPLASH_TYPE) == false ->
                                 "已手动关闭 · 可随时开启"
@@ -469,22 +483,33 @@ fun AppDetailPage(
             LSHorizontalDivider()
 
                 SkipType.entries.forEachIndexed { i, t ->
-                    // 这个类型底下挂了几个订阅分组, 行就可点下推展开
+                    // 搜索按类型、子类别、规则备注和辅助源名称模糊匹配；命中后自动展开。
                     val tGroups = groupsByType[t.key].orEmpty()
                     val tCustom = customByType[t.key].orEmpty()
+                    val queryLower = ruleQuery.trim().lowercase()
+                    val matchesQuery = queryLower.isBlank() || t.label.lowercase().contains(queryLower) ||
+                        tGroups.any { (name, desc, rules) ->
+                            name.lowercase().contains(queryLower) || desc.lowercase().contains(queryLower) ||
+                                rules.any { it.note.lowercase().contains(queryLower) || it.matchSelector.lowercase().contains(queryLower) }
+                        } || tCustom.any { it.note.lowercase().contains(queryLower) || it.matchSelector.lowercase().contains(queryLower) }
+                    if (!matchesQuery) return@forEachIndexed
+                    // 这个类型底下挂了几个订阅分组, 行就可点下推展开
                     // 计数 = 该类别**总**规则数，不受开关影响（用户 2026-11-19 定）。
                     // typesFor 与分组各算一次，取较大者兜住「types 里漏掉分组规则」的情况。
-                    val count = maxOf(types[t.key] ?: 0, tGroups.sumOf { it.third.size } + tCustom.size)
+                    val totalCount = maxOf(types[t.key] ?: 0, tGroups.sumOf { it.third.size } + tCustom.size)
+                    val enabledCount = tGroups.sumOf { (_, _, rules) -> rules.count { settings.isRuleGroupEnabled(pkg, it) } } +
+                        tCustom.count { !settings.isRuleDisabled(pkg, it.id) && settings.isRuleGroupEnabled(pkg, it) }
+                    val count = totalCount
                     // 类型「有内容」= 有规则数，或有分组（分组里的规则也算这条类型的内容，
                     // 否则「更新提示」类型 0 条、但下面挂着「更新提示-以后再说」组时，
                     // 类型开关会灰着点不动 —— 用户没法单独开更新提示）
                     val hasContent = count > 0 || tGroups.isNotEmpty()
-                    // 只要这个类型有内容、且不是整包排除/白名单，开关就一直可点 ——
+                    // 只要这个类型有内容、且不在白名单，开关就一直可点 ——
                     // 总闸关着时也要能点，用户开一个类别/子类就该联动把总闸打开
                     // （2026-11-23 录屏反馈：总开关关着时类别和子类都点不动，卡死了）。
-                    val usable = hasContent && !muted && !whitelisted
+                    val usable = hasContent && !whitelisted
                     val expandable = tGroups.isNotEmpty() || tCustom.isNotEmpty()
-                    val tExpanded = expandedType == t.key
+                    val tExpanded = ruleQuery.isNotBlank() && matchesQuery || t.key in expandedTypes
                     Row(
                         Modifier.fillMaxWidth().padding(vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -499,37 +524,42 @@ fun AppDetailPage(
                                 .weight(1f)
                                 .then(
                                     if (expandable) Modifier.clickable {
-                                        expandedType = if (tExpanded) null else t.key
+                                        expandedTypes = if (t.key in expandedTypes) expandedTypes - t.key else expandedTypes + t.key
                                     } else Modifier
                                 ),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                t.icon,
-                                fontSize = 18.sp,
-                                color = if (usable) c.textPrimary else c.textTertiary
-                            )
+                            val typeIcon = when (t) {
+                                SkipType.SPLASH -> Icons.Outlined.PlayArrow
+                                SkipType.TEEN -> Icons.Outlined.Park
+                                SkipType.UPDATE -> Icons.Outlined.SystemUpdate
+                                SkipType.REVIEW -> Icons.Outlined.StarBorder
+                                SkipType.NOTIFY -> Icons.Outlined.NotificationsNone
+                                SkipType.LOCATION -> Icons.Outlined.LocationOn
+                                SkipType.PERMISSION -> Icons.Outlined.Lock
+                                SkipType.LOCAL_AD -> Icons.AutoMirrored.Outlined.ViewList
+                                SkipType.FULL_AD -> Icons.Outlined.Fullscreen
+                                SkipType.SEGMENT_AD -> Icons.Outlined.ViewCarousel
+                                SkipType.FEATURE -> Icons.Outlined.Tune
+                                SkipType.OTHER -> Icons.Outlined.MoreHoriz
+                            }
+                            Icon(typeIcon, contentDescription = t.label,
+                                tint = if (usable) c.accentText else c.textTertiary,
+                                modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(10.dp))
                             Column(Modifier.weight(1f)) {
-                            Text(
-                                t.label,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (usable) c.textPrimary else c.textTertiary
-                            )
-                            Text(
-                                when {
-                                    // 白名单只改「跑不跑」, 不改「有没有」—— 没内容的类型照样显示「暂无」
-                                    hasContent && whitelisted -> "白名单中，不参与跳过"
-                                    muted -> "已排除"
-                                    hasContent -> "共 $count 条规则"
-                                    else -> "暂无"
-                                },
-                                fontSize = 12.sp,
-                                color = c.textSecondary
-                            )
-                            TypeHitHistory(typeStats[t.key])
-                        }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(t.label, fontSize = 15.sp, fontWeight = FontWeight.Medium,
+                                        color = if (usable) c.textPrimary else c.textTertiary)
+                                    Spacer(Modifier.width(LsSpace.listGap))
+                                    if (hasContent) Text(
+                                        if (whitelisted) "白名单" else "$enabledCount/$count",
+                                        fontSize = 12.sp, color = c.accentText,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                                if (hasContent) TypeHitHistory(typeStats[t.key])
+                            }
                         if (expandable) {
                             /*
                              * 展开指示（2026-11-20 用户反馈「三角标换一个显眼一点的箭头」）。
@@ -598,13 +628,14 @@ fun AppDetailPage(
                             tCustom.forEach { rule ->
                                 val ruleOn = !settings.isRuleDisabled(pkg, rule.id) && settings.isRuleGroupEnabled(pkg, rule)
                                 Row(Modifier.fillMaxWidth().padding(vertical = LsSpace.listGap), verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(customRuleTitle(rule.note.ifBlank { rule.matchSelector }), color = c.textPrimary, fontSize = 13.sp)
+                                    Column(Modifier.weight(1f).padding(start = LsSpace.listGap, end = LsSpace.listGap)) {
+                                        Text(customRuleTitle(rule.note.ifBlank { rule.matchSelector }), color = c.textPrimary, fontSize = 14.sp,
+                                            lineHeight = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         Text("自定义 · ${if (rule.source == com.sheepskip.app.engine.RuleSource.LEARNED) "快照/录制" else "手动创建"}",
-                                            color = c.textSecondary, fontSize = 11.sp)
+                                            color = c.textSecondary, fontSize = 12.sp, lineHeight = 18.sp)
                                         TypeHitHistory(customStats[rule.id])
                                     }
-                                    LSSwitch(checked = ruleOn, interactive = !muted && !whitelisted, onCheckedChange = { on ->
+                                    LSSwitch(checked = ruleOn, interactive = !whitelisted, onCheckedChange = { on ->
                                         if (on) {
                                             settings.enableConfirmedRule(rule,
                                                 repo.gkdByApp[pkg].orEmpty() + repo.auxByApp[pkg].orEmpty() + customByType.values.flatten())
@@ -621,7 +652,7 @@ fun AppDetailPage(
                             }
                             tGroups.forEach { (name, desc, rs) ->
                                 val groupOn = rs.any { rule -> settings.isRuleGroupEnabled(pkg, rule) }
-                                val usableGroup = !muted && !whitelisted
+                                val usableGroup = !whitelisted
                                 // 组名是「类型-描述」，拆开显示更像一条条人话
                                 val dash = name.indexOf('-')
                                 val catName = if (dash > 0) name.substring(0, dash) else name
@@ -632,18 +663,22 @@ fun AppDetailPage(
                                         .padding(top = 8.dp, bottom = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column(Modifier.weight(1f)) {
+                                    Column(Modifier.weight(1f).padding(start = LsSpace.listGap, end = LsSpace.listGap)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
+                                            TinyBadge(
                                                 catName,
-                                                fontSize = 11.sp,
-                                                color = c.textTertiary
+                                                color = c.actionPillBg,
+                                                textColor = c.accentText
                                             )
                                             if (subName.isNotEmpty()) {
                                                 Spacer(Modifier.width(6.dp))
                                                 Text(
                                                     subName,
-                                                    fontSize = 13.5.sp,
+                                                    fontSize = 14.sp,
+                                                    lineHeight = 20.sp,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false),
                                                     color = if (groupOn) c.textPrimary
                                                     else c.textTertiary
                                                 )
@@ -658,25 +693,27 @@ fun AppDetailPage(
                                              * 每组最近命中与累计次数在下一行展示，避免长组名挤压统计。
                                              */
                                         }
+                                        if (desc.isNotEmpty()) {
+                                            Text(desc, fontSize = 12.sp, lineHeight = 18.sp,
+                                                color = c.textSecondary,
+                                                modifier = Modifier.padding(start = LsSpace.listGap, top = 4.dp))
+                                        }
                                         val source = rs.first().nativeSourceKey
                                         if (source != null) {
-                                            Text("辅助源 · ${auxiliaryNames[source] ?: source.removePrefix("aux:")}",
-                                                fontSize = 11.sp, color = c.textSecondary)
+                                            TinyBadge(
+                                                "辅助源 · ${auxiliaryNames[source] ?: source.removePrefix("aux:")}",
+                                                modifier = Modifier.padding(top = 4.dp),
+                                                color = c.actionPillBg,
+                                                textColor = c.accentText
+                                            )
                                         }
                                         val stats = if (source == null) groupStats[name] else auxiliaryGroupStats[source]?.get(name)
-                                        Text(
-                                            if (stats != null) "${relAgoShort(stats.lastTime)}命中 · 累计 ${stats.count} 次" else "未命中 · 累计 0 次",
-                                            fontSize = 11.sp, lineHeight = 16.sp,
-                                            color = if (stats != null) c.accentText else c.textTertiary,
-                                            modifier = Modifier.padding(top = 3.dp)
-                                        )
-                                        if (desc.isNotEmpty()) {
+                                        if (stats != null) {
                                             Text(
-                                                desc,
-                                                fontSize = 12.sp,
-                                                lineHeight = 17.sp,
-                                                color = c.textSecondary,
-                                                modifier = Modifier.padding(top = 3.dp)
+                                                "${relAgoShort(stats.lastTime)}命中 · 累计 ${stats.count} 次",
+                                                fontSize = 11.sp, lineHeight = 16.sp,
+                                                color = c.accentText,
+                                                modifier = Modifier.padding(top = 4.dp)
                                             )
                                         }
                                     }
@@ -789,22 +826,107 @@ fun AppDetailPage(
         )
     }
 
-    // 2026-12-18：手写规则对普通用户不易用，暂隐藏详情页加号；保留代码供后续调整。
-    /*
+    // 参考李跳跳：简洁的新增规则窗口，示例可逐次填充，字段仍可直接编辑。
+    var showAddDialog by remember(pkg) { mutableStateOf(false) }
+    if (showAddDialog) {
+        // 本次弹窗重试复用身份，避免写入后重载失败时重复创建规则。
+        val createdAt = remember(pkg) { System.currentTimeMillis() }
+        var sampleIndex by remember { mutableIntStateOf(0) }
+        val samples = listOf(
+            "关闭弹窗" to "[vid=\"btn_close\"]",
+            "跳过广告" to "跳过",
+            "稍后提醒" to "稍后再说",
+            "关闭提示" to "我知道了",
+            "关闭推荐" to "不感兴趣"
+        )
+        var titleInput by remember { mutableStateOf("") }
+        var targetInput by remember { mutableStateOf("") }
+        var backClose by remember { mutableStateOf(false) }
+        var saving by remember { mutableStateOf(false) }
+        var saveError by remember { mutableStateOf<String?>(null) }
+        LsAlertDialog(
+            onDismissRequest = { if (!saving) showAddDialog = false },
+            title = { Text("新增弹窗规则", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.textPrimary) },
+            text = {
+                Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(LsSpace.rulesGap)) {
+                    Text(
+                        "仅用于快捷创建简易规则，如果无法满足需求，请至规则》自定义规则》快照学习。",
+                        fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary
+                    )
+                    val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = c.accent,
+                        unfocusedBorderColor = c.accent.copy(alpha = .35f), cursorColor = c.accent)
+                    OutlinedTextField(titleInput, { titleInput = it; saveError = null },
+                        label = { Text("窗口文案或控件id", fontSize = 13.sp) }, enabled = !saving, singleLine = true,
+                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, color = c.textPrimary),
+                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), colors = fieldColors)
+                    OutlinedTextField(targetInput, { targetInput = it; saveError = null },
+                        label = { Text("要关闭的弹窗文案、控件id", fontSize = 13.sp) }, enabled = !saving, singleLine = true,
+                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, color = c.textPrimary),
+                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), colors = fieldColors)
+                    Row(Modifier.fillMaxWidth().clickable(enabled = !saving) { backClose = !backClose },
+                        verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = backClose, onClick = null, enabled = !saving,
+                            colors = RadioButtonDefaults.colors(selectedColor = c.accentText))
+                        Text("能否通过“返回”关闭弹窗", fontSize = 13.sp, color = c.textPrimary)
+                    }
+                    Text("第一项既是窗口文案/控件 ID，也是自定义规则标题；第二项填写要关闭的弹窗文案或控件 ID。选中返回后，命中时直接执行系统返回，不点击 X 按钮。",
+                        fontSize = 11.sp, lineHeight = 16.sp, color = c.textSecondary)
+                    saveError?.let { Text(it, fontSize = 12.sp, lineHeight = 18.sp, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            onConfirm = {
+                if (!saving) {
+                    saving = true
+                    saveError = null
+                    val title = titleInput
+                    val target = targetInput
+                    val useBack = backClose
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                val rule = GkdRuleDocument.quickPopupRule(pkg, appName, title, target, createdAt, useBack)
+                                store.upsertUserRule(rule, confirmed = true)
+                                repo.reloadLocal()
+                                check(repo.localRulesError == null) { "规则已写入，但重新加载失败；请重试或关闭后到自定义规则检查" }
+                                AppState.userRules.value = repo.localUser()
+                                AppState.learnedRules.value = repo.localLearned()
+                                AppState.ruleDirty.value = true
+                                com.sheepskip.app.priv.AutomationRuntime.reloadCurrentRules()
+                            }
+                            showAddDialog = false
+                            Toast.makeText(context,
+                                if (settings.isWhitelisted(pkg)) "已保存；该应用在白名单中，暂不执行"
+                                else Store.CONFIRMED_RULE_MESSAGE, Toast.LENGTH_LONG).show()
+                            scroll.animateScrollTo(0)
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (e: Exception) { saveError = e.message ?: "保存失败，请检查规则后重试" }
+                        finally { saving = false }
+                    }
+                }
+            },
+            confirmButton = { Text(if (saving) "保存中…" else "新增", fontSize = 15.sp, color = c.accentText) },
+            dismissButton = { Text("取消", fontSize = 15.sp) },
+            extraButton = {
+                TextButton(enabled = !saving, onClick = {
+                    val sample = samples[sampleIndex % samples.size]
+                    titleInput = sample.first
+                    targetInput = sample.second
+                    backClose = false
+                    saveError = null
+                    sampleIndex++
+                }) { Text("示例 (${samples.size})", fontSize = 15.sp, color = c.accentText) }
+            }
+        )
+    }
     Box(Modifier.fillMaxSize()) {
         FloatingActionButton(
-            onClick = { onAddRule(pkg) },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(20.dp),
-            containerColor = c.accent,
-            contentColor = Color.White,
+            onClick = { showAddDialog = true },
+            modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp),
+            containerColor = c.accent, contentColor = Color.White,
             shape = RoundedCornerShape(18.dp)
-        ) {
-            Icon(Icons.Filled.Add, contentDescription = "添加规则")
-        }
+        ) { Icon(Icons.Filled.Add, contentDescription = "添加规则") }
     }
-    */
 }
 
 @Composable

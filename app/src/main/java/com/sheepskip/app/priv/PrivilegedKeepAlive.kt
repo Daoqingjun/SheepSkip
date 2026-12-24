@@ -56,8 +56,7 @@ object PrivilegedKeepAlive {
                                 if (line == "STOPPED") stopAck.get()?.countDown()
                                 if (line == "FRAMEWORK_DIED" || line == "FRAMEWORK_READY") {
                                     KeepAliveDiagnostics.record(app, "framework_channel", result = line)
-                                    if (line == "FRAMEWORK_READY" && A11yRestore.shouldRun(app))
-                                        A11yRestore.rebindAsync(app, "framework_recreated")
+                                    if (line == "FRAMEWORK_READY") A11yRestore.onFrameworkReady(app)
                                 }
                             }
                         }
@@ -73,9 +72,15 @@ object PrivilegedKeepAlive {
             val apk = app.applicationInfo.sourceDir.replace("'", "'\\''")
             val command = "CLASSPATH='$apk' app_process /system/bin com.sheepskip.app.priv.PrivilegedGuardMain ${app.packageName} ${android.os.Process.myUid()}"
             // The bootstrap process forks its child using ProcessBuilder and exits after READY.
-            val launch = Privilege.exec(app, channel, command + " bootstrap", 8_000L)
-            KeepAliveDiagnostics.record(app, "priv_guard_start", channel.name, "exit=${launch.exitCode}")
-            if (launch.ok) connect()
+            repeat(2) {
+                if (generation != intentGeneration.get() || !A11yRestore.shouldRun(app)) return@execute
+                val launch = Privilege.exec(app, channel, command + " bootstrap", 8_000L)
+                KeepAliveDiagnostics.record(app, "priv_guard_start", channel.name,
+                    "attempt=${it + 1},ok=${launch.ok},exit=${launch.exitCode}")
+                // A bootstrap pipe failure does not prove the child failed; verify its handshake.
+                if (connect()) return@execute
+            }
+            KeepAliveDiagnostics.record(app, "priv_guard_start", channel.name, "not_ready_after_two_attempts")
         }
     }
 

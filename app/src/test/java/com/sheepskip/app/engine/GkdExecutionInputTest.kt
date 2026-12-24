@@ -325,6 +325,212 @@ class GkdExecutionInputTest {
         assertNotSame(boundary, input.confirmationBoundary)
     }
 
+    @Test fun activeAppDialogDiscardsLateLauncherWithoutWaitingThreeSeconds() {
+        var time = 10_000L
+        val app = "com.tencent.wework"
+        val activity = "$app.msg.controller.ExternalGroupMessageListActivity"
+        val launcher = "com.android.launcher"
+        val input = GkdExecutionInput(ForegroundIdentity(app, activity), { time }) {}
+        input.windowState(9442, app, activity, 100, policy)
+        assertTrue(input.acceptRoot(input.page, 9442, app, policy))
+        time += 100
+        input.windowState(3, launcher, "$launcher.Launcher", 200, policy)
+        assertEquals(launcher, input.foreground.pending?.appId)
+        time += 100
+        // As in the log, the new popup root arrives before its window-state callback.
+        assertFalse(input.acceptRoot(input.page, 9467, app, policy))
+        input.windowState(9467, app, null, 300, policy)
+        val boundary = input.confirmationBoundary
+        assertTrue(input.acceptRoot(input.page, 9467, app, policy,
+            activeWindowId = 9467, launcherAppId = launcher))
+        assertNull(input.foreground.pending)
+        assertEquals(ForegroundIdentity(app, activity), input.foreground.confirmed)
+        assertTrue(input.isCurrentWindow(9467, app))
+        assertFalse(input.takeAppReentry())
+        assertSame(boundary, input.confirmationBoundary)
+        assertTrue(time - 10_100L < policy.foregroundWaitMillis)
+    }
+
+    private fun lateLauncherInput(): GkdExecutionInput =
+        GkdExecutionInput(ForegroundIdentity("app", "app.Home"), { 10_000L }) {}.apply {
+            windowState(10, "app", "app.Home", 100, policy)
+            windowState(3, "launcher", "launcher.Home", 200, policy)
+            windowState(11, "app", null, 300, policy)
+        }
+
+    @Test fun unprovenRootOrSourceCannotClearTheLauncherConflict() {
+        for (id in listOf<Int?>(null, -1, 10, 12)) {
+            val input = lateLauncherInput()
+            assertFalse(input.acceptRoot(input.page, 11, "app", policy,
+                activeWindowId = id, launcherAppId = "launcher"))
+            assertEquals("launcher", input.foreground.pending?.appId)
+            assertFalse(input.acceptSource(input.page, input.latestState, 301, 11, "app", policy))
+        }
+    }
+
+    @Test fun unknownOrDifferentLauncherCannotAuthorizeTheFastPath() {
+        for (launcher in listOf(null, "", "different.launcher")) {
+            val input = lateLauncherInput()
+            assertFalse(input.acceptRoot(input.page, 11, "app", policy,
+                activeWindowId = 11, launcherAppId = launcher))
+            assertNotNull(input.foreground.pending)
+        }
+    }
+
+    @Test fun actualLauncherRootWinsAndBackgroundAppCannotUseOldProof() {
+        val input = lateLauncherInput()
+        val appPage = input.page
+        assertTrue(input.acceptRoot(input.page, 3, "launcher", policy,
+            activeWindowId = 3, launcherAppId = "launcher"))
+        assertEquals("launcher", input.foreground.confirmed.appId)
+        assertNull(input.capturePackage(11))
+        assertFalse(input.acceptRoot(appPage, 11, "app", policy,
+            activeWindowId = 11, launcherAppId = "launcher"))
+        assertFalse(input.acceptSource(input.page, input.latestState, 301, 11, "app", policy))
+        assertEquals("launcher", input.foreground.confirmed.appId)
+    }
+
+    @Test fun proofCannotOverrideAnotherPendingAppOrTaskStackTransition() {
+        val other = lateLauncherInput()
+        other.windowState(20, "other", "other.Home", 400, policy)
+        assertFalse(other.acceptRoot(other.page, 11, "app", policy,
+            activeWindowId = 11, launcherAppId = "launcher"))
+        assertEquals("other", other.foreground.pending?.appId)
+        val task = lateLauncherInput()
+        task.inputs.accept(li.gkd.app.matching.input.MatchInput.Foreground(
+            li.gkd.app.matching.input.ForegroundSource.TaskStack, ForegroundIdentity("launcher", "launcher.Other")), policy)
+        assertFalse(task.acceptRoot(task.page, 11, "app", policy,
+            activeWindowId = 11, launcherAppId = "launcher"))
+        assertEquals("launcher", task.foreground.pending?.appId)
+    }
+
+    @Test fun knownOldActivityCannotReuseSamePackageActiveWindowProof() {
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Home"), { 10_000L }) {}
+        input.windowState(10, "app", "app.Home", 100, policy)
+        input.windowState(11, "app", "app.Other", 200, policy)
+        assertTrue(input.acceptRoot(input.page, 11, "app", policy))
+        input.windowState(3, "launcher", "launcher.Home", 300, policy)
+        assertFalse(input.acceptRoot(input.page, 10, "app", policy,
+            activeWindowId = 10, launcherAppId = "launcher"))
+        assertEquals("app.Other", input.foreground.confirmed.activityId)
+        assertEquals("launcher", input.foreground.pending?.appId)
+    }
+
+    @Test fun systemSurfaceAndInflightPageChangesStillBlockActiveAppProof() {
+        val covered = lateLauncherInput()
+        covered.inputs.accept(li.gkd.app.matching.input.MatchInput.SystemSurface(true), policy)
+        assertFalse(covered.acceptRoot(covered.page, 11, "app", policy,
+            activeWindowId = 11, launcherAppId = "launcher"))
+        val input = lateLauncherInput()
+        val page = input.page
+        input.windowEvidenceChanged()
+        assertFalse(input.acceptRoot(page, 11, "app", policy,
+            activeWindowId = 11, launcherAppId = "launcher"))
+        val beforePause = input.page
+        input.pause()
+        assertFalse(input.acceptRoot(beforePause, 11, "app", policy,
+            activeWindowId = 11, launcherAppId = "launcher"))
+    }
+
+    @Test fun absentWindowProofRetainsTheOriginalThreeSecondFallback() {
+        var time = 10_000L
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Home"), { time }) {}
+        input.windowState(10, "app", "app.Home", 100, policy)
+        input.windowState(3, "launcher", "launcher.Home", 200, policy)
+        assertFalse(input.acceptRoot(input.page, 11, "app", policy))
+        time += 2_999
+        assertFalse(input.acceptRoot(input.page, 11, "app", policy))
+        time += policy.foregroundRetryMillis + 1
+        assertTrue(input.acceptRoot(input.page, 11, "app", policy))
+        assertEquals(3_000L, policy.foregroundWaitMillis)
+    }
+
+    @Test fun onlyOneFocusedActiveApplicationOnPrimaryDisplayCanSupplyProof() {
+        for (mask in 0 until 16) {
+            fun bit(n: Int) = mask and (1 shl n) != 0
+            val window = GkdActiveAppWindow(11, bit(0), bit(1), bit(2), bit(3))
+            assertEquals("mask=$mask", if (mask == 15) 11 else null, GkdActiveAppWindow.select(listOf(window)))
+        }
+        val app = GkdActiveAppWindow(11, true, true, true)
+        val passive = GkdActiveAppWindow(10, true, false, false)
+        assertEquals(11, GkdActiveAppWindow.select(listOf(app, passive)))
+        assertNull(GkdActiveAppWindow.select(emptyList()))
+        assertNull(GkdActiveAppWindow.select(listOf(app.copy(id = -1))))
+        assertNull(GkdActiveAppWindow.select(listOf(app, app)))
+        assertNull(GkdActiveAppWindow.select(listOf(app.copy(focused = false), passive.copy(focused = true))))
+        assertNull(GkdActiveAppWindow.select(listOf(app, passive.copy(application = false, active = true))))
+        assertNull(GkdActiveAppWindow.select(listOf(app, passive.copy(application = false, focused = true))))
+        assertEquals(11, GkdActiveAppWindow.select(listOf(app, passive.copy(active = true, primaryDisplay = false))))
+    }
+
+    @Test fun freshProofCompletesOneConfirmationReadWithoutIdlePolling() = kotlinx.coroutines.runBlocking {
+        var time = 10_000L
+        var reads = 0
+        val input = lateLauncherInput()
+        val confirmation = GkdForegroundConfirmation(this, { true }, { input.foreground.pending != null }, {
+            reads++
+            input.acceptRoot(input.page, 11, "app", policy, activeWindowId = 11, launcherAppId = "launcher")
+        }, { time }, { time += it })
+        confirmation.start(input.confirmationBoundary, policy)!!.join()
+        assertNull(input.foreground.pending)
+        assertEquals(1, reads)
+        assertEquals(10_000L, time)
+        repeat(100) { confirmation.start(input.confirmationBoundary, policy)!!.join() }
+        assertEquals(1, reads)
+    }
+
+    @Test fun productionHostReadsAndRechecksWindowMetadataOnlyForLauncherConflict() {
+        val host = java.io.File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
+        val read = host.substringAfter("private fun readActiveRoot()").substringBefore("private fun requestRoot(")
+        assertTrue(read.indexOf("if (launcherConflict)") in 0 until read.indexOf("val windows = readWindows()"))
+        assertTrue(read.contains("node.windowId != id || activeAppWindowId(readWindows()) != id"))
+        val request = host.substringAfter("private fun requestRoot(").substringBefore("private fun queryRootNode(")
+        assertTrue(request.contains("val state = input.latestState"))
+        assertTrue(request.contains("root.activeWindowId != null && input.latestState !== state"))
+        assertTrue(request.contains("activeWindowId = root.activeWindowId, launcherAppId = launcher"))
+        val input = java.io.File("src/main/java/com/sheepskip/app/engine/GkdExecutionInput.kt").readText()
+        val source = input.substringAfter("fun acceptSource(").substringBefore("private var snapshotRoot")
+        assertFalse(source.contains("activeRootLauncherAppId"))
+    }
+
+    @Test fun conflictingTaskEvidenceStillVetoesTheActiveRootShortcut() {
+        val input = lateLauncherInput()
+        input.inputs.accept(li.gkd.app.matching.input.MatchInput.Foreground(
+            li.gkd.app.matching.input.ForegroundSource.TaskStack, ForegroundIdentity("other", "other.Home")), policy)
+        input.windowState(3, "launcher", "launcher.Home", 400, policy)
+        assertFalse(input.acceptRoot(input.page, 11, "app", policy,
+            activeWindowId = 11, launcherAppId = "launcher"))
+        assertEquals("launcher", input.foreground.pending?.appId)
+        assertEquals("other", input.foreground.task?.appId)
+    }
+
+    @Test fun ordinarySameAppPopupStillNeedsNoLauncherProofOrExtraWait() {
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Home"), { 10_000L }) {}
+        input.windowState(10, "app", "app.Home", 100, policy)
+        input.windowState(11, "app", null, 200, policy)
+        assertTrue(input.acceptRoot(input.page, 11, "app", policy))
+        assertNull(input.foreground.pending)
+        assertEquals("app.Home", input.captureActivity("app", 11))
+    }
+
+    @Test fun shortcutEvidenceIsIncludedInTheActualDiagnosticInputStream() {
+        val diagnostics = li.gkd.app.matching.diagnostics.MatchDiagnostics()
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Home"), { 10_000L }, diagnostics) {}
+        val session = diagnostics.start(policy, recordSystem = true)
+        input.windowState(10, "app", "app.Home", 100, policy)
+        input.windowState(3, "launcher", "launcher.Home", 200, policy)
+        input.windowState(11, "app", null, 300, policy)
+        assertTrue(input.acceptRoot(input.page, 11, "app", policy,
+            activeWindowId = 11, launcherAppId = "launcher"))
+        val capture = diagnostics.export(session.id)
+        assertTrue(capture.events.any {
+            val foreground = it.input?.input as? li.gkd.app.matching.input.MatchInput.Foreground
+            foreground?.source == li.gkd.app.matching.input.ForegroundSource.ActiveWindow &&
+                foreground.activeRootLauncherAppId == "launcher"
+        })
+        diagnostics.stop(session.id)
+    }
+
     private data class Event(val id: Int, val key: MatchEventKey)
 
     @Test fun boundedNativeQueueDropsAndClosesOldReferencesAndBatchesOnlyAdjacentKeys() {

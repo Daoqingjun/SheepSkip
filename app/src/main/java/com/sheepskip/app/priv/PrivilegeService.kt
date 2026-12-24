@@ -1,6 +1,7 @@
 package com.sheepskip.app.priv
 
 import android.content.Context
+import com.sheepskip.app.RootShell
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +53,8 @@ object PrivilegeService {
      * su 第一次调用可能弹授权框（Magisk / KernelSU），那一瞬间会阻塞，所以放到后台线程。
      */
     fun startRoot(context: Context, onDone: (Boolean) -> Unit) {
+        running = false
+        source = null
         log("启动来源：Root")
         Thread {
             val ok = try {
@@ -66,6 +69,7 @@ object PrivilegeService {
                 false
             }
             if (ok) {
+                RootShell.rememberAuthorized()
                 running = true
                 source = "Root"
                 PrivilegedTouch.prepare(context.applicationContext, Privilege.Channel.ROOT)

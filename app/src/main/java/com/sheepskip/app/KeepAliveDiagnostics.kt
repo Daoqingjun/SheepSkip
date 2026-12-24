@@ -76,6 +76,19 @@ object KeepAliveDiagnostics {
         }
     }
 
+    /** Read the previous main owner only; :guard or another UID is not cleanup evidence. */
+    internal fun lastMainExit(context: Context, pid: Int): ProcessExitEvidence? {
+        if (Build.VERSION.SDK_INT < 30 || pid <= 0) return null
+        return runCatching {
+            context.getSystemService(ActivityManager::class.java)
+                ?.getHistoricalProcessExitReasons(context.packageName, pid, 12)
+                ?.filter { it.pid == pid && it.processName == context.packageName }
+                ?.maxByOrNull { it.timestamp }?.let {
+                    ProcessExitEvidence(it.pid, it.timestamp, it.reason, it.status, it.description)
+                }
+        }.getOrNull()
+    }
+
     /** Own UID only; called on startup/export, never polled. */
     fun exits(context: Context): String = if (Build.VERSION.SDK_INT < 30) "系统不支持进程退出记录"
         else runCatching {
@@ -84,6 +97,7 @@ object KeepAliveDiagnostics {
                     JSONObject().put("timeMs", exit.timestamp).put("pid", exit.pid)
                         .put("process", exit.processName).put("reason", exit.reason)
                         .put("status", exit.status).put("importance", exit.importance)
+                        .put("description", exit.description.orEmpty().take(512))
                         .put("pssKb", exit.pss).put("rssKb", exit.rss).toString()
                 }
         }.getOrElse { "读取失败:${it.javaClass.simpleName}" }

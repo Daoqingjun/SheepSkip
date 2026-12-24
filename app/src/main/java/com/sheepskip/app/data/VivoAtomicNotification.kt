@@ -12,7 +12,7 @@ internal object VivoAtomicNotification {
         !originVersion.isNullOrBlank() || displayVersion?.contains("OriginOS", ignoreCase = true) == true
 
     fun hint(scene: String): String? = if (scene.isBlank())
-        "尚未配置 vivo 原子通知获批场景，不发送普通横幅；需平台准入并在支持的机型上验证" else null
+        "尚未配置 vivo 原子通知获批场景，改用普通通知；原子岛需平台准入并在支持的机型上验证" else null
 
     // https://dev.vivo.com.cn/documentCenter/doc/896 §2.1–2.5、§2.8、§3.3
     fun extras(appName: String, text: String, scene: String, icon: Icon,

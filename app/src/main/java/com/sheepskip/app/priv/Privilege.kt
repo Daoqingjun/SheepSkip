@@ -84,7 +84,7 @@ object Privilege {
     @Volatile private var grantInFlight = false
     private var lastGrantChannel = Channel.NONE
 
-    /** 保留旧调用入口，只同步已有通道，不再自动授予写安全设置权限。 */
+    /** 已授权Root在启动/回前台时准备本包WSS与ColorOS豁免；其它通道保持只读同步。 */
     fun autoGrantWriteSecure(context: Context, reason: String) {
         val app = context.applicationContext
         synchronized(this) {
@@ -94,20 +94,34 @@ object Privilege {
         Thread {
             try {
                 val prefs = app.getSharedPreferences(AUTO_PREFS, Context.MODE_PRIVATE)
+                // Automatic setup reuses only a Root identity already established in this process;
+                // a persisted marker alone must not make background code launch su after reboot.
+                val rootKnown = RootShell.alreadyAuthorized()
                 val channel = when {
                     AdbConnectionClient.isConnected() -> Channel.ADB
                     shizukuReady() -> Channel.SHIZUKU
-                    prefs.getBoolean("root_authorized", false) && RootShell.available() -> Channel.ROOT
+                    rootKnown -> Channel.ROOT
                     else -> Channel.NONE
                 }
                 val now = SystemClock.elapsedRealtime()
                 val explicitEvent = reason == "channel_connected" || reason == "activity_resume" || reason == "shizuku_permission_granted"
-                if (!com.sheepskip.app.KeepAlivePolicy.allowGrantRetry(now, lastAutoGrantAt,
-                        channel == lastGrantChannel, explicitEvent)) return@Thread
+                val retryAllowed = com.sheepskip.app.KeepAlivePolicy.allowGrantRetry(now, lastAutoGrantAt,
+                    channel == lastGrantChannel, explicitEvent)
                 if (channel == Channel.NONE && !SkipService.canWriteSecure(app)) return@Thread
-                lastAutoGrantAt = now
-                lastGrantChannel = channel
-                // Background events must never request or re-grant revoked permissions.
+                if (!retryAllowed && !(rootKnown && explicitEvent && !SkipService.canWriteSecure(app))) return@Thread
+                if (retryAllowed) {
+                    lastAutoGrantAt = now
+                    lastGrantChannel = channel
+                }
+                if (com.sheepskip.app.KeepAlivePolicy.allowRootSetup(rootKnown, reason,
+                        SkipService.canWriteSecure(app), prefs.getBoolean("root_setup_wss_v1", false))) {
+                    prepareAuthorizedRoot(app, reason)
+                }
+                if (!SkipService.canWriteSecure(app)) {
+                    if (AutomationRuntime.isSelected(app)) AutomationRuntime.checkEvent(app, reason)
+                    return@Thread
+                }
+                // 准备权限不等于开启匹配；模式、用户停用和局部暂停门禁仍独立生效。
                 if (AutomationRuntime.isSelected(app)) {
                     AutomationRuntime.checkEvent(app, reason)
                     return@Thread
@@ -122,6 +136,38 @@ object Privilege {
                 }
             } finally { grantInFlight = false }
         }.apply { name = "priv-auto-grant" }.start()
+    }
+
+    /** 只针对本包，后台执行；uid、权限和豁免分别回读，不写无障碍开关/组件或全局安全策略。 */
+    private fun prepareAuthorizedRoot(context: Context, reason: String) {
+        val prefs = context.getSharedPreferences(AUTO_PREFS, Context.MODE_PRIVATE)
+        if (!RootShell.alreadyAuthorized() && !prefs.getBoolean("root_authorized", false)) return
+        val identity = exec(context, Channel.ROOT, "id", 8_000L)
+        if (!identity.ok || !Regex("(?:^|\\s)uid=0(?:\\D|$)").containsMatchIn(identity.output)) {
+            com.sheepskip.app.KeepAliveDiagnostics.record(context, "root_setup", reason, "root_unavailable")
+            return
+        }
+        RootShell.rememberAuthorized()
+        if (prefs.getBoolean("root_authorized", false).not()) {
+            prefs.edit().putBoolean("root_authorized", true).apply()
+        }
+        prefs.edit().putBoolean("root_authorized", true).apply()
+        val hasWss = SkipService.canWriteSecure(context)
+        if (!hasWss) {
+            val pkg = "'" + context.packageName.replace("'", "'\\''") + "'"
+            val user = android.os.Process.myUid() / 100_000
+            val grant = exec(context, Channel.ROOT,
+                "pm grant --user $user $pkg android.permission.WRITE_SECURE_SETTINGS", 8_000L)
+            val verified = SkipService.canWriteSecure(context)
+            A11yRestore.recordAutoGrant(context, verified,
+                if (verified) null else grant.error ?: grant.output.ifBlank { "permission_readback_failed" }, Channel.ROOT.name)
+            if (!verified) return
+        }
+        prefs.edit().putBoolean("root_setup_wss_v1", true).apply()
+        // ensureExempt只追加本包，保持已有项；非ColorOS且无该键时不创建。
+        val exempt = A11yRestore.ensureExempt(context)
+        com.sheepskip.app.KeepAliveDiagnostics.record(context, "root_setup", reason,
+            "wss=true,exempt=$exempt,inputReady=${PrivilegedTouch.available}")
     }
 
     /**
@@ -325,14 +371,23 @@ object Privilege {
 
     // ---------------- root ----------------
 
+    internal fun readRootOutput(input: InputStream?, output: StringBuilder): java.io.IOException? = try {
+        input?.use { output.append(String(it.readBytes(), Charsets.UTF_8)) }
+        null
+    } catch (error: java.io.IOException) {
+        // Process.destroy() may close a pipe while this worker is blocked in read().
+        error
+    }
+
     private fun execRoot(command: String, timeoutMs: Long): Result {
         var p: Process? = null
         return try {
             p = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
             val out = StringBuilder()
             val err = StringBuilder()
-            val t = Thread { p?.inputStream?.use { out.append(String(it.readBytes())) } }
-            val te = Thread { p?.errorStream?.use { err.append(String(it.readBytes())) } }
+            val outputFailure = java.util.concurrent.atomic.AtomicReference<java.io.IOException?>()
+            val t = Thread { readRootOutput(p?.inputStream, out)?.let { outputFailure.compareAndSet(null, it) } }
+            val te = Thread { readRootOutput(p?.errorStream, err)?.let { outputFailure.compareAndSet(null, it) } }
             t.isDaemon = true
             te.isDaemon = true
             t.start()
@@ -354,7 +409,9 @@ object Privilege {
                         append(err)
                     }
                 }
-                Result(code == 0, code, text.trim(), Channel.ROOT)
+                val readError = outputFailure.get()
+                Result(code == 0 && readError == null, code, text.trim(), Channel.ROOT,
+                    readError?.let { "命令输出读取失败：${it.message ?: it.javaClass.simpleName}" })
             }
         } catch (t: Throwable) {
             Result(false, -1, "", Channel.ROOT, t.message ?: t.javaClass.simpleName)

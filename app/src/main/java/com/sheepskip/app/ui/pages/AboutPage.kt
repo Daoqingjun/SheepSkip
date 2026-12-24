@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -36,6 +37,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
@@ -48,6 +50,7 @@ import com.sheepskip.app.A11yRestore
 import com.sheepskip.app.AccessibilityShortcut
 import com.sheepskip.app.R
 import com.sheepskip.app.data.FluidCloudNotification
+import com.sheepskip.app.data.FluidCloudPolicy
 import com.sheepskip.app.data.RecentsVisibility
 import com.sheepskip.app.data.Settings
 import com.sheepskip.app.engine.UpdateChecker
@@ -112,9 +115,8 @@ fun AboutPage(
     val c = ls
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    fun openProject() {
-        val projectUrl = "https://github.com/Daoqingjun/SheepSkip"
-        val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(projectUrl))
+    fun openLink(url: String, label: String) {
+        val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
             .addCategory(Intent.CATEGORY_BROWSABLE)
         val chooser = Intent.createChooser(intent, "使用浏览器打开")
         launchExternalLink(
@@ -124,7 +126,7 @@ fun AboutPage(
                 val copied = runCatching {
                     val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
                         ?: return@runCatching false
-                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("GitHub 项目地址", projectUrl))
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText(label, url))
                     true
                 }.getOrDefault(false)
                 Toast.makeText(
@@ -135,6 +137,8 @@ fun AboutPage(
             }
         )
     }
+    fun openProject() = openLink("https://github.com/Daoqingjun/SheepSkip", "本项目Github源码")
+    fun followAuthor() = openLink("https://www.coolapk.com/u/54937", "作者酷安主页")
 
     settings.revision.intValue
     /*
@@ -148,14 +152,26 @@ fun AboutPage(
     var showToastDialog by remember { mutableStateOf(false) }
     var showFluidCloudPermission by remember { mutableStateOf(false) }
     var fluidCloudHint by remember { mutableStateOf<String?>(null) }
+    var bannerHintVisible by remember { mutableStateOf(false) }
     val fluidCloudScope = rememberCoroutineScope()
+    LaunchedEffect(bannerHintVisible) {
+        if (bannerHintVisible) {
+            kotlinx.coroutines.delay(FluidCloudPolicy.BANNER_HINT_MS)
+            bannerHintVisible = false
+        }
+    }
     fun refreshFluidCloudHint(showPermission: Boolean = false) {
         fluidCloudScope.launch {
             fluidCloudHint = FluidCloudNotification.permissionHint(context)
             if (showPermission && settings.fluidCloudEnabled) {
-                showFluidCloudPermission = fluidCloudHint != null
-                FluidCloudNotification.show(context, settings.toastText) { result ->
-                    Toast.makeText(context.applicationContext, result, Toast.LENGTH_LONG).show()
+                if (FluidCloudNotification.usesBanner()) {
+                    showFluidCloudPermission = fluidCloudHint != null
+                    bannerHintVisible = true
+                } else {
+                    showFluidCloudPermission = fluidCloudHint != null
+                    FluidCloudNotification.show(context, settings.toastText) { result ->
+                        Toast.makeText(context.applicationContext, result, Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }
@@ -166,29 +182,24 @@ fun AboutPage(
         refreshFluidCloudHint(showPermission = settings.fluidCloudEnabled)
     }
     fun setFluidCloudEnabled(enabled: Boolean) {
-        if (enabled) FluidCloudNotification.unsupportedSystemHint()?.let { message ->
-            settings.fluidCloudEnabled = false
-            showFluidCloudPermission = false
-            fluidCloudHint = message
-            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-            return
-        }
         settings.fluidCloudEnabled = enabled
-        if (enabled) {
-            if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
-                android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-            } else refreshFluidCloudHint(showPermission = true)
-        } else {
+        if (!enabled) {
+            bannerHintVisible = false
             showFluidCloudPermission = false
             refreshFluidCloudHint()
+            return
         }
+        if (FluidCloudNotification.usesBanner()) bannerHintVisible = true
+        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        } else refreshFluidCloudHint(showPermission = true)
     }
     if (showFluidCloudPermission) {
         LsAlertDialog(
             onDismissRequest = { showFluidCloudPermission = false },
             title = { Text("流体云上岛", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold) },
-            text = { Text("$fluidCloudHint。通知设置只能调整系统权限，实际展示由系统决定。", color = c.textSecondary, fontSize = 13.sp) },
+            text = { Text("$fluidCloudHint。通知设置只能调整系统权限，实际展示由系统决定", color = c.textSecondary, fontSize = 13.sp) },
             confirmButton = { Text("去设置", color = c.accentText) },
             onConfirm = {
                 showFluidCloudPermission = false
@@ -327,6 +338,18 @@ fun AboutPage(
      * 直接 return 的话旧页面会瞬间消失。
      */
     Box(modifier.fillMaxSize()) {
+        if (!showFaq && bannerHintVisible) {
+            Surface(
+                modifier = Modifier.align(Alignment.BottomCenter).zIndex(1f).navigationBarsPadding()
+                    .padding(horizontal = LsSpace.page).padding(bottom = LsSpace.navClearance),
+                shape = RoundedCornerShape(20.dp),
+                color = androidx.compose.material3.MaterialTheme.colorScheme.inverseSurface,
+                contentColor = androidx.compose.material3.MaterialTheme.colorScheme.inverseOnSurface
+            ) {
+                Text(FluidCloudPolicy.BANNER_HINT, fontSize = 14.sp,
+                    modifier = Modifier.padding(horizontal = LsSpace.page, vertical = LsSpace.groupAfter))
+            }
+        }
         AnimatedVisibility(
             visible = !showFaq,
             enter = fadeIn() + slideInHorizontally { -it / 10 },
@@ -347,7 +370,7 @@ fun AboutPage(
          * 原页面的版本 / 使用说明 / 信息 / 声明一条不丢（设计文档 12.8.8）。
          */
 
-        PageHeader("个性设置更顺手。")
+        PageHeader("个性设置更顺手")
 
         // ---- 应用名片 ----
         GreenGradientCard(horizontalPadding = 14.dp) {
@@ -442,8 +465,14 @@ fun AboutPage(
             )
             LSHorizontalDivider()
             SettingRow(
-                title = "整合人",
-                trailing = { Text("道清", fontSize = 14.sp, color = c.textSecondary) }
+                title = "作者",
+                trailing = {
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(LsSpace.groupAfter)) {
+                        Text("道清", fontSize = 14.sp, color = c.textSecondary)
+                        GreenPill("关注", onClick = { followAuthor() }, small = true)
+                    }
+                }
             )
             LSHorizontalDivider()
             SettingRow(
@@ -452,31 +481,27 @@ fun AboutPage(
             )
             LSHorizontalDivider()
             SettingRow(
-                title = "Github项目地址",
+                title = "本项目Github源码",
                 trailing = { GreenPill("点击查看", onClick = { openProject() }, small = true) },
                 onClick = { openProject() }
             )
             LSHorizontalDivider()
-            SettingRow(
-                title = "交流反馈群",
-                subtitle = "Q群号：1132870600",
-                trailing = {
-                    GreenPill("复制", onClick = {
-                        try {
-                            val cm = context.getSystemService(
-                                android.content.ClipboardManager::class.java
-                            )
-                            cm?.setPrimaryClip(
-                                android.content.ClipData.newPlainText("群号", "1132870600")
-                            )
-                            android.widget.Toast.makeText(
-                                context, "群号已复制", android.widget.Toast.LENGTH_SHORT
-                            ).show()
-                        } catch (_: Exception) {
-                        }
-                    }, small = true)
+            Row(Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("交流反馈群", fontSize = 15.sp, fontWeight = FontWeight.Medium,
+                        color = c.textHeading, maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(2.dp))
+                    SelectionContainer {
+                        Text("Q群号：1132870600", fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary)
+                    }
                 }
-            )
+                Spacer(Modifier.width(LsSpace.groupAfter))
+                GreenPill("申请加入", onClick = {
+                    openLink("https://qm.qq.com/q/SAh44tCXGa", "QQ 群申请链接")
+                }, small = true)
+            }
         }
 
         Spacer(Modifier.height(LsSpace.groupBefore))
@@ -490,6 +515,7 @@ fun AboutPage(
                 onClick = { showFaq = true })
         }
         Spacer(Modifier.height(LsSpace.groupBefore))
+        Spacer(Modifier.height(LsSpace.groupAfter))
         KeepAliveSettings(settings, onForegroundServiceChange, onOpenCompanionScope, onOpenScopedService) { showPrivilegeIntro = true }
         Spacer(Modifier.height(LsSpace.groupBefore))
 
@@ -513,9 +539,12 @@ fun AboutPage(
             LSHorizontalDivider()
             SettingRow(
                 title = "毛玻璃效果",
-                subtitle = "默认开启毛玻璃实时模糊效果，视觉显示更有质感。",
+                subtitle = if (com.sheepskip.app.ui.UiCompatibility.blurEnabled(android.os.Build.VERSION.SDK_INT, true))
+                    "默认开启毛玻璃实时模糊效果，视觉显示更有质感"
+                else "当前系统使用兼容显示，不启用实时模糊",
                 trailing = {
-                    LSSwitch(checked = settings.glassBlur) { settings.glassBlur = it }
+                    val blurSupported = com.sheepskip.app.ui.UiCompatibility.blurEnabled(android.os.Build.VERSION.SDK_INT, true)
+                    LSSwitch(checked = blurSupported && settings.glassBlur, interactive = blurSupported) { settings.glassBlur = it }
                 }
             )
         }
@@ -537,9 +566,9 @@ fun AboutPage(
             LSHorizontalDivider()
             SettingRow(
                 title = "流体云",
-                subtitle = if (FluidCloudNotification.unsupportedSystemHint() != null) FluidCloudNotification.unsupportedSystemHint()
+                subtitle = if (FluidCloudNotification.usesBanner()) "通过普通通知显示提示语、跳过次数等"
                     else if (settings.fluidCloudEnabled && fluidCloudHint != null) fluidCloudHint
-                    else "上岛显示提示语，展开查看今日次数；点「查看」打开应用",
+                    else "上岛显示提示语、跳过次数等",
                 trailing = {
                     LSSwitch(checked = settings.fluidCloudEnabled) { setFluidCloudEnabled(it) }
                 },
@@ -574,7 +603,7 @@ fun AboutPage(
             LSHorizontalDivider()
             SettingRow(
                 title = "跳过时轻微振动",
-                subtitle = "听说震动手感不错",
+                subtitle = "仅开屏广告和全局开屏广告触发",
                 trailing = {
                     LSSwitch(checked = settings.vibrateEnabled) { settings.vibrateEnabled = it }
                 }
@@ -589,7 +618,7 @@ fun AboutPage(
         LSCard {
             SettingRow(
                 title = "诊断日志",
-                subtitle = "遇到使用问题或规则不生效可日志反馈。",
+                subtitle = "遇到使用问题或规则不生效可日志反馈",
                 trailing = { Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.textTertiary) },
                 onClick = onOpenDiagnostics
             )
@@ -636,7 +665,7 @@ fun AboutPage(
                 Text(
                     "此页面用于授予更多权限。授权后，羊跳跳可执行用于保活的指令，" +
                         "例如写入系统设置或加入电池优化白名单。\n\n" +
-                        "支持 ADB无线调试、Shizuku 或 Root，请按所选通道完成连接和授权。",
+                        "支持 ADB无线调试、Shizuku 或 Root，请按所选通道完成连接和授权",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = c.textSecondary
@@ -758,7 +787,7 @@ fun AboutPage(
                     if (info.url.isEmpty()) {
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            "更新源没有提供下载地址，请到下载页手动下载。",
+                            "更新源没有提供下载地址，请到下载页手动下载",
                             fontSize = 12.5.sp, lineHeight = 19.sp, color = c.textTertiary
                         )
                     }
@@ -843,7 +872,7 @@ internal fun OpenSourceLicenseDialog(license: OpenSourceLicense, onDismiss: () -
             try {
                 assets.open(license.assetPath).bufferedReader().use { it.readText() }
             } catch (_: java.io.IOException) {
-                "无法读取随应用附带的许可证正文。"
+                "无法读取随应用附带的许可证正文"
             }
         }
         licenseText = text
@@ -869,28 +898,28 @@ private enum class KeepAliveRom(
     val accessibilityPath: String,
     val autostartPath: String?,
     val backgroundPath: String,
-    val recentsLock: String? = "长按羊跳跳卡片，或点卡片菜单，选择「锁定」（部分机型需下拉卡片）。"
+    val recentsLock: String? = "长按羊跳跳卡片，或点卡片菜单，选择「锁定」（部分机型需下拉卡片）"
 ) {
     COLOROS("ColorOS", "其他设置 → 辅助功能 → 无障碍 → 已下载服务",
-        "设置 → 应用 → 自启动，找到羊跳跳打开；同页的「关联启动」也建议允许。",
-        "应用详情 → 耗电管理，选「完全允许后台」或开启「允许后台活动」。"),
+        "设置 → 应用 → 自启动，找到羊跳跳打开；同页的「关联启动」也建议允许",
+        "应用详情 → 耗电管理，选「完全允许后台」或开启「允许后台活动」"),
     HYPEROS("澎湃OS / MIUI", "更多设置 → 无障碍 → 已下载的服务",
-        "若应用详情没有此开关，到「设置 → 应用设置 → 授权管理 → 自启动」允许羊跳跳。",
-        "应用详情 → 省电策略，选择「无限制」。"),
+        "若应用详情没有此开关，到「设置 → 应用设置 → 授权管理 → 自启动」允许羊跳跳",
+        "应用详情 → 省电策略，选择「无限制」"),
     ORIGINOS("vivo / iQOO", "快捷与辅助 → 无障碍 → 已下载服务",
-        "若应用详情没有此开关，到「i管家 → 应用管理 → 权限管理 → 自启动」允许羊跳跳。",
-        "设置 → 电池 → 后台耗电管理，允许羊跳跳后台高耗电。"),
+        "若应用详情没有此开关，到「i管家 → 应用管理 → 权限管理 → 自启动」允许羊跳跳",
+        "设置 → 电池 → 后台耗电管理，允许羊跳跳后台高耗电"),
     MAGICOS("华为 / 荣耀", "辅助功能 → 无障碍 → 已安装的服务",
-        "若应用详情没有此开关，到「设置 → 应用 → 应用启动管理」，关闭自动管理并开启自启动和关联启动。",
-        "设置 → 应用 → 应用启动管理，关闭羊跳跳的自动管理，再允许后台活动。"),
+        "若应用详情没有此开关，到「设置 → 应用 → 应用启动管理」，关闭自动管理并开启自启动和关联启动",
+        "设置 → 应用 → 应用启动管理，关闭羊跳跳的自动管理，再允许后台活动"),
     FLYME("Flyme", "无障碍 → 已下载的服务",
-        "若应用详情没有此开关，到「手机管家 → 权限管理 → 自启动」查看。",
-        "手机管家 → 权限管理 → 后台管理，允许羊跳跳后台运行。"),
+        "若应用详情没有此开关，到「手机管家 → 权限管理 → 自启动」查看",
+        "手机管家 → 权限管理 → 后台管理，允许羊跳跳后台运行"),
     SAMSUNG("One UI", "辅助功能 → 已安装的应用", null,
-        "应用详情 → 电池，选择「不受限制」；如有休眠应用列表，也请检查羊跳跳不在其中。",
-        "点羊跳跳卡片顶部的应用图标，若菜单有「保持打开」就选择它。"),
+        "应用详情 → 电池，选择「不受限制」；如有休眠应用列表，也请检查羊跳跳不在其中",
+        "点羊跳跳卡片顶部的应用图标，若菜单有「保持打开」就选择它"),
     OTHER("Android", "无障碍 → 已下载的服务", null,
-        "应用详情 → 电池，若有「不受限制」或「允许后台运行」就开启。", null);
+        "应用详情 → 电池，若有「不受限制」或「允许后台运行」就开启", null);
 
     companion object {
         fun detect(manufacturer: String, brand: String, colorOsDetected: Boolean): KeepAliveRom {
@@ -1016,7 +1045,7 @@ private fun KeepAliveSettings(
     LSCard {
         SettingRow(
             title = "工作模式",
-            subtitle = if (automationMode) automation.message else "默认启用无障碍服务模式（推荐）。",
+            subtitle = if (automationMode) automation.message else "默认启用无障碍服务模式（推荐）",
 
             trailing = {
                 Box {
@@ -1053,9 +1082,9 @@ private fun KeepAliveSettings(
         val authorized = status?.authorized
         SettingRow(
             title = "无障碍服务",
-            subtitle = if (automationMode) "会关闭普通无障碍服务；纯伴生由自动化模式管理，请勿手工开启。" else when (authorized) {
-                true -> "无障碍服务已开启。"
-                false -> "设置 → ${rom.accessibilityPath} → 羊跳跳。若开关不可用，请前往设置 → 常见问题自查。解决不了再反馈。"
+            subtitle = if (automationMode) "会关闭普通无障碍服务；纯伴生由自动化模式管理，请勿手工开启" else when (authorized) {
+                true -> "无障碍服务已开启"
+                false -> "设置 → ${rom.accessibilityPath} → 羊跳跳。若开关不可用，请前往设置 → 常见问题自查。解决不了再反馈"
                 null -> "正在读取系统设置…"
             },
             leading = { StatusDot(authorized == true, neutral = authorized == null) },
@@ -1073,8 +1102,8 @@ private fun KeepAliveSettings(
             LSHorizontalDivider()
             SettingRow(
                 title = "最近任务锁定羊跳跳",
-                subtitle = if (hidden) "后台隐藏已开启。请先关闭隐藏，再到最近任务锁定羊跳跳。"
-                else "在「最近任务」长按羊跳跳卡片，或点卡片菜单，选择「锁定」（部分机型是下拉卡片）。锁定可避免一键清理掉状态。"
+                subtitle = if (hidden) "后台隐藏已开启。请先关闭隐藏，再到最近任务锁定羊跳跳"
+                else "在「最近任务」长按羊跳跳卡片，或点卡片菜单，选择「锁定」（部分机型是下拉卡片）。锁定可避免一键清理掉状态"
             )
         }
         rom.autostartPath?.let { path ->
@@ -1094,13 +1123,13 @@ private fun KeepAliveSettings(
         LSHorizontalDivider()
         SettingRow(
             title = "完全允许后台",
-            subtitle = rom.backgroundPath + " 否则可能被杀后台。",
+            subtitle = rom.backgroundPath + " 否则可能被杀后台",
             trailing = { GreenPill("去设置", { openAppDetails(context) }, small = true) }
         )
         LSHorizontalDivider()
         SettingRow(
             title = "电池优化白名单",
-            subtitle = "减少系统电池优化对后台运行的限制。",
+            subtitle = "减少系统电池优化对后台运行的限制",
             leading = { StatusDot(status?.batteryWhitelisted == true, neutral = status == null) },
             trailing = {
                 if (status?.batteryWhitelisted == true) NeutralPill("已豁免", small = true)
@@ -1111,7 +1140,7 @@ private fun KeepAliveSettings(
             LSHorizontalDivider()
             SettingRow(
                 title = "支付保护里「信任此应用」",
-                subtitle = "手机管家 → 支付保护 → 检测到羊跳跳 → 点「信任此应用」。不进白名单，支付APP会提示风险，可能直接拒绝运行。",
+                subtitle = "手机管家 → 支付保护 → 检测到羊跳跳 → 点「信任此应用」。不进白名单，支付APP会提示风险，可能直接拒绝运行",
                 trailing = {
                     GreenPill("去手机管家", {
                         if (!openPaymentGuard(context)) {
@@ -1124,7 +1153,7 @@ private fun KeepAliveSettings(
             LSHorizontalDivider()
             SettingRow(
                 title = "支付保护设置",
-                subtitle = "在支付保护中关闭对羊跳跳的检测。",
+                subtitle = "在支付保护中关闭对羊跳跳的检测",
                 trailing = {
                     GreenPill("去查看", {
                         val opened = runCatching {
@@ -1141,20 +1170,20 @@ private fun KeepAliveSettings(
     }
 
     Spacer(Modifier.height(LsSpace.groupBefore))
-    SectionHeader("增强的保活策略", hint = "容易掉无障碍或被杀后台时再按需启用。")
+    SectionHeader("增强保活", hint = "增强后台运行的稳定性")
     Spacer(Modifier.height(LsSpace.groupAfter))
     LSCard {
         SettingRow(
             title = "前台服务",
-            subtitle = if (automationMode) "自动化运行时必须保留静默通知，无法关闭。"
-                else "开启后会常驻通知栏，可降低被系统回收的概率，可能增加耗电。",
+            subtitle = if (automationMode) "自动化运行时必须保留静默通知，无法关闭"
+                else "开启后会常驻通知栏，可降低被系统回收的概率，可能增加耗电",
             trailing = { LSSwitch(checked = automationMode || settings.foregroundService,
                 interactive = !automationMode, onCheckedChange = onForegroundServiceChange) }
         )
         LSHorizontalDivider()
         SettingRow(
             title = "后台隐藏",
-            subtitle = "在最近任务隐藏羊跳跳。与任务锁定二选一，开启前请先解除锁定。",
+            subtitle = "在最近任务隐藏羊跳跳。与任务锁定二选一，开启前请先解除锁定",
             trailing = {
                 LSSwitch(checked = hidden) { hide ->
                     if (!recentsBusy) {
@@ -1166,7 +1195,7 @@ private fun KeepAliveSettings(
         LSHorizontalDivider()
         SettingRow(
             title = "特权服务",
-            subtitle = "通过 ADB、Shizuku 或 Root 授予权限，解锁更多能力，保活更强更稳定。",
+            subtitle = "解锁更多权限，保活更稳定",
             trailing = { Icon(Icons.Outlined.ChevronRight, null, tint = c.textSecondary) },
             onClick = onPrivilege
         )
@@ -1179,7 +1208,7 @@ private fun KeepAliveSettings(
 
     when (prompt) {
         KeepAlivePrompt.AUTOMATION -> KeepAliveDialog("启用自动化",
-            "自动化模式需要 WSS 权限，执行同一套规则库，结合伴生暂停名单，可以在一定程度上规避被部分应用检测到无障碍而无法使用的问题。\n\n运行期间会停用羊跳跳的无障碍服务，在通知栏常驻一条静默通知。",
+            "自动化模式需要 WSS 权限，执行同一套规则库，结合伴生暂停名单，可以在一定程度上规避被部分应用检测到无障碍而无法使用的问题。\n\n运行期间会停用羊跳跳的无障碍服务，在通知栏常驻一条静默通知",
             "启用", { prompt = null }, {
                 modeBusy = true
                 com.sheepskip.app.priv.AutomationRuntime.start(app) { ok ->
@@ -1189,7 +1218,7 @@ private fun KeepAliveSettings(
                 }
             })
         KeepAlivePrompt.HIDE_RECENTS -> KeepAliveDialog("先解除最近任务锁定",
-            "无法检测任务锁定状态，如果羊跳跳已锁定，请先在最近任务中手动解锁。",
+            "无法检测任务锁定状态，如果羊跳跳已锁定，请先在最近任务中手动解锁",
             "已解锁或未锁定", { prompt = null }, { updateRecents(true) })
         null -> Unit
     }

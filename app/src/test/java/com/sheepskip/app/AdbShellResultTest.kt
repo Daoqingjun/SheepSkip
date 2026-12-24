@@ -13,6 +13,69 @@ import java.nio.ByteOrder
 
 class AdbShellResultTest {
     @Test
+    fun rootOutputPipeClosedDuringReadDoesNotEscapeTheReaderThread() {
+        val reading = java.util.concurrent.CountDownLatch(1)
+        val closed = java.util.concurrent.CountDownLatch(1)
+        val input = object : java.io.InputStream() {
+            override fun read(): Int {
+                reading.countDown()
+                check(closed.await(2, java.util.concurrent.TimeUnit.SECONDS))
+                throw java.io.InterruptedIOException("read interrupted by close() on another thread")
+            }
+            override fun close() { closed.countDown() }
+        }
+        val failure = java.util.concurrent.atomic.AtomicReference<IOException?>()
+        val uncaught = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+        val reader = Thread { failure.set(Privilege.readRootOutput(input, StringBuilder())) }
+        reader.uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, error -> uncaught.set(error) }
+        reader.start()
+        assertTrue(reading.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        input.close()
+        reader.join(2_000L)
+        assertFalse(reader.isAlive)
+        assertNull(uncaught.get())
+        assertTrue(failure.get() is java.io.InterruptedIOException)
+    }
+
+    @Test
+    fun rootOutputKeepsUtf8AndReportsReadAndCloseFailures() {
+        val output = StringBuilder()
+        assertNull(Privilege.readRootOutput("正常输出\n".toByteArray(Charsets.UTF_8).inputStream(), output))
+        assertEquals("正常输出\n", output.toString())
+        val closeFailure = IOException("pipe close failed")
+        val input = object : ByteArrayInputStream(byteArrayOf()) {
+            override fun close() { throw closeFailure }
+        }
+        assertSame(closeFailure, Privilege.readRootOutput(input, StringBuilder()))
+        val source = File("src/main/java/com/sheepskip/app/priv/Privilege.kt").readText()
+            .substringAfter("private fun execRoot(")
+        assertEquals(2, Regex("readRootOutput\\(").findAll(source).count())
+        assertTrue(source.contains("outputFailure.get()"))
+        assertTrue(source.contains("code == 0 && readError == null"))
+    }
+
+    @Test
+    fun commandResultSuccessIsReadableWithoutExitCode() {
+        val result = Privilege.Result(true, 0, "", Privilege.Channel.ADB)
+        assertEquals("加入 ColorOS 豁免名单：执行成功",
+            com.sheepskip.app.ui.pages.formatSetupCommandResult("加入 ColorOS 豁免名单", result))
+        assertEquals("WSS 授权：执行成功\n权限已授予",
+            com.sheepskip.app.ui.pages.formatSetupCommandResult("WSS 授权", result.copy(output = "权限已授予\n")))
+    }
+
+    @Test
+    fun commandResultFailureKeepsReasonAndReturnCode() {
+        val result = Privilege.Result(false, 1, "Permission denied", Privilege.Channel.SHIZUKU)
+        assertEquals("WSS 授权：执行失败（返回码 1）\nPermission denied",
+            com.sheepskip.app.ui.pages.formatSetupCommandResult("WSS 授权", result))
+        assertEquals("WSS 授权：执行失败\n连接已断开",
+            com.sheepskip.app.ui.pages.formatSetupCommandResult("WSS 授权",
+                result.copy(exitCode = -1, error = "连接已断开")))
+        assertEquals("WSS 授权：执行失败（返回码 1）",
+            com.sheepskip.app.ui.pages.formatSetupCommandResult("WSS 授权", result.copy(output = "")))
+    }
+
+    @Test
     fun oneByteReadsPreserveUtf8AcrossFramesAndSeparateStderr() {
         val stdout = "开始\n".toByteArray(Charsets.UTF_8)
         val stderr = "警告\n".toByteArray(Charsets.UTF_8)

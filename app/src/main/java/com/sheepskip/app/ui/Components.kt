@@ -40,6 +40,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.foundation.Image
 import androidx.compose.ui.platform.LocalContext
 import com.sheepskip.app.data.AppIconCache
@@ -80,15 +86,7 @@ fun LSCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val c = ls
-    val hazeState = hazeStateOrNull()
     val shape = RoundedCornerShape(radius)
-    val blurStyle = remember(radius) {
-        dev.chrisbanes.haze.blur.HazeBlurStyle {
-            blurRadius(12.dp)
-            // 噪声采样是每像素额外的纹理读取，视觉贡献很小（2026-11-20 性能）
-            noiseFactor(0f)
-        }
-    }
     /*
      * 模糊开关只读 LocalBlurEnabled（2026-11-22 修黑屏 P0）。
      *
@@ -101,7 +99,7 @@ fun LSCard(
      * 总开关（外观页 glassBlur）由 LocalBlurEnabled 在根部一次性下发，
      * 组合期间恒定，切前后台没有任何状态翻转。
      */
-    val blurEnabled = com.sheepskip.app.ui.LocalBlurEnabled.current
+    val blurEnabled = UiCompatibility.blurEnabled(android.os.Build.VERSION.SDK_INT, LocalBlurEnabled.current)
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -245,12 +243,13 @@ fun SectionHeader(
             .padding(horizontal = 4.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.sectionTitle)
+        Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.sectionTitle,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (hint != null) {
-            Spacer(Modifier.width(7.dp))
-            Text(hint, fontSize = 12.sp, color = c.textSecondary)
-        }
-        Spacer(Modifier.weight(1f))
+            Spacer(Modifier.width(8.dp))
+            Text(hint, fontSize = 12.sp, lineHeight = 16.sp, color = c.textSecondary,
+                modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        } else Spacer(Modifier.weight(1f))
         trailing?.invoke()
     }
 }
@@ -286,7 +285,7 @@ fun StatTile(
     icon: ImageVector? = null
 ) {
     val c = ls
-    LSCard(modifier = modifier.heightIn(min = 96.dp), padding = 12.dp, radius = 24.dp) {
+    LSCard(modifier = modifier.heightIn(min = 96.dp), padding = LsSpace.page, radius = 24.dp) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (icon != null) {
                 Icon(icon, contentDescription = null, tint = c.accentText, modifier = Modifier.size(16.dp))
@@ -337,7 +336,7 @@ fun SubMetric(
      */
     LSCard(
         modifier = modifier.fillMaxWidth().heightIn(min = 96.dp),
-        padding = 16.dp,
+        padding = LsSpace.page,
         radius = 24.dp
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -394,6 +393,7 @@ fun GreenPill(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, 
             modifier = Modifier.padding(horizontal = if (small) 14.dp else 18.dp, vertical = if (small) 6.dp else 8.dp),
             fontSize = if (small) 12.sp else 13.sp,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
             color = c.accentText
         )
     }
@@ -413,6 +413,7 @@ fun NeutralPill(text: String, onClick: (() -> Unit)? = null, modifier: Modifier 
             modifier = Modifier.padding(horizontal = if (small) 12.dp else 18.dp, vertical = if (small) 5.dp else 8.dp),
             fontSize = if (small) 12.sp else 13.sp,
             fontWeight = FontWeight.Medium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
             color = c.neutralPillText
         )
     }
@@ -432,8 +433,38 @@ fun OutlinePill(text: String, onClick: () -> Unit, modifier: Modifier = Modifier
             modifier = Modifier.padding(horizontal = if (small) 12.dp else 18.dp, vertical = if (small) 5.dp else 8.dp),
             fontSize = if (small) 12.sp else 13.sp,
             fontWeight = FontWeight.Medium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
             color = c.choicePillText
         )
+    }
+}
+
+/** 单行说明超出才显示展开箭头；完整内容可展开。 */
+@Composable
+fun ExpandableDescription(
+    text: String,
+    modifier: Modifier = Modifier,
+    fontSize: androidx.compose.ui.unit.TextUnit = 12.sp,
+    lineHeight: androidx.compose.ui.unit.TextUnit = 18.sp,
+    color: Color? = null
+) {
+    var expanded by remember(text) { mutableStateOf(false) }
+    var overflows by remember(text) { mutableStateOf(false) }
+    val expandable = expanded || overflows
+    Row(modifier.fillMaxWidth()
+        .then(if (expandable) Modifier.clickable(role = Role.Button,
+            onClickLabel = if (expanded) "收起说明" else "展开说明") { expanded = !expanded } else Modifier)
+        .semantics { if (expandable) stateDescription = if (expanded) "已展开" else "已收起" },
+        verticalAlignment = Alignment.Top) {
+        if (expandable) {
+            Icon(if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
+                contentDescription = null, tint = color ?: ls.textSecondary,
+                modifier = Modifier.padding(top = 2.dp, end = 3.dp).size(16.dp))
+        }
+        Text(text, modifier = Modifier.weight(1f), fontSize = fontSize, lineHeight = lineHeight,
+            color = color ?: ls.textSecondary, maxLines = if (expanded) Int.MAX_VALUE else 1,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { if (!expanded) overflows = it.hasVisualOverflow })
     }
 }
 
@@ -465,10 +496,11 @@ fun SettingRow(
             Spacer(Modifier.width(10.dp))
         }
         Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.textHeading)
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = c.textHeading,
+                maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             if (subtitle != null) {
                 Spacer(Modifier.height(2.dp))
-                Text(subtitle, fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary)
+                ExpandableDescription(subtitle, color = c.textSecondary)
             }
         }
         trailing?.invoke()
@@ -588,7 +620,7 @@ internal fun LsDropdownMenu(
         // A translucent surface must not expose its own platform shadow through the menu interior.
         shadowElevation = 0.dp,
         border = BorderStroke(1.dp, Brush.linearGradient(listOf(c.edgeTop, c.edgeBottom, c.edgeTop))),
-        content = content
+        content = { Column(Modifier.padding(horizontal = LsSpace.listGap, vertical = LsSpace.listGap), content = content) }
     )
 }
 
@@ -677,6 +709,7 @@ fun TinyBadge(
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             fontSize = 10.sp,
             fontWeight = FontWeight.Medium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
             color = textColor ?: c.badgeText
         )
     }
@@ -743,7 +776,9 @@ fun LsAlertDialog(
      */
     onConfirm: (() -> Unit)? = null,
     /** 取消胶囊的点击动作，默认等同 [onDismissRequest]。 */
-    onDismissClick: (() -> Unit)? = null
+    onDismissClick: (() -> Unit)? = null,
+    /** 可选的中间动作，例如规则编辑器的逐次示例填充。 */
+    extraButton: (@Composable () -> Unit)? = null
 ) {
     val c = ls
     /*
@@ -790,6 +825,11 @@ fun LsAlertDialog(
                     text?.invoke()
                     Spacer(Modifier.height(18.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        extraButton?.let {
+                            Box(Modifier.weight(1f).height(48.dp), contentAlignment = Alignment.Center) {
+                                it()
+                            }
+                        }
                         if (dismissButton != null) {
                             Box(
                                 Modifier

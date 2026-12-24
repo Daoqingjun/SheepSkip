@@ -6,6 +6,10 @@ import com.sheepskip.app.data.LearnCandidate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.add
 import java.io.File
 import java.io.FileOutputStream
 
@@ -60,7 +64,6 @@ internal data class LearningSnapshot(val tree: AiSnapshot, val width: Int, val h
         tree.validate()
         require(width in 1..32768 && height in 1..32768 && savedAt > 0) { "快照尺寸或时间无效" }
         require(screenshotPng == null || tree.complete) { "节点不完整，不能保存图片" }
-        require(Json.encodeToString(AiSnapshot.serializer(),tree).encodeToByteArray().size <= 2 * 1024 * 1024) { "节点超过大小限制" }
         screenshotBytes()
         val pkg = tree.appId
         require(windows.size <= 32 && windows.map { it.windowId }.distinct().size == windows.size) { "窗口数量或身份无效" }
@@ -71,12 +74,14 @@ internal data class LearningSnapshot(val tree: AiSnapshot, val width: Int, val h
                 require(entry.windowId >= 0 && entry.status.length <= 64 && entry.displayId >= 0)
                 require(entry.bounds.isEmpty() || entry.bounds.size == 4 &&
                     entry.bounds[2] >= entry.bounds[0] && entry.bounds[3] >= entry.bounds[1]) { "窗口区域无效" }
+                if (entry.windowId == selectedWindow) continue // already checked against the primary tree
                 entry.tree?.let { page ->
                     require(page.appId == pkg) { "不能混入其他应用窗口" }
-                    copy(tree = page, screenshotPng = null, underlay = null, windows = emptyList(), selectedWindow = null).validate()
+                    copy(tree = page, screenshotPng = null, underlay = null, windows = emptyList(), selectedWindow = null)
+                        .validate()
                 }
             }
-            require(windows.sumOf { it.tree?.nodes?.size ?: 0 } <= 2400) { "多窗口节点超过上限" }
+            require(windows.sumOf { it.tree?.nodes?.size ?: 0 } - tree.nodes.size <= com.sheepskip.app.ai.EXTRA_WINDOW_NODES) { "附加窗口节点超过上限" }
         }
         underlay?.let { page ->
             require(tree.activityId != null && page.appId == pkg &&
@@ -120,7 +125,26 @@ internal data class LearningSnapshot(val tree: AiSnapshot, val width: Int, val h
     fun verify(targetId: Int, candidate: LearnCandidate) = verify(targetId, LearnedRuleFactory.create(candidate))
 
     fun withAnchor(targetId: Int, item: LearnCandidate, x: Int, y: Int): LearnCandidate {
-        val guard = SnapshotLearning.anchor(tree,x,y,width,height,targetId)
+        return applyAnchor(targetId,item,SnapshotLearning.anchor(tree,x,y,width,height,targetId))
+    }
+
+    fun withImageMarker(targetId: Int, item: LearnCandidate, markerId: Int): LearnCandidate {
+        val marker = SnapshotLearning.imageMarkers(tree,targetId,width,height).single { it.nodeId == markerId }
+        val guard = requireNotNull(marker.selector) { marker.issue.orEmpty() }
+        val updated = if (marker.targetSelector != null) {
+            require(item.actionKind in setOf(ActionKind.CLICK_CENTER, ActionKind.BACK)) {
+                "匿名弹窗请使用坐标点击或返回"
+            }
+            item.copy(strategy = LearnStrategy.REGION,
+                region = MarkedRegion(marker.targetSelector,guard,checkNotNull(item.activity)),
+                maximum = 1, targetQualifier = "", conditions = emptyList())
+        } else if (item.region != null) item.copy(region = item.region.copy(evidence = guard))
+            else item.copy(conditions = listOf(guard))
+        SnapshotLearning.verify(tree,targetId,updated)
+        return updated
+    }
+
+    internal fun applyAnchor(targetId: Int, item: LearnCandidate, guard: String): LearnCandidate {
         val updated = if (item.region != null) item.copy(region = item.region.copy(evidence = guard))
             else item.copy(conditions = listOf(guard))
         SnapshotLearning.verify(tree,targetId,updated)
@@ -175,6 +199,72 @@ internal data class RecordingNodeEvidence(val batch: Long, val step: Int, val sa
     }
 }
 
+/** Explicit user export only. Saved node strings and any included picture are unchanged. */
+internal object SnapshotShareFiles {
+    fun write(cache: File, snapshot: LearningSnapshot, windowIndex: Int = 0, targetId: Int? = null,
+        markerId: Int? = null, includeScreenshot: Boolean = false, message: String = "",
+        versionName: String, versionCode: Long): File {
+        snapshot.validate()
+        val viewed = snapshot.windowLayer(windowIndex)
+        require(targetId == null || viewed.tree.nodes.any { it.id == targetId }) { "选定目标已失效" }
+        require(markerId == null || viewed.tree.nodes.any { it.id == markerId }) { "选定标识已失效" }
+        val picture = if (includeScreenshot) snapshot.screenshotBytes() else null
+        require(!includeScreenshot || picture != null) { "这份快照没有已保存画面" }
+        val diagnostics = buildJsonObject {
+            put("schemaVersion", 1)
+            put("versionName", versionName)
+            put("versionCode", versionCode)
+            put("savedAt", snapshot.savedAt)
+            put("appId", viewed.tree.appId)
+            put("windowIndex", windowIndex)
+            viewed.selectedWindow?.let { put("windowId", it) }
+            targetId?.let { put("targetId", it) }
+            markerId?.let { put("markerId", it) }
+            put("screenshotIncluded", picture != null)
+            put("message", message.take(512))
+            if (targetId != null) {
+                val candidates = runCatching { SnapshotLearning.imageMarkers(viewed.tree,targetId,viewed.width,viewed.height) }
+                candidates.exceptionOrNull()?.let { put("imageMarkerError", it.message?.take(256) ?: it.javaClass.simpleName) }
+                put("imageMarkers", buildJsonArray {
+                    candidates.getOrNull().orEmpty().forEach { candidate -> add(buildJsonObject {
+                        put("nodeId", candidate.nodeId)
+                        put("label", candidate.label)
+                        candidate.selector?.let { put("selector", it) }
+                        candidate.targetSelector?.let { put("targetSelector", it) }
+                        candidate.issue?.let { put("issue", it) }
+                    }) }
+                })
+            }
+        }
+        val root = File(cache, "snapshot-shares")
+        check(root.isDirectory || root.mkdirs()) { "无法创建快照分享目录" }
+        val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+        root.listFiles().orEmpty().filter { it.isFile && it.name.startsWith("snapshot-") &&
+            it.extension == "zip" && it.lastModified() < cutoff }.forEach { it.delete() }
+        val target = File(root, "snapshot-${snapshot.tree.appId}-${snapshot.savedAt}-${java.util.UUID.randomUUID()}.zip")
+        val pending = File.createTempFile("snapshot-", ".pending", root)
+        try {
+            FileOutputStream(pending).use { file ->
+                java.util.zip.ZipOutputStream(file.buffered()).use { zip ->
+                    fun entry(name: String, bytes: ByteArray) {
+                        zip.putNextEntry(java.util.zip.ZipEntry(name)); zip.write(bytes); zip.closeEntry()
+                    }
+                    // Preserve complete detached windows, not a stitched tree, and never embed base64 pixels.
+                    entry("snapshot.json", Json.encodeToString(LearningSnapshot.serializer(),
+                        snapshot.copy(screenshotPng = null)).encodeToByteArray())
+                    entry("selection.json", diagnostics.toString().encodeToByteArray())
+                    if (picture != null) entry("screenshot.png", picture)
+                    zip.finish(); zip.flush(); file.fd.sync()
+                }
+            }
+            check(root.listFiles().orEmpty().filter { it.isFile && it.extension == "zip" }
+                .sumOf { it.length() } + pending.length() <= 200L * 1024 * 1024) { "快照分享缓存已满，请稍后重试" }
+            check(pending.renameTo(target)) { "无法完成快照分享文件" }
+            return target
+        } finally { pending.delete() }
+    }
+}
+
 /** Independent local snapshots. The legacy single-slot file remains readable. */
 internal class LearningSnapshotStore(private val dir: File) {
     private val legacy = File(dir,"learning-controls.json")
@@ -205,18 +295,19 @@ internal class LearningSnapshotStore(private val dir: File) {
 
     private fun recordingFile(at: Long) = File(dir,"recording-history-$at.json")
     private fun evidenceFile(at: Long) = File(dir,"recording-nodes-$at.json")
+    // Shared retention budget for all recording copies, including their metadata.
+    private val recordingBudget = 25L * 1024 * 1024
     private val evidenceStaging get() = File(dir,"recording-nodes.new")
 
     @androidx.annotation.RequiresApi(26)
     fun saveRecordingNodes(entry: RecordingNodeEvidence) = synchronized(lock) {
         entry.validate()
         val bytes = Json.encodeToString(RecordingNodeEvidence.serializer(), entry).encodeToByteArray()
-        require(bytes.size <= 2 * 1024 * 1024)
         val evidence = dir.listFiles().orEmpty().filter { it.isFile && it.name.matches(Regex("recording-nodes-[0-9]+\\.json")) }
         val destination = evidenceFile(entry.savedAt)
         // Bound local node retention without deleting the user's previous captures.
         require(evidence.count { it != destination } < 50 &&
-            evidence.filter { it != destination }.sumOf { it.length() } + bytes.size <= 25 * 1024 * 1024) {
+            evidence.filter { it != destination }.sumOf { it.length() } + bytes.size <= recordingBudget) {
             "录制节点副本已满；点击草稿仍保留"
         }
         try {
@@ -229,7 +320,7 @@ internal class LearningSnapshotStore(private val dir: File) {
 
     fun loadRecordingNodes(candidate: LearnCandidate): RecordingNodeEvidence? = synchronized(lock) {
         evidenceFile(candidate.time).takeIf { it.isFile }?.let { file ->
-            require(file.length() in 1L..2 * 1024 * 1024)
+            require(file.length() in 1L..recordingBudget)
             Json.decodeFromString(RecordingNodeEvidence.serializer(), file.readText()).also { entry ->
                 entry.validate()
                 require(entry.batch == candidate.batch && entry.step == candidate.step &&

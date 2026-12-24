@@ -35,7 +35,7 @@ class AiRequestTask private constructor(
 class AiRequestQueue(
     scope: CoroutineScope,
     private val capacity: Int = 8,
-    private val maxInputBytes: Long = 4L * 1024 * 1024,
+    private val maxInputBytes: Long = AI_REQUEST_BYTES.toLong(),
     private val process: suspend (AiTextRequest) -> AiReply,
 ) : AutoCloseable {
     private class Entry(val id: Long, val request: AiTextRequest) {

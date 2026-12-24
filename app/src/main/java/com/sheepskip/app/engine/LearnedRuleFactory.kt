@@ -148,7 +148,7 @@ internal object LearnedRuleFactory {
                 else if (type == SkipType.SPLASH) 10000 else 0,
             actionDelayMs = candidate.delayMs,
             swipeStartX = swipe[0], swipeStartY = swipe[1], swipeEndX = swipe[2], swipeEndY = swipe[3],
-            note = "${type.label} · 已确认"
+            note = "${type.label}·自建"
         ).also { it.compile(); require(it.valid) { "规则编译失败，候选已保留" } }
     }
 }

@@ -58,6 +58,20 @@ internal object PureCompanionController {
     internal val foreground: String? get() = foregroundPkg
     internal val pausedForApp: Boolean get() = !CompanionScopePolicy.allows(foregroundPkg, pausedApps)
 
+    private var skipFeedback: SkipFeedbackOverlay? = null
+
+    /** Uses only an already bound companion; never enables a service just to show feedback. */
+    fun showSkipFeedback(text: String, record: com.sheepskip.app.data.SkipRecord?): Boolean {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        val service = instance ?: return false
+        if (!requested || !shouldRun(service)) return false
+        val feedback = skipFeedback ?: SkipFeedbackOverlay(service) {
+            instance === service && requested && shouldRun(service)
+        }.also { skipFeedback = it }
+        feedback.show(text, record)
+        return true
+    }
+
     private fun shouldRun(context: Context) = AutomationRuntime.active &&
         AutomationRuntime.isSelected(context) && !A11yRestore.isExplicitOff(context) &&
         !com.sheepskip.app.priv.ScopedServiceController.blocks(context) &&
@@ -95,7 +109,11 @@ internal object PureCompanionController {
             val enabled = shouldRun(context)
             requested = enabled
             if (!enabled) main.post {
-                if (!requested || !shouldRun(context)) instance?.disableSelf()
+                if (!requested || !shouldRun(context)) {
+                    skipFeedback?.close()
+                    skipFeedback = null
+                    instance?.disableSelf()
+                }
             }
             if (!SkipService.canWriteSecure(context)) {
                 if (enabled) RunLog.w("COMPANION missing WRITE_SECURE_SETTINGS; not enabled")
@@ -181,6 +199,8 @@ internal object PureCompanionController {
     }
 
     private fun releaseOverlay(service: PureCompanionService) {
+        skipFeedback?.close()
+        skipFeedback = null
         retry?.let(main::removeCallbacks)
         retry = null
         val previous = overlay

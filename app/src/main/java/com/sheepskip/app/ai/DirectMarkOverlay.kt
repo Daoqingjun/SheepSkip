@@ -177,7 +177,7 @@ internal class DirectMarkOverlay(private val service: SkipService) {
         runCatching {
             if (anchorMode) {
                 val old = checkNotNull(draft)
-                val anchor = picker.anchor(tree, x, y, image.width, image.height)
+                val anchor = picker.anchor(tree, x, y, image.width, image.height, checkNotNull(selected).id)
                 draft = old.copy(region = checkNotNull(old.region).copy(evidence = anchor))
                 anchorMode = false
                 hint("已添加页面条件：${anchor.take(38)}")

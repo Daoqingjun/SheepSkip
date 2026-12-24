@@ -13,6 +13,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -27,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -52,6 +55,23 @@ private sealed interface RecordingEditorRoute {
     data class Chain(val candidates: List<LearnCandidate>) : RecordingEditorRoute
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RuleCardHeader(title: String, badge: String, action: @Composable () -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(LsSpace.listGap),
+        verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(LsSpace.listGap),
+            verticalArrangement = Arrangement.spacedBy(LsSpace.listGap),
+            itemVerticalAlignment = Alignment.CenterVertically) {
+            Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                color = ls.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            TinyBadge(badge)
+        }
+        action()
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun RulesPage(
     settings: Settings,
@@ -83,7 +103,6 @@ internal fun RulesPage(
     val learned by AppState.learnedRules.collectAsState()
     val userRules by AppState.userRules.collectAsState()
     val localRuleError by Store.localRulesError.collectAsState()
-    var showWhitelistDialog by remember { mutableStateOf(false) }
     var showLibraryDialog by remember { mutableStateOf(false) }
     // 在组合阶段读取，避免 LazyColumn 复用旧内容时仍显示录制中、隐藏待确认卡。
     val recording = remember(settings.revision.intValue) { settings.captureEnabled }
@@ -119,17 +138,6 @@ internal fun RulesPage(
         if (localRuleError == null) learned else emptyList()) else null
     androidx.activity.compose.BackHandler(enabled = learningPage) { onBack() }
     var installedApps by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
-    /*
-     * 白名单里有几条, 只算**装了的**应用。
-     *
-     * 默认名单按包名写死 (微信、相机、相册…), 里面难免有本机没装的 ——
-     * 直接报存储里的大小会出现「这里写 11 个，应用列表里只找得到 6 个」,
-     * 两个地方口径不一样，用户会以为丢了。
-     */
-    val whitelistCount = remember(settings.revision.intValue, installedApps, rulesLoaded) {
-        installedApps.count { settings.isWhitelisted(it.first) }
-    }
-
 
     // 备份与恢复
     val backup = remember { RuleBackup(context) }
@@ -253,53 +261,46 @@ internal fun RulesPage(
                 val probing by ForegroundUpdateChecks.subscriptionChecking.collectAsState()
                 val busy = updating != null || probing
                 LSCard {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("GKD订阅源", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
-                        Spacer(Modifier.width(8.dp))
-                        TinyBadge("仅供学习测试")
-                        Spacer(Modifier.weight(1f))
-                        Box(Modifier.clip(RoundedCornerShape(50)).background(c.accent.copy(alpha = .12f))
-                            .clickable(enabled = !busy) {
-                                scope.launch {
-                                    checkResult = ForegroundUpdateChecks.updateSource(context, "main").message
-                                }
-                            }.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                            Text(if (busy) "检查中…" else "检查更新", fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium, color = c.accentText)
-                        }
+                    RuleCardHeader("GKD订阅源", "仅供学习测试") {
+                        GreenPill(if (busy) "更新中…" else "更新", small = true, onClick = {
+                            if (!busy) scope.launch { checkResult = ForegroundUpdateChecks.updateSource(context, "main").message }
+                        })
                     }
-                    Spacer(Modifier.height(8.dp))
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                                @androidx.compose.runtime.Composable
-                                fun stat(v: String, label: String) {
+                    Spacer(Modifier.height(LsSpace.listGap))
+                    // 统计和版本作为整体，按钮放不下时换行靠左，特大字号始终独占一行。
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(LsSpace.listGap),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                        maxItemsInEachRow = if (LocalDensity.current.fontScale >= 1.5f) 1 else 2) {
+                        Column(Modifier.padding(end = LsSpace.listGap)) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(LsSpace.card),
+                                verticalArrangement = Arrangement.spacedBy(LsSpace.listGap)) {
+                                @Composable fun stat(v: String, label: String) {
                                     Row(verticalAlignment = Alignment.Bottom) {
-                                        Text(v, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = c.textPrimary)
+                                        Text(v, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = c.textPrimary, maxLines = 1)
                                         Spacer(Modifier.width(3.dp))
-                                        Text(label, fontSize = 10.sp, color = c.textTertiary, modifier = Modifier.padding(bottom = 2.dp))
+                                        Text(label, fontSize = 10.sp, color = c.textTertiary, maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 2.dp))
                                     }
                                 }
                                 stat("${stats.byApp.size}", "覆盖应用")
                                 stat("${stats.total}", "规则总数")
                             }
-                            Spacer(Modifier.height(6.dp))
+                            Spacer(Modifier.height(LsSpace.listGap))
                             val effective = active ?: bundled
-                            Text(
-                                effective?.let { "主订阅源 · id${it.id} · v${it.version}" }
-                                    ?: "订阅信息暂不可用",
-                                fontSize = 12.sp,
-                                color = c.textSecondary
-                            )
+                            Text(effective?.let { "主订阅源 · id${it.id} · v${it.version}" } ?: "订阅信息暂不可用",
+                                fontSize = 12.sp, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         GreenPill("修改订阅源", small = true, onClick = onOpenSources)
                     }
                     Spacer(Modifier.height(8.dp))
-                    Text("主订阅及内置 ${stats.main} 条 · 辅助去重新增 ${stats.auxiliary} 条 · 本机 ${stats.local} 条",
-                        fontSize = 12.sp, color = c.textSecondary)
+                    Text("主订阅${stats.main}条·辅助源${stats.auxiliary}条·自定义${stats.local}条",
+                        modifier = Modifier.fillMaxWidth(), fontSize = 12.sp, color = c.textSecondary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                     (checkResult ?: foregroundNotice?.takeIf { it.source == settings.subUrl.trim() }?.message)?.let {
                         Spacer(Modifier.height(8.dp))
-                        Text(it, fontSize = 12.sp, color = if (foregroundNotice?.hasUpdate == true) c.accentText else c.textSecondary)
+                        ExpandableDescription(it, fontSize = 12.sp,
+                            color = if (foregroundNotice?.hasUpdate == true) c.accentText else c.textSecondary)
                     }
                 }
             }
@@ -313,26 +314,16 @@ internal fun RulesPage(
                      * 原来标题下面还有一行 SettingRow（「启用全屏品牌广告兜底」+ 副标题），
                      * 和卡片开头的标题/徽章/说明重复了一遍，用户明确要求合并成一行。
                      */
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "全局开屏广告", fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                            color = c.textPrimary
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        TinyBadge("默认启用")
-                        Spacer(Modifier.weight(1f))
+                    RuleCardHeader("全局开屏广告", "默认启用") {
                         LSSwitch(checked = settings.fallbackEnabled) {
                             settings.fallbackEnabled = it
                             reloadAll()
                         }
                     }
                     Spacer(Modifier.height(5.dp))
-                    Text(
+                    ExpandableDescription(
                         "结合文案、控件和页面特征识别开屏广告，也支持有结构特征的无文字按钮。",
-                        fontSize = 12.5.sp,
-                        lineHeight = 19.sp,
-                        color = c.textSecondary
-                    )
+                        fontSize = 12.5.sp, lineHeight = 19.sp, color = c.textSecondary)
                     Spacer(Modifier.height(8.dp))
                     LSHorizontalDivider()
                     val customCount = remember(settings.revision.intValue) { settings.customSplashLabels().size }
@@ -349,10 +340,7 @@ internal fun RulesPage(
                 LSCard {
                     SettingRow("自定义规则", "通过快照学习创建规则，管理已有草稿", onClick = onOpenLearning,
                         trailing = { Text("${pending.size} 条待确认  ›", color = c.accentText, fontSize = 12.sp) })
-                }
-            }
-            item {
-                LSCard {
+                    LSHorizontalDivider()
                     SettingRow(title = "自定义名单",
                         subtitle = "${manualCount + learnedCount} 条 · ${custom.keys.count { it.isNotBlank() }} 个应用",
                         trailing = { Text("›", fontSize = 22.sp, color = c.textTertiary) },
@@ -402,34 +390,6 @@ internal fun RulesPage(
                 AddActionButton("规则覆盖应用") { showLibraryDialog = true }
             }
             */
-
-            /*
-             * ---- 应用白名单 ----
-             *
-             * 白名单是「这个应用我完全不想被碰」, 和「关掉开关」不是一回事 (见详情页说明)。
-             * 单独列一个入口, 是因为它是**唯一**一个跨应用、需要集中查看与撤销的名单 ——
-             * 分散在每个应用的详情页里, 用户加过哪些根本记不住。
-             */
-            item {
-                Spacer(Modifier.height(4.dp))
-                SectionHeader("应用白名单", hint = "引擎完全不介入")
-            }
-            item {
-                LSCard {
-                    SettingRow(
-                        title = "白名单应用",
-                        subtitle = "在应用中加入白名单后，会显示在此",
-                        onClick = { showWhitelistDialog = true },
-                        trailing = {
-                            Text(
-                                if (whitelistCount > 0) "$whitelistCount 个 ›" else "›",
-                                fontSize = 13.sp,
-                                color = c.textTertiary
-                            )
-                        }
-                    )
-                }
-            }
 
             }
             // ---- 自定义规则：录制与草稿 ----
@@ -617,14 +577,6 @@ internal fun RulesPage(
         )
     }
 
-    if (showWhitelistDialog) {
-        WhitelistDialog(
-            settings = settings,
-            nameOf = remember(installedApps) { installedApps.toMap() },
-            onDismiss = { showWhitelistDialog = false },
-            onChanged = { reloadAll() }
-        )
-    }
 
     snapshotGateMessage?.let { message ->
         LsAlertDialog(
@@ -1025,78 +977,6 @@ private fun PkgSearchList(
     }
 }
 
-@Composable
-private fun WhitelistDialog(
-    settings: Settings,
-    nameOf: Map<String, String>,
-    onDismiss: () -> Unit,
-    onChanged: () -> Unit
-) {
-    val c = ls
-    /*
-     * 读一次版本号即订阅: 移出一个之后列表要立刻少一行。
-     * 白名单是 Set, Compose 感知不到它内部的变化, 只能靠这个版本号。
-     */
-    val rev = settings.revision.intValue
-    val rows = remember(rev, nameOf) {
-        nameOf.keys
-            // 与应用详情一致，包含系统默认免扫描及用户手动加入的应用。
-            .filter { settings.isWhitelisted(it) }
-            .map { PkgRow(it, nameOf[it] ?: "", 0) }
-            .sortedBy { it.name }
-    }
-    LsAlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("应用白名单", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.textPrimary) },
-        text = {
-            Column {
-                Text(
-                    "普通系统应用默认免扫描，主题、商店和浏览器等明确例外按规则处理。\n" +
-                        "白名单中的应用不扫描、不跑规则；手动加入或移出只影响该应用。", 
-                    fontSize = 12.5.sp,
-                    lineHeight = 19.sp,
-                    color = c.textSecondary
-                )
-                Spacer(Modifier.height(10.dp))
-                if (rows.isEmpty()) {
-                    Text(
-                        "还没有应用加入白名单。\n在任意应用的详情页打开「加入白名单」即可。",
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp,
-                        color = c.textSecondary
-                    )
-                } else {
-                    LazyColumn(Modifier.height(340.dp)) {
-                        items(rows.size) { i ->
-                            val r = rows[i]
-                            Row(
-                                Modifier.fillMaxWidth().padding(vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        r.name.ifEmpty { r.pkg },
-                                        fontSize = 13.5.sp,
-                                        color = c.textPrimary,
-                                        maxLines = 1
-                                    )
-                                    if (r.name.isNotEmpty()) {
-                                        Text(r.pkg, fontSize = 10.sp, color = c.textTertiary, maxLines = 1)
-                                    }
-                                }
-                                OutlinePill("移出", small = true, onClick = {
-                                    settings.setWhitelisted(r.pkg, false)
-                                    onChanged()
-                                })
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = onDismiss) { Text("完成", color = c.accentText) } }
-    )
-}
 
 @Composable
 private fun RuleLibraryDialog(
@@ -1160,12 +1040,16 @@ private fun RuleLibraryDialog(
 
 @Composable
 internal fun AddRulePage(pkg: String, appName: String, settings: Settings, store: Store,
-    repo: RuleRepository, isCurrent: Boolean, onBack: () -> Unit) {
+    repo: RuleRepository, isCurrent: Boolean, prefill: Pair<String, String>? = null, onBack: () -> Unit) {
     val c = ls
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val original = remember(pkg) { GkdRuleDocument.newManualRule(pkg, appName, System.currentTimeMillis()) }
-    var edit by remember(original) { mutableStateOf(GkdRuleDocument.customEdit(original).copy(targets = "")) }
+    var edit by remember(original, prefill) {
+        mutableStateOf(GkdRuleDocument.customEdit(original).copy(
+            note = prefill?.first.orEmpty(), targets = prefill?.second.orEmpty()
+        ))
+    }
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val scroll = androidx.compose.foundation.lazy.rememberLazyListState()

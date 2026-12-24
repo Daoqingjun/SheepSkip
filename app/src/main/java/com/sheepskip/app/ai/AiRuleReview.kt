@@ -21,7 +21,7 @@ class AiRuleReview private constructor(
     fun prepareDocument(current: String): JsonObject {
         require(current == baseline) { "本地规则已变化，请重新审阅" }
         require(canImport) { "每条规则必须在完整原树命中所选目标" }
-        val snapshot = AiSnapshot.parse(snapshotText)
+        val snapshot = decodeReview(snapshotText)
         require(reviewAiCandidate(snapshot, selectedIds, candidate) == evidence) { "审阅结果已失效" }
         val root = GkdRuleDocument.parse(current)
         GkdRuleDocument.load(root)
@@ -76,9 +76,12 @@ class AiRuleReview private constructor(
     }
 
     companion object {
+        // Only used for our own serialized review copy, never for imported files.
+        private fun decodeReview(text: String) = Json.decodeFromString(AiSnapshot.serializer(), text).also { it.validate() }
+
         fun prepare(snapshot: AiSnapshot, selected: Set<Int>, candidate: String, baseline: String): AiRuleReview {
             val text = Json.encodeToString(AiSnapshot.serializer(), snapshot)
-            val frozen = AiSnapshot.parse(text)
+            val frozen = decodeReview(text)
             GkdRuleDocument.load(GkdRuleDocument.parse(baseline))
             return AiRuleReview(text, selected.toSet(), candidate, baseline,
                 reviewAiCandidate(frozen, selected, candidate).toList(), frozen.appId)

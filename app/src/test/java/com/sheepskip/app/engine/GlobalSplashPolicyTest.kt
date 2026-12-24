@@ -219,7 +219,7 @@ class GlobalSplashPolicyTest {
         assertFalse(page.contains("globalSplashKeywordConditions"))
         assertFalse(page.contains("text 为文字"))
         val settings = java.io.File("src/main/java/com/sheepskip/app/ui/pages/AboutPage.kt").readText()
-        assertTrue(settings.contains("title = \"Github项目地址\""))
+        assertTrue(settings.contains("title = \"本项目Github源码\""))
         assertTrue(settings.contains("GreenPill(\"点击查看\""))
         assertFalse(settings.contains("GKD 下载 v"))
         val rules = java.io.File("src/main/java/com/sheepskip/app/ui/pages/RulesPage.kt").readText()

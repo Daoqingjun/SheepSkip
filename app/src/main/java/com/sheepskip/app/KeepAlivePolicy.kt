@@ -7,6 +7,11 @@ internal object KeepAlivePolicy {
         reason != previousReason || now < last || now - last >= 1_000L
     fun allowGrantRetry(now: Long, last: Long, sameChannel: Boolean, userEvent: Boolean): Boolean =
         last == 0L || now < last || !sameChannel || now - last >= if (userEvent) 2_000L else 600_000L
+    /** 仅在生命周期/显式通道事件准备已授权Root；成功后权限被撤销不由后台重授。 */
+    fun allowRootSetup(rootKnown: Boolean, reason: String, hasWss: Boolean, preparedBefore: Boolean): Boolean =
+        rootKnown && reason in setOf("app_start", "activity_resume", "channel_connected") &&
+            (hasWss || !preparedBefore || reason == "channel_connected")
+
     fun mergeShortcut(existing: List<String>, target: String): List<String> =
         (existing.filter { it.isNotBlank() && it != "null" } + target).distinct()
 }

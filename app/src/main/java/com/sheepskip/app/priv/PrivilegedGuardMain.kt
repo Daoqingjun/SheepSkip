@@ -73,29 +73,37 @@ object PrivilegedGuardMain {
         context.contentResolver.registerContentObserver(Settings.Secure.getUriFor(
             Settings.Secure.ACCESSIBILITY_ENABLED), false, observer)
         var frameworkBinder: IBinder? = null
+        var frameworkDeath: IBinder.DeathRecipient? = null
         var frameworkGeneration = 0L
         fun watchFramework(attempt: Int = 0) {
             if (attempt > 5) return
-            val binder = runCatching {
-                Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
-                    .invoke(null, "accessibility") as? IBinder
-            }.getOrNull()
+            val binder = runCatching { PrivilegedSystemServices.resolve("accessibility") }.getOrNull()
             if (binder == null || !binder.isBinderAlive) {
                 handler.postDelayed({ watchFramework(attempt + 1) }, (1L shl attempt) * 1_000L)
                 return
             }
             if (binder === frameworkBinder) return
+            frameworkDeath?.let { old -> runCatching { frameworkBinder?.unlinkToDeath(old, 0) } }
             frameworkBinder = binder
             val generation = ++frameworkGeneration
-            runCatching { binder.linkToDeath({
+            val death = IBinder.DeathRecipient {
                 handler.post {
-                    if (generation != frameworkGeneration) return@post
+                    if (generation != frameworkGeneration || frameworkBinder !== binder) return@post
+                    runCatching { binder.unlinkToDeath(frameworkDeath!!, 0) }
                     frameworkBinder = null
+                    frameworkDeath = null
                     ownerWriter.get()?.println("FRAMEWORK_DIED")
                     // Framework can restart without changing BOOT_COUNT or kernel uptime.
                     handler.postDelayed({ watchFramework() }, 1_000L)
                 }
-            }, 0) }
+            }
+            frameworkDeath = death
+            if (runCatching { binder.linkToDeath(death, 0) }.isFailure) {
+                frameworkBinder = null
+                frameworkDeath = null
+                handler.postDelayed({ watchFramework(attempt + 1) }, 1_000L)
+                return
+            }
             if (generation > 1 && desired.get()) {
                 ownerWriter.get()?.println("FRAMEWORK_READY")
                 runCatching {

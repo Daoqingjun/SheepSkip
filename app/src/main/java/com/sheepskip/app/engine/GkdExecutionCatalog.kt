@@ -48,6 +48,8 @@ internal class GkdExecutionCatalog(
     fun diagnosticModelsFor(pkg: String): List<Rule> = diagnosticModels[pkg].orEmpty()
     private val modelsByRule = java.util.IdentityHashMap<ResolvedRule, List<Rule>>()
     val identities = java.util.IdentityHashMap<ResolvedRule, Rule>()
+    private val snapshotAlternatives = java.util.IdentityHashMap<ResolvedRule, String>()
+    fun snapshotAlternative(rule: ResolvedRule): String? = snapshotAlternatives[rule]
 
     init {
         // 归一化：RawSubscription 视为 main；SourceSubscription 原样使用（含辅助源槽位）。
@@ -83,7 +85,11 @@ internal class GkdExecutionCatalog(
         group: RawSubscription.RawGroupProps, index: Int) {
         val models = modelIndex[listOf(sourceKey, subscription.id, pkg, group.key, group.name, index)].orEmpty()
         modelsByRule[rule] = models
-        models.firstOrNull()?.let { identities[rule] = it }
+        models.firstOrNull()?.let {
+            identities[rule] = it
+            if (subscription.id == GkdRuleDocument.LOCAL_ID)
+                GkdRuleDocument.snapshotKey(it)?.let { key -> snapshotAlternatives[rule] = key }
+        }
         if (subscription.id == GkdRuleDocument.BUILTIN_ID) supplementRules.add(rule)
     }
 

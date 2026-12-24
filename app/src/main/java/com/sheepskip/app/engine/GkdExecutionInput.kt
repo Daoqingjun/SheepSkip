@@ -9,6 +9,18 @@ import li.gkd.app.matching.input.MatchInputStream
 import li.gkd.app.matching.input.MatchTimingPolicy
 import li.gkd.app.util.monotonicTimeMillis
 
+/** Metadata proof used only for the conflicting-launcher fast path, never event-source matching. */
+internal data class GkdActiveAppWindow(
+    val id: Int, val application: Boolean, val active: Boolean, val focused: Boolean,
+    val primaryDisplay: Boolean = true,
+) {
+    companion object {
+        fun select(windows: List<GkdActiveAppWindow>): Int? = windows
+            .filter { it.primaryDisplay && (it.active || it.focused) }.singleOrNull()
+            ?.takeIf { it.id >= 0 && it.application && it.active && it.focused }?.id
+    }
+}
+
 /** AndroidMatchHost's page/window admission boundary. Callers serialize through the host lock. */
 internal class GkdExecutionInput(
     initial: ForegroundIdentity = ForegroundIdentity("com.android.systemui"),
@@ -43,8 +55,10 @@ internal class GkdExecutionInput(
     }
 
     private fun observe(source: ForegroundSource, identity: ForegroundIdentity,
-        windowId: Int, policy: MatchTimingPolicy, sourceTime: Long? = null): ForegroundDecision {
-        val result = inputs.accept(MatchInput.Foreground(source, identity, windowId), policy, sourceTime)
+        windowId: Int, policy: MatchTimingPolicy, sourceTime: Long? = null,
+        activeRootLauncherAppId: String? = null): ForegroundDecision {
+        val result = inputs.accept(MatchInput.Foreground(source, identity, windowId, activeRootLauncherAppId),
+            policy, sourceTime)
         val decision = checkNotNull(result.foreground)
         appReentered = appReentered || decision.appReentered
         // AndroidForegroundState invalidates pending work here; confirmed page transitions
@@ -132,14 +146,19 @@ internal class GkdExecutionInput(
     fun forgetSnapshotRoot() { snapshotRoot = null }
 
     fun acceptRoot(expectedPage: Any, windowId: Int, appId: String,
-        policy: MatchTimingPolicy, rememberForSnapshot: Boolean = false): Boolean {
+        policy: MatchTimingPolicy, rememberForSnapshot: Boolean = false,
+        activeWindowId: Int? = null, launcherAppId: String? = null): Boolean {
         if (page !== expectedPage) return false
         if (windows.observeRoot(windowId, appId, foreground.confirmed)) invalidatePage()
         val identity = windows.identity ?: return false
         // AndroidMatchHost confirms a blocked SystemUI active window through ActiveWindow
         // evidence, not repeated content nodes from the application underneath it.
-        val source = if (appId == "com.android.systemui") ForegroundSource.ActiveWindow else ForegroundSource.Nodes
-        val decision = observe(source, identity, windowId, policy)
+        val launcherProof = launcherAppId?.takeIf { it.isNotBlank() && windowId >= 0 &&
+            activeWindowId == windowId && foreground.pending?.appId == it &&
+            foreground.confirmed.appId == appId && appId != it && appId != "com.android.systemui" }
+        val source = if (appId == "com.android.systemui" || launcherProof != null)
+            ForegroundSource.ActiveWindow else ForegroundSource.Nodes
+        val decision = observe(source, identity, windowId, policy, activeRootLauncherAppId = launcherProof)
         val accepted = decision.pending == null && decision.confirmed.appId == appId
         if (rememberForSnapshot) {
             val activity = identity.activityId

@@ -7,6 +7,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class A11yRestorePolicyTest {
+    @Test fun restartRetriesWaitTenSecondsThenThirtyThenSixtyAndStopAtThree() {
+        val start = 1_000L
+        assertEquals(10_000L, A11yRestorePolicy.restartRetryDelay(start, 0, start))
+        assertEquals(1L, A11yRestorePolicy.restartRetryDelay(start, 0, 10_999L))
+        assertEquals(0L, A11yRestorePolicy.restartRetryDelay(start, 0, 11_000L))
+        assertEquals(30_000L, A11yRestorePolicy.restartRetryDelay(start, 1, 11_000L))
+        assertEquals(60_000L, A11yRestorePolicy.restartRetryDelay(start, 2, 41_000L))
+        assertNull(A11yRestorePolicy.restartRetryDelay(start, 3, 101_000L))
+        assertNull(A11yRestorePolicy.restartRetryDelay(start, 0, 999L))
+        assertNull(A11yRestorePolicy.restartRetryDelay(start, -1, start))
+    }
+
+    @Test fun lateSchedulerDoesNotCompressRetryIntervalsOrGainExtraAttempts() {
+        assertEquals(30_000L, A11yRestorePolicy.restartRetryDelay(1_000L, 1, 61_000L, 61_000L))
+        assertEquals(60_000L, A11yRestorePolicy.restartRetryDelay(1_000L, 2, 91_000L, 91_000L))
+        assertNull(A11yRestorePolicy.restartRetryDelay(1_000L, 3, 151_000L, 151_000L))
+        assertTrue(A11yRestorePolicy.revokeAfterRecovery(true, false, false))
+        assertFalse(A11yRestorePolicy.revokeAfterRecovery(false, false, false))
+        assertFalse(A11yRestorePolicy.revokeAfterRecovery(true, true, false))
+        assertFalse(A11yRestorePolicy.revokeAfterRecovery(true, false, true))
+    }
+
+    @Test fun restartDelayIsEnforcedBeforeWritesAndRevocationAfterRecoveryIsLatched() {
+        val source = java.io.File("src/main/java/com/sheepskip/app/A11yRestore.kt").readText()
+        val recovery = source.substringAfter("private fun recover(").substringBefore("fun installBootScript(")
+        assertTrue(recovery.indexOf("restartRetryDelay(") in 0 until recovery.indexOf("Settings.Secure.put"))
+        assertTrue(recovery.contains("KEY_RESTART_ATTEMPTS"))
+        assertTrue(recovery.contains("KEY_RESTART_BLOCKED"))
+        val bind = source.substringAfter("fun recordBind(").substringBefore("fun recordUnbind(")
+        assertFalse(bind.contains("remove(KEY_RESTART_AT)"))
+        val changed = source.substringAfter("fun onSettingsChanged(").substringBefore("fun registerSettingsObserver(")
+        assertTrue(changed.contains("!repairing"))
+        assertTrue(changed.contains("KEY_RESTART_RECOVERED"))
+        assertTrue(changed.contains("KEY_RESTART_BLOCKED, true"))
+    }
+
     @Test fun inputPermissionSelectsGkdComponentWithoutReplacingOrdinaryFallback() {
         assertEquals(A11yRestorePolicy.STANDARD_SERVICE, A11yRestorePolicy.preferredService(false))
         assertEquals(A11yRestorePolicy.PRIVILEGED_SERVICE, A11yRestorePolicy.preferredService(true))
@@ -42,7 +78,7 @@ class A11yRestorePolicyTest {
         val enable = restore.substringAfter("fun enableByUser(context:").substringBefore("fun enableByUserAsync(")
         assertTrue(enable.indexOf("preparePreferredService(context)") in 0 until enable.indexOf("awaitServiceRegistration(context, selected)"))
         assertTrue(enable.indexOf("awaitServiceRegistration(context, selected)") in 0 until enable.indexOf("Settings.Secure.putString("))
-        val await = restore.substringAfter("internal fun awaitServiceRegistration(").substringBefore("/** Channel changes")
+        val await = restore.substringAfter("internal fun awaitServiceRegistration(").substringBefore("/** Channel loss")
         assertTrue(await.contains("getInstalledAccessibilityServiceList()"))
         assertTrue(await.contains("Looper.getMainLooper()") && await.contains("3_000L"))
         val companion = root.resolve("PureCompanionService.kt").readText()
@@ -78,11 +114,91 @@ class A11yRestorePolicyTest {
         val restore = java.io.File("src/main/java/com/sheepskip/app/A11yRestore.kt").readText()
         val reconcile = restore.substringAfter("fun reconcileInputService(").substringBefore("fun isMainAuthorized(")
         assertTrue(reconcile.contains("isMainAuthorized(app)"))
-        assertFalse(reconcile.contains("Settings.Secure.put"))
-        assertFalse(reconcile.contains("inputReplacement("))
-        assertFalse(reconcile.contains("suspendForInputReplacement("))
+        assertTrue(reconcile.contains("fallbackInputService(app)"))
+        val fallback = restore.substringAfter("private fun fallbackInputService(").substringBefore("internal fun mainListed(")
+        assertTrue(fallback.contains("A11yRestorePolicy.inputFallback("))
+        assertTrue(fallback.contains("epoch == recoveryEpoch.get()"))
+        for (gate in listOf("isExplicitOff(context)", "AutomationRuntime.isSelected(context)",
+            "ScopedServiceController.blocks(context)", "silentMode", "canWriteSecure(context)"))
+            assertTrue(gate, fallback.contains(gate))
+        assertTrue(fallback.indexOf("awaitServiceRegistration(context, A11yRestorePolicy.STANDARD_SERVICE)") in
+            0 until fallback.indexOf("Settings.Secure.putString("))
+        assertTrue(fallback.contains("acquireAutomaticRecovery(context, \"input_fallback\")"))
+        assertTrue(fallback.indexOf("val next = replacement()") in
+            0 until fallback.indexOf("Settings.Secure.putString("))
+        assertTrue(fallback.contains("waiting_standard_bind"))
+        assertTrue(fallback.contains("bind_not_confirmed"))
+        for (forbidden in listOf("Settings.Secure.putInt(", "disableSelf(", "suspendForInputReplacement(",
+            "recordExplicitEnable(", "recordExplicitDisable(", "RootShell", "dispatchGesture(", "rootInActiveWindow"))
+            assertFalse(forbidden, fallback.contains(forbidden))
+        assertEquals(1, Regex("Settings\\.Secure\\.putString\\(").findAll(fallback).count())
+        val bind = restore.substringAfter("fun recordBind(").substringBefore("fun recordUnbind(")
+        assertTrue(bind.contains("confirmInputFallback(context)"))
         assertFalse(reconcile.contains("postDelayed"))
-        assertFalse(reconcile.contains("rootInActiveWindow"))
+    }
+
+    @Test fun inputLossOnlyReplacesTheAuthorizedPrivilegedEntry() {
+        val pkg = "com.sheepskip.app"
+        val standard = "$pkg/${A11yRestorePolicy.STANDARD_SERVICE}"
+        val privileged = "$pkg/${A11yRestorePolicy.PRIVILEGED_SERVICE}"
+        val companion = "$pkg/${A11yRestorePolicy.COMPANION_SERVICE}"
+        val other = "reader/.Service"
+        fun fallback(entries: List<String>, available: Boolean = false) = A11yRestorePolicy.inputFallback(
+            entries, pkg, available, authorizedNow = true, explicitOff = false, modeBlocked = false, hasWritePermission = true)
+        val next = fallback(listOf(other, privileged, companion))!!
+        assertEquals(listOf(other, standard, companion), next)
+        assertNull(fallback(next)) // Duplicate lifecycle events do not rewrite settings.
+        assertNull(fallback(next, available = true)) // Recovery does not auto-promote.
+        assertNull(fallback(listOf(other, companion)))
+        assertNull(fallback(listOf(other, "$pkg/.SkipService")))
+        assertNull(fallback(listOf(other, "foreign/${A11yRestorePolicy.PRIVILEGED_SERVICE}")))
+        assertEquals(listOf(standard, other, companion), fallback(listOf(standard, other, privileged, companion)))
+    }
+
+    @Test fun inputFallbackRequiresExistingAuthorizationIntentModeAndWritePermission() {
+        val pkg = "com.sheepskip.app"
+        val entries = listOf("$pkg/${A11yRestorePolicy.PRIVILEGED_SERVICE}")
+        // Exhaust all combinations, including an external OFF retaining a stale enabled-list entry.
+        for (input in listOf(false, true)) for (authorized in listOf(false, true))
+            for (off in listOf(false, true)) for (blocked in listOf(false, true)) for (wss in listOf(false, true)) {
+                val next = A11yRestorePolicy.inputFallback(entries, pkg, input, authorized, off, blocked, wss)
+                assertEquals("input=$input authorized=$authorized off=$off blocked=$blocked wss=$wss",
+                    !input && authorized && !off && !blocked && wss, next != null)
+            }
+    }
+
+    @Test fun inputFallbackConfirmationNeedsTheActualStandardServiceAndGestureBit() {
+        val standard = A11yRestorePolicy.STANDARD_SERVICE
+        val gesture = android.accessibilityservice.AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES
+        assertTrue(A11yRestorePolicy.inputFallbackBound(standard, gesture))
+        assertTrue(A11yRestorePolicy.inputFallbackBound(standard, gesture or 1))
+        assertFalse(A11yRestorePolicy.inputFallbackBound(standard, 0))
+        assertFalse(A11yRestorePolicy.inputFallbackBound(standard, 1))
+        assertFalse(A11yRestorePolicy.inputFallbackBound(A11yRestorePolicy.PRIVILEGED_SERVICE, gesture))
+        assertFalse(A11yRestorePolicy.inputFallbackBound(A11yRestorePolicy.COMPANION_SERVICE, gesture))
+        val source = java.io.File("src/main/java/com/sheepskip/app/A11yRestore.kt").readText()
+        val confirm = source.substringAfter("private fun confirmInputFallback(").substringBefore("private fun fallbackInputService(")
+        assertTrue(confirm.contains("service.connectionGeneration <= previous"))
+        assertTrue(confirm.contains("service.connectionGeneration != bindGeneration"))
+        assertTrue(confirm.contains("service.serviceInfo?.capabilities"))
+        assertTrue(confirm.contains("inputFallbackBound(service.javaClass.name, capabilities)"))
+        assertTrue(confirm.indexOf("inputFallbackBound(") in 0 until confirm.indexOf("input_fallback_bound"))
+    }
+
+    @Test fun inputLossAndFrameworkResetNotifyFallbackWithoutReplayingInput() {
+        val touch = java.io.File("src/main/java/com/sheepskip/app/priv/PrivilegedTouch.kt").readText()
+        val refresh = touch.substringAfter("private fun refresh(").substringBefore("fun prepare(")
+        assertTrue(refresh.contains("notifyInputChanged()"))
+        val reset = touch.substringAfter("fun frameworkRecreated()").substringBefore("fun stop()")
+        assertTrue(reset.indexOf("ready = null") in 0 until reset.indexOf("notifyInputChanged()"))
+        val inject = touch.substringAfter("private suspend fun inject(").substringBefore("suspend fun tap(")
+        val dead = inject.substringAfter("if (!enabled || !owner.server.lifecycleBinder.isBinderAlive)").substringBefore("val permitted")
+        assertTrue(dead.contains("notifyInputChanged()"))
+        assertTrue(dead.contains("return null"))
+        val failure = inject.substringAfter("catch (error: Exception)")
+        assertTrue(failure.contains("notifyInputChanged()"))
+        assertTrue(failure.contains("false"))
+        for (forbidden in listOf("dispatchGesture(", "repeat(", "delay(", "while (")) assertFalse(forbidden, inject.contains(forbidden))
     }
 
     @Test
@@ -95,12 +211,54 @@ class A11yRestorePolicyTest {
     }
 
     @Test
-    fun revokedAccessIsNotRestoredByObserverBootOrForcedRebind() {
-        for (event in listOf(true, false)) for (unknown in listOf(true, false)) for (force in listOf(true, false)) {
-            val result = A11yRestorePolicy.decide(false, true, unknown, event, false, true, force)
+    fun revokedAccessIsNotRestoredWithoutAConfirmedRestartWindow() {
+        for (unknown in listOf(true, false)) for (force in listOf(true, false)) {
+            val result = A11yRestorePolicy.decide(false, true, unknown, false, false, true, force)
             assertFalse(result.shouldAttempt)
             assertEquals("authorization_required", result.reason)
         }
+    }
+
+    @Test fun confirmedRestartRestoresPriorIntentAndRebindsOnlyWithExistingPermission() {
+        for (authorized in listOf(false, true)) {
+            val result = A11yRestorePolicy.decide(false, true, false, true, authorized, true, needsRebind = true)
+            assertTrue(result.shouldAttempt)
+            assertEquals("system_event_recovery", result.reason)
+            assertFalse(A11yRestorePolicy.decide(true, true, false, true, authorized, true, true).shouldAttempt)
+            assertFalse(A11yRestorePolicy.decide(false, false, false, true, authorized, true, true).shouldAttempt)
+            assertFalse(A11yRestorePolicy.decide(false, true, false, true, authorized, false, true).shouldAttempt)
+            assertFalse(A11yRestorePolicy.decide(false, true, true, true, authorized, true, true).shouldAttempt)
+        }
+    }
+
+    @Test fun restartWindowExpiresAndCannotBeReusedForAnUnknownLaterRevocation() {
+        assertTrue(A11yRestorePolicy.restartWindow("boot:271", 1_000L, 1_000L))
+        assertTrue(A11yRestorePolicy.restartWindow("framework:2000", 1_000L, 120_999L))
+        assertFalse(A11yRestorePolicy.restartWindow("boot:271", 1_000L, 121_000L))
+        assertFalse(A11yRestorePolicy.restartWindow("boot:271", 1_000L, 999L))
+        assertFalse(A11yRestorePolicy.restartWindow("boot:271", -1L, 1_000L))
+        assertFalse(A11yRestorePolicy.restartWindow("my_package_replaced:167", 1_000L, 1_000L))
+        assertFalse(A11yRestorePolicy.restartWindow(null, 1_000L, 1_000L))
+    }
+
+    @Test fun restartRecoveryUsesBudgetAndNewBindingRatherThanClaimingSuccessAfterWriting() {
+        val source = java.io.File("src/main/java/com/sheepskip/app/A11yRestore.kt").readText()
+        val recovery = source.substringAfter("private fun recover(").substringBefore("fun installBootScript(")
+        assertTrue(recovery.contains("A11yRestorePolicy.restartWindow("))
+        assertTrue(recovery.contains("acquireAutomaticRecovery(context, reason)"))
+        assertTrue(recovery.contains("retireForFrameworkRestart()"))
+        assertTrue(recovery.contains("A11yRestorePolicy.withoutOwn(latest, context.packageName)"))
+        assertTrue(recovery.contains("authorization_restored_waiting_bind"))
+        assertTrue(recovery.contains("removedOwn.isNotEmpty() && stillAllowed()"))
+        assertTrue(recovery.contains("(latest + removedOwn).distinct()"))
+        assertTrue(recovery.contains("recovery_rollback"))
+        assertFalse(recovery.contains("recordExplicitEnable("))
+        assertFalse(recovery.contains("RootShell"))
+        val bind = source.substringAfter("fun recordBind(").substringBefore("fun recordUnbind(")
+        assertTrue(bind.contains("recovery_bound"))
+        val guard = java.io.File("src/main/java/com/sheepskip/app/priv/PrivilegedKeepAlive.kt").readText()
+        assertTrue(guard.contains("A11yRestore.onFrameworkReady(app)"))
+        assertFalse(guard.contains("A11yRestore.shouldRun(app))\n                                        A11yRestore.rebindAsync"))
     }
 
     @Test
@@ -111,8 +269,21 @@ class A11yRestorePolicyTest {
     }
 
     @Test
+    fun authorizedProcessRecoveryDoesNotOpenOrConsumeRestartWindow() {
+        assertTrue(A11yRestorePolicy.shouldRecoverAuthorizedProcess(true, false, true))
+        assertFalse(A11yRestorePolicy.shouldRecoverAuthorizedProcess(true, true, true))
+        assertFalse(A11yRestorePolicy.shouldRecoverAuthorizedProcess(false, false, true))
+        assertFalse(A11yRestorePolicy.shouldRecoverAuthorizedProcess(true, false, false))
+        val source = java.io.File("src/main/java/com/sheepskip/app/A11yRestore.kt").readText()
+        val recovery = source.substringAfter("private fun recover(").substringBefore("fun installBootScript(")
+        assertTrue(recovery.contains("val delay = if (windowed)"))
+        assertTrue(recovery.contains("else 0L"))
+        assertTrue(recovery.contains("val attemptSaved = if (windowed)"))
+    }
+
+    @Test
     fun missingPermissionDoesNotAttemptRecovery() {
-        val result = A11yRestorePolicy.decide(false, true, false, true, true, false, needsRebind = true)
+        val result = A11yRestorePolicy.decide(false, true, false, true, false, false, needsRebind = true)
         assertFalse(result.shouldAttempt)
         assertEquals("write_permission_missing", result.reason)
     }

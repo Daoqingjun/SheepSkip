@@ -29,8 +29,97 @@ class AiCaptureConfirmationTest {
         var over = Node("deep-target")
         repeat(80) { over = Node("wrapper", listOf(over)) }
         val bounded = captureAiNodes("com.tencent.mm", null, over, { true })
-        assertFalse(bounded.complete)
-        assertEquals(65, bounded.nodes.size)
+        assertTrue(bounded.complete)
+        assertEquals(81, bounded.nodes.size)
+    }
+
+    @Test fun deepTreeSurvivesStorageAndAiImport() {
+        val leaf = Node("poster")
+        var deep = leaf
+        repeat(100) { deep = Node("container", listOf(deep)) }
+        val root = Node("root", listOf(Node("panel", List(500) { Node("card") }),
+            Node("panel", List(198) { Node("card") }), deep))
+        val page = captureAiNodes("app.test", "app.test.Main", root, { true })
+        assertTrue(page.complete)
+        assertEquals(802, page.nodes.size)
+        assertEquals(101, page.nodes.last().attr.getValue("depth").jsonPrimitive.int)
+        assertEquals(1, leaf.released)
+        assertEquals(1, root.released)
+        val layer = com.sheepskip.app.engine.SnapshotWindowLayer(7, 1, true, true, page)
+        val saved = com.sheepskip.app.engine.LearningSnapshot(page,1080,2000,1L, windows=listOf(layer), selectedWindow=7)
+        val json = Json.encodeToString(com.sheepskip.app.engine.LearningSnapshot.serializer(), saved)
+        Json.decodeFromString(com.sheepskip.app.engine.LearningSnapshot.serializer(), json).validate()
+        assertEquals(page, AiSnapshot.parse(Json.encodeToString(AiSnapshot.serializer(), page)))
+    }
+
+    @Test fun largeTreeRoundTripsThroughAiRecordingAndExtraWindow() {
+        val groups = List(4989) { Node("a".repeat(400)) }.chunked(500).map { Node("panel", it) }
+        val page = captureAiNodes("app.test", "app.test.Main", Node("root", groups), { true }, { 0L })
+        assertTrue(page.complete)
+        assertEquals(5000, page.nodes.size)
+        val text = Json.encodeToString(AiSnapshot.serializer(), page)
+        assertTrue(text.length > 2 * 1024 * 1024)
+        assertEquals(page, AiSnapshot.parse(text))
+        val primary = snapshot()
+        val main = com.sheepskip.app.engine.SnapshotWindowLayer(1, 1, true, true, primary)
+        val extra = main.copy(windowId = 2, active = false, focused = false, tree = page)
+        val frame = com.sheepskip.app.engine.LearningSnapshot(primary,1080,2000,1L, windows=listOf(main,extra), selectedWindow=1)
+        frame.validate()
+        assertThrows(IllegalArgumentException::class.java) { frame.copy(windows=listOf(main, extra, extra.copy(windowId=3))).validate() }
+        com.sheepskip.app.engine.RecordingNodeEvidence(1,1,1,1,0,2,page,4999).validate()
+        assertThrows(IllegalArgumentException::class.java) { AiSnapshot.parse(text.padEnd(4 * 1024 * 1024 + 1)) }
+        assertThrows(IllegalArgumentException::class.java) { page.copy(nodes=page.nodes + page.nodes.last().copy(id=5000)).validate() }
+    }
+
+    @Test fun fullSizeTreeFitsEscapedRequestAndDefaultQueue() = kotlinx.coroutines.test.runTest {
+        val base = captureAiNodes("app.test", "app.test.Main", Node(""), { true })
+        val room = SNAPSHOT_IMPORT_BYTES - Json.encodeToString(AiSnapshot.serializer(), base).encodeToByteArray().size
+        val label = "\"".repeat(room / 2) + "x".repeat(room % 2)
+        val page = captureAiNodes("app.test", "app.test.Main", Node(label), { true }, { 0L })
+        val text = Json.encodeToString(AiSnapshot.serializer(), page)
+        assertEquals(SNAPSHOT_IMPORT_BYTES, text.encodeToByteArray().size)
+        val request = buildAiRuleRequest(AiProviderSettings("https://example.test", "test"), "", "关闭弹窗", AiSnapshot.parse(text), setOf(0))
+        assertTrue(request.byteSize > SNAPSHOT_IMPORT_BYTES)
+        val queue = AiRequestQueue(backgroundScope) { error("test must not send a request") }
+        try { queue.submit(request); assertEquals(request.byteSize, queue.inputBytes.value) } finally { queue.close() }
+        val local = captureAiNodes("app.test", "app.test.Main", Node(label + "x"), { true }, { 0L })
+        assertTrue(local.complete)
+        assertThrows(IllegalArgumentException::class.java) {
+            AiSnapshot.parse(Json.encodeToString(AiSnapshot.serializer(), local))
+        }
+    }
+
+    @Test fun directChildCapPreservesReportedCountAndContinuesNextBranch() {
+        for (count in listOf(512, 513)) {
+            val children = List(count) { Node("row") }
+            val panel = Node("panel", children)
+            val sibling = Node("sibling")
+            val page = captureAiNodes("app.test", null, Node("root", listOf(panel, sibling)), { true }, { 0L })
+            assertEquals(count == 512, page.complete)
+            assertEquals(515, page.nodes.size)
+            assertEquals(count, page.nodes[1].attr.getValue("childCount").jsonPrimitive.int)
+            assertEquals(511, page.nodes[513].attr.getValue("index").jsonPrimitive.int)
+            assertTrue(children.take(512).all { it.released == 1 })
+            assertTrue(children.drop(512).all { it.released == 0 })
+            assertEquals(1, sibling.released)
+        }
+    }
+
+    @Test fun manualBudgetClosesEveryOpenAncestorAndFlagsOnlyTruncation() {
+        fun read(count: Int): AiSnapshot {
+            val nodes = List(count) { Node("item") }
+            val panels = nodes.chunked(500).map { Node("panel", it) }
+            val root = Node("root", panels)
+            val result = captureAiNodes("app.test", null, root, { true }, { 0L })
+            assertEquals(5000, result.nodes.size)
+            assertEquals(1, root.released)
+            assertTrue(panels.all { it.released == 1 })
+            assertTrue(nodes.take(4989).all { it.released == 1 })
+            assertTrue(nodes.drop(4989).all { it.released == 0 })
+            return result
+        }
+        assertTrue(read(4989).complete)
+        assertFalse(read(4990).complete)
     }
 
     @Test fun captureKeepsOriginalIndicesAndReleasesEveryHandle() {
@@ -136,9 +225,9 @@ class AiCaptureConfirmationTest {
     @Test fun nodeBudgetTruncationIsVisibleAndAllAcquiredNodesAreReleased() {
         val children = List(650) { Node("$it") }
         val root = Node("root", children)
-        val result = captureAiNodes("app.test", null, root, { true })
-        assertEquals(600, result.nodes.size); assertFalse(result.complete)
-        assertEquals(599, children.sumOf { it.released })
+        val result = captureAiNodes("app.test", null, root, { true }, remainingNodes = 425)
+        assertEquals(425, result.nodes.size); assertFalse(result.complete)
+        assertEquals(424, children.sumOf { it.released })
         assertEquals(1, root.released)
     }
 

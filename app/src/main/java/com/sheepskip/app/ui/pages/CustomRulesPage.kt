@@ -52,17 +52,19 @@ internal fun RuleEditButton(description: String, onClick: () -> Unit) {
 
 // 只转换旧版自动生成的备注，不改用户填写的内容或磁盘上的规则。
 internal fun customRuleTitle(note: String): String {
-    val type = SkipType.entries.firstOrNull { note == "演示学习 · ${it.label} · 用户确认" }
-    return if (type == null) note else "${type.label} · 已确认"
+    val type = SkipType.entries.firstOrNull { note == "演示学习 · ${it.label} · 用户确认" ||
+        note == "${it.label} · 已确认" }
+    return if (type == null) note else "${type.label}·自建"
 }
 
 @Composable
 internal fun CustomRulesPage(settings: Settings, repo: RuleRepository, store: Store, isCurrent: Boolean, onBack: () -> Unit) {
     val c = ls
-    val user by AppState.userRules.collectAsState()
-    val learned by AppState.learnedRules.collectAsState()
-    val groups = remember(user, learned) { customByPackage(user, learned) }
-    val packages = remember(groups) { groups.keys.toList() }
+    val local by repo.localDocuments.collectAsState()
+    val models = local?.models.orEmpty()
+    val groups = remember(local) { customByPackage(models.filter { it.source == RuleSource.USER },
+        models.filter { it.source == RuleSource.LEARNED }) }
+    val packages = remember(local) { groups.keys.toList() }
     val dateFormat = remember { java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.CHINA) }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     val pkg = selected
@@ -80,8 +82,30 @@ internal fun CustomRulesPage(settings: Settings, repo: RuleRepository, store: St
             onBack={chainDocument=null},onSaved={chainDocument=null})
         return
     }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var switchRevision by remember { mutableIntStateOf(0) }
+    fun submit(operation: () -> Unit) {
+        if (saving) return
+        saving = true
+        notice = null
+        error = null
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { operation() }
+                pending = null
+            } catch (e: CancellationException) { throw e }
+            catch (e: GkdRuleDocument.CustomRuleConflict) {
+                pending = null
+                withContext(Dispatchers.IO) { repo.reloadLocal() }
+                notice = repo.localRulesError ?: e.message
+            } catch (e: Exception) {
+                val reason = e.message ?: "操作失败，请检查规则"
+                if (pending == null) notice = reason else error = reason
+            } finally { switchRevision++; saving = false }
+        }
+    }
     fun openChain(rule: Rule): Boolean {
-        val steps = GkdRuleDocument.visualChainSteps(rule, user + learned)
+        val steps = GkdRuleDocument.visualChainSteps(rule, models)
         if(steps.isEmpty()) return false
         chainDocument=GkdRuleDocument.fromModels(steps)
         return true
@@ -95,8 +119,10 @@ internal fun CustomRulesPage(settings: Settings, repo: RuleRepository, store: St
         LazyColumn(Modifier.fillMaxSize().navigationBarsPadding().imePadding(), state = scroll,
             verticalArrangement = Arrangement.spacedBy(LsSpace.rulesGap),
             contentPadding = PaddingValues(start = LsSpace.page, end = LsSpace.page, top = top + LsSpace.rulesGap, bottom = LsSpace.card)) {
+            notice?.let { message -> item { Text(message, color = c.textSecondary, fontSize = 13.sp) } }
             if (page == null) {
-                if (packages.isEmpty()) item { LSCard { Text("暂无自定义规则。可通过快照学习创建。", color = c.textSecondary) } }
+                if (local == null) item { LSCard { Text(repo.localRulesError ?: "正在读取本机规则…", color = c.textSecondary) } }
+                else if (packages.isEmpty()) item { LSCard { Text("暂无自定义规则。可通过快照学习创建。", color = c.textSecondary) } }
                 items(packages, key = { "app:$it" }) { id ->
                     LSCard {
                         SettingRow(title = label(id), subtitle = id.takeIf { it.isNotEmpty() && it != label(id) },
@@ -110,6 +136,9 @@ internal fun CustomRulesPage(settings: Settings, repo: RuleRepository, store: St
                 if (rows.isEmpty()) item { LSCard { Text("该应用已没有自定义规则", color = c.textSecondary) } }
                 items(rows, key = { "rule:${it.id}" }) { rule ->
                     LSCard {
+                        val revision = settings.revision.intValue
+                        val single = rule.pkg.isNotBlank() && !rule.groupName.startsWith("多步录制-")
+                        val checked = remember(revision, rule.pkg, rule.id) { !settings.isRuleDisabled(rule.pkg, rule.id) }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(customRuleTitle(rule.note.ifBlank { rule.groupName.ifBlank { "自定义规则" } }),
@@ -117,12 +146,27 @@ internal fun CustomRulesPage(settings: Settings, repo: RuleRepository, store: St
                                 Spacer(Modifier.height(4.dp))
                                 Text(rule.creationTime?.let { "创建于 ${dateFormat.format(java.util.Date(it))}" } ?: "创建时间未知",
                                     color = c.textTertiary, fontSize = 12.sp)
+                                if (rule.groupName.startsWith("多步录制-")) Text("多步组 · 第 ${(rule.nativeRuleIndex ?: 0)+1} 步",color=c.accentText,fontSize=11.sp)
                             }
-                            if(rule.groupName.startsWith("多步录制-")) Text("多步组 · 第 ${(rule.nativeRuleIndex ?: 0)+1} 步",color=c.accentText,fontSize=11.sp)
-                            RuleEditButton("编辑规则") { if(!openChain(rule)) { deleting = false; error = null; pending = rule } }
-                            Icon(Icons.Outlined.Delete, "删除规则", Modifier.size(44.dp).clickable {
+                            if (single) key(switchRevision) {
+                                LSSwitch(checked = checked, interactive = !saving, onCheckedChange = { on ->
+                                    submit {
+                                        store.setCustomRuleEnabled(rule, on)
+                                        AutomationRuntime.reloadCurrentRules()
+                                    }
+                                })
+                            }
+                            RuleEditButton("编辑规则") { if (!saving && !openChain(rule)) { deleting = false; error = null; pending = rule } }
+                            Icon(Icons.Outlined.Delete, "删除规则", Modifier.size(44.dp).clickable(enabled = !saving) {
                                 if(!openChain(rule)) { deleting = true; error = null; pending = rule }
                             }.padding(11.dp), tint = c.textTertiary)
+                        }
+                        if (single && checked && !settings.isRuleGroupEnabled(rule.pkg,rule)) {
+                            Text(when {
+                                settings.isWhitelisted(rule.pkg) -> "白名单中，规则暂不执行"
+                                !settings.isAppEnabled(rule.pkg) -> "应用已关闭，规则暂不执行"
+                                else -> "类别或分组已关闭，规则暂不执行"
+                            }, color = c.textSecondary, fontSize = 12.sp)
                         }
                     }
                 }
@@ -131,11 +175,11 @@ internal fun CustomRulesPage(settings: Settings, repo: RuleRepository, store: St
         }
     }
     val original = pending ?: return
-    val initial = remember(original) { original.nativeRuleJson?.let {
+    val initial = remember(original.id, original.nativeRuleJson, original.nativeGroupJson) { original.nativeRuleJson?.let {
         val fields = GkdRuleDocument.customEdit(original)
         fields.copy(note = customRuleTitle(fields.note))
     } }
-    var edit by remember(original) { mutableStateOf(initial) }
+    var edit by remember(initial) { mutableStateOf(initial) }
     fun close() { if (!saving) pending = null }
     LsAlertDialog(onDismissRequest = ::close, onDismissClick = ::close,
         title = { Text(if (deleting) "删除规则" else "编辑规则", color = c.textHeading) },
@@ -151,24 +195,14 @@ internal fun CustomRulesPage(settings: Settings, repo: RuleRepository, store: St
         confirmButton = { Text(if (saving) "处理中…" else if (deleting) "删除" else "保存") },
         onConfirm = {
             if (saving || initial == null) return@LsAlertDialog
-            saving = true
-            val requested = if (deleting) null else edit
-            scope.launch {
-                try {
-                    withContext(Dispatchers.IO) {
-                        store.changeCustomRule(original, requested)
-                        repo.reloadLocal()
-                        repo.localRulesError?.let { error("已写入，但重新加载失败：$it") }
-                        val learnedNow = repo.localLearned()
-                        val userNow = repo.localUser()
-                        AppState.learnedRules.value = learnedNow
-                        AppState.userRules.value = userNow
-                        AutomationRuntime.reloadCurrentRules()
-                    }
-                    pending = null
-                } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { error = e.message ?: "操作失败，请检查规则" }
-                finally { saving = false }
+            val requested = if (deleting) null else edit ?: return@LsAlertDialog
+            submit {
+                store.changeCustomRule(original, requested)
+                repo.reloadLocal()
+                repo.localRulesError?.let { error("已写入，但重新加载失败：$it") }
+                AppState.learnedRules.value = repo.localLearned()
+                AppState.userRules.value = repo.localUser()
+                AutomationRuntime.reloadCurrentRules()
             }
         })
 }

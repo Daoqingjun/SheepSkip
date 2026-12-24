@@ -24,7 +24,7 @@ class EngineSchedulingIntegrationTest {
     }
 
     @Test fun sameWindowEmptyResultIsReusedOnlyForUnchangedRuleSources() {
-        val content = source.substringAfter("fun onContentChanged(").substringBefore("private fun isMuted(")
+        val content = source.substringAfter("fun onContentChanged(").substringBefore("private enum class FocusedWindow")
         assertTrue(content.indexOf("windowId == confirmedContentWindowId") in 0 until content.indexOf("lastAnyEventAt = now"))
         assertTrue(content.contains("pkg == currentPkg && pkg == sessionPkg && pkg == lastForegroundPkg"))
         assertTrue(content.contains("emptyContentRevision == settings.revision.intValue"))
@@ -72,7 +72,7 @@ class EngineSchedulingIntegrationTest {
     }
 
     @Test fun deferredScanUsesOneSlotAndExistingSafetyGatesBeforeAnyWindowRead() {
-        val body = source.substringAfter("private fun scheduleDeferred(").substringBefore("private fun isMuted(")
+        val body = source.substringAfter("private fun scheduleDeferred(").substringBefore("private enum class FocusedWindow")
             .substringBefore("fun onContentChanged(")
         assertTrue(body.contains("if (deferredScan.scheduled || now - lastDeferredAt < DEFER_GAP_MS || !screenWorkAllowed()"))
         assertTrue(body.contains("lastUserInputAt + INPUT_QUIET_MS + 120L"))
@@ -232,9 +232,9 @@ class EngineSchedulingIntegrationTest {
         assertTrue(source.contains("if (isSystemApp(pkg) && !hasApplicableGlobalSplash(pkg))"))
         val windows = source.substringAfter("if (focus == FocusedWindow.APPLICATION").substringBefore("startSession(pkg)")
         assertTrue(windows.contains("(isSystemApp(pkg) && !hasApplicableGlobalSplash(pkg))"))
-        assertTrue(windows.contains("isLauncher(pkg) || isMuted(pkg) || settings.isWhitelisted(pkg)"))
+        assertTrue(windows.contains("isLauncher(pkg) || settings.isWhitelisted(pkg)"))
         val run = source.substringAfter("val pkg = rootSnap.pkg").substringBefore("currentPkg = pkg")
-        assertTrue(run.contains("if (pkg in NEVER_SCAN)"))
+        assertFalse(run.contains("NEVER_SCAN"))
         assertTrue(run.contains("isInputMethodWindow(rootSnap.windows, root.windowId)"))
         assertTrue(run.contains("if (!financialWindowAllowsScan(pkg, root.windowId)) return"))
         assertTrue(run.contains("if (!appEnabled)"))
@@ -465,7 +465,7 @@ class EngineSchedulingIntegrationTest {
         val row = detail.substring(rowStart, typeStart)
         assertTrue(row.contains("\"开屏广告-全局\""))
         assertTrue(row.contains("\"不在通用规则范围\""))
-        assertTrue(row.contains("hasGlobalSplash && !muted && !whitelisted"))
+        assertTrue(row.contains("hasGlobalSplash && !whitelisted"))
         assertFalse(row.contains("&& enabled"))
         assertTrue(row.contains("settings.isGlobalSplashEnabled(pkg) &&"))
         assertTrue(row.contains("globalSplashRules.any { settings.isRuleGroupEnabled(pkg, it) }"))
@@ -511,17 +511,43 @@ class EngineSchedulingIntegrationTest {
         assertTrue(hits.contains("hitStatsByGroup(pkg, allHits, repo.gkdByApp[pkg].orEmpty())"))
         assertFalse(hits.contains("globalSplashRules"))
         assertTrue(detail.contains("repo.typesFor("))
-        assertTrue(detail.contains("val count = maxOf(types[t.key] ?: 0, tGroups.sumOf { it.third.size } + tCustom.size)"))
+        assertTrue(detail.contains("val totalCount = maxOf(types[t.key] ?: 0, tGroups.sumOf { it.third.size } + tCustom.size)"))
+    }
+
+    @Test fun fixedPackageExclusionsDoNotBlockDedicatedRulesOrTheirControls() {
+        for (path in listOf("engine/RuleEngine.kt", "data/Settings.kt", "ui/pages/AppsPage.kt", "ui/pages/AppDetailPage.kt")) {
+            val text = File("src/main/java/com/sheepskip/app/$path").readText()
+            assertFalse(path, text.contains("NEVER_SCAN"))
+            if (path.contains("AppDetail")) assertFalse(text.contains("硬性排除扫描"))
+        }
+        for (pkg in listOf("com.oplus.safecenter", "com.coloros.securityguard", "com.android.permissioncontroller")) {
+            assertTrue("自动广告固化保护保留: $pkg", RuleEngine.isNoRuleTarget(pkg))
+        }
+        assertTrue(source.contains("isLauncher(pkg) || settings.isWhitelisted(pkg)"))
+        assertTrue(source.contains("isSystemUiOverlay(pkg) || isInputMethodWindow(rootSnap.windows, root.windowId)"))
+    }
+
+    @Test fun oplusInstallerAllowsDedicatedRulesButStillRejectsAutomaticAdLearning() {
+        val pkg = "com.oplus.appdetail"
+        assertTrue(RuleEngine.isNoRuleTarget(pkg))
+        assertFalse(source.contains("NEVER_SCAN"))
+        val loader = File("src/main/java/com/sheepskip/app/engine/GkdNativeLoader.kt").readText()
+        assertTrue(loader.contains("byApp[app.id] = rules"))
+        val detail = File("src/main/java/com/sheepskip/app/ui/pages/AppDetailPage.kt").readText()
+        assertFalse(detail.contains("NEVER_SCAN"))
+        assertTrue(detail.contains("val usable = hasContent && !whitelisted"))
     }
 
     @Test fun appDetailSystemWhitelistUsesRepositoryDefaultsAndRemainsUserRemovable() {
         val detail = File("src/main/java/com/sheepskip/app/ui/pages/AppDetailPage.kt").readText()
         assertTrue(detail.contains("val whitelisted = settings.isWhitelisted(pkg)"))
-        assertTrue(detail.contains("val defaultSystemWhitelist = !muted && repo.isDefaultWhitelistedSystemApp(pkg)"))
+        assertTrue(detail.contains("val defaultSystemWhitelist = repo.isDefaultWhitelistedSystemApp(pkg)"))
         assertTrue(detail.contains("defaultSystemWhitelist && whitelisted ->"))
-        assertTrue(detail.contains("系统应用默认免扫描，不执行规则、不学习。关闭此开关可移出白名单。"))
-        assertTrue(detail.contains("已移出系统默认白名单，可按需启用现有规则"))
+        assertTrue(detail.contains("系统应用默认加入白名单，不扫描界面、不执行规则、不学习；带有专属规则的应用例外。关闭此开关可移出白名单。"))
+        assertTrue(detail.contains("已移出系统应用默认白名单，可按需启用现有规则"))
         assertTrue(detail.contains("LSSwitch(checked = whitelisted) { settings.setWhitelisted(pkg, it) }"))
+        assertTrue(detail.contains("系统应用默认加入白名单，带有专属规则的应用例外。"))
+        assertTrue(detail.contains("仅用于快捷创建简易规则，如果无法满足需求，请至规则》自定义规则》快照学习。"))
         assertFalse(detail.contains("微信、相机、相册这类没有广告可跳"))
         assertFalse(detail.contains("总开关关着时不允许单独操作"))
     }

@@ -76,8 +76,8 @@ class GkdNativeLoaderTest {
         assertEquals(667L, loaded.subscriptionId)
         assertEquals(667, loaded.version)
         assertEquals(1026, loaded.appCount)
-        assertEquals(4171, loaded.ruleCount)
-        assertEquals(4089, loaded.logicalCount())
+        assertEquals(4170, loaded.ruleCount)
+        assertEquals(4088, loaded.logicalCount())
         assertFalse(SubscriptionClient.canOverrideBundled(SubscriptionClient.Identity(667, 662),
             SubscriptionClient.Identity(loaded.subscriptionId, loaded.version)))
         val all = loaded.byApp.values.flatten() + loaded.global
@@ -99,10 +99,12 @@ class GkdNativeLoaderTest {
         )
         val ids = all.mapTo(mutableSetOf()) { it.id }
         assertTrue(ids.containsAll(newIds))
-        val baseIds = (ids - newIds).sorted().joinToString("\n")
+        val retiredId = "gkd:com.phoenix.read:1:1:0"
+        assertFalse(retiredId in ids)
+        val baseIds = ((ids - newIds) + retiredId).sorted().joinToString("\n")
         val digest = MessageDigest.getInstance("SHA-256").digest(baseIds.toByteArray(Charsets.UTF_8))
             .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-        // v667 新增五条；其他稳定 ID 不变，包含上游未下发的两个 1001 补充组。
+        // 将明确退役的一条加回后，仍须命中原v667稳定ID集合；其余ID不能漂移。
         assertEquals("9909b20ed102a61f05af23c3325a79e5b0f93b8458a35c876d2ecfca83077144", digest)
         assertTrue("gkd:com.tencent.androidqqmail:-1:0:0" in ids)
         assertTrue("gkd:com.sina.weibo:33:0:0" in ids)

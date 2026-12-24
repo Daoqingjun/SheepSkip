@@ -39,16 +39,21 @@ class BootJobService : JobService() {
         }
 
         fun schedule(context: Context) = scheduleJob(context, PERSISTED_ID, 15_000L, 120_000L, true)
-        fun scheduleRetry(context: Context) = scheduleJob(context, RETRY_ID, 8_000L, 30_000L, false)
+        fun scheduleRetry(context: Context) = scheduleJob(context, RETRY_ID, 10_000L, 30_000L, false)
 
         private fun scheduleJob(context: Context, id: Int, latency: Long, deadline: Long, persisted: Boolean) {
             runCatching {
                 val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
-                if (!A11yRestore.shouldRun(context)) return
+                if (!A11yRestore.mayScheduleRecovery(context)) return
                 if (scheduler.getPendingJob(id) != null) return
                 val job = JobInfo.Builder(id, ComponentName(context, BootJobService::class.java))
                     .setPersisted(persisted).setMinimumLatency(latency).setOverrideDeadline(deadline).build()
-                scheduler.schedule(job)
+                val result = scheduler.schedule(job)
+                KeepAliveDiagnostics.record(context, "recovery_job_scheduled", "id=$id",
+                    if (result == JobScheduler.RESULT_SUCCESS) "accepted" else "rejected")
+            }.onFailure {
+                KeepAliveDiagnostics.record(context, "recovery_job_scheduled", "id=$id",
+                    "failed:${it.javaClass.simpleName}")
             }
         }
     }

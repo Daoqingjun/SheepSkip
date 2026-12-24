@@ -27,6 +27,8 @@ object RootShell {
     @Volatile
     private var usable = false
 
+    @Volatile private var probeAttempted = false
+
     /** 探测成功的那个 su 路径，后续复用 */
     @Volatile
     private var WORKING_SU: String? = null
@@ -37,11 +39,32 @@ object RootShell {
         "/sbin/su", "/debug_ramdisk/su", "/data/adb/ksu/bin/su"
     )
 
-    /** 有没有可用的 root（会缓存结果，第一次调用可能弹授权框） */
-    fun available(): Boolean {
+    /**
+     * 是否已有已授权 Root；自动准备路径仅读缓存，不弹新的 su 授权框。
+     * 只有工具页启动 Root 可明确询问用户，之后的恢复事件复用该授权状态。
+     */
+    @Synchronized
+    fun rememberAuthorized() {
+        if (!probed) {
+            WORKING_SU = "su"
+            usable = true
+            probed = true
+        }
+    }
+
+    fun alreadyAuthorized(): Boolean = probed && usable
+
+    /** 有没有可用的 root；首次显式工具操作可弹授权框。 */
+    fun available(): Boolean = probe(allowPrompt = true)
+
+    /** 只允许显式 Root 服务入口调用探测；生命周期自动路径只读 alreadyAuthorized。 */
+    fun probe(allowPrompt: Boolean): Boolean {
+        if (!allowPrompt && !alreadyAuthorized()) return false
         if (probed) return usable
         synchronized(this) {
+            if (!allowPrompt && !alreadyAuthorized()) return false
             if (probed) return usable
+            if (allowPrompt) probeAttempted = true
             /*
              * 逐个试 su 的位置。
              *

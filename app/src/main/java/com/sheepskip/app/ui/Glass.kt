@@ -108,6 +108,9 @@ fun hazeStateOrNull(): HazeState? = LocalHazeState.current
  */
 val LocalBlurEnabled = androidx.compose.runtime.staticCompositionLocalOf { false }
 
+internal fun Modifier.compatHazeSource(state: HazeState): Modifier =
+    if (UiCompatibility.blurEnabled(android.os.Build.VERSION.SDK_INT, true)) hazeSource(state) else this
+
 /** 不模糊时的玻璃近似填充（比正常玻璃更实一点，切换时几乎无感） */
 @Composable
 fun glassFallback(): Color {
@@ -155,7 +158,7 @@ fun LSGradientBackdrop(
     Box(
         modifier
             .fillMaxSize()
-            .hazeSource(hazeState)
+            .compatHazeSource(hazeState)
             .clip(androidx.compose.ui.graphics.RectangleShape)
             .drawWithCache {
                 val w = size.width
@@ -214,13 +217,13 @@ fun LSGlassCard(
      * 每个 LSGlassCard 一个 LifecycleEventObserver → 切前后台全卡翻转
      * modifier → RenderEffect 全量重建 → 黑屏。模糊不随生命周期切换。
      */
-    val blurEnabled = LocalBlurEnabled.current
-    val style = remember(blurRadius) {
+    val blurEnabled = UiCompatibility.blurEnabled(android.os.Build.VERSION.SDK_INT, LocalBlurEnabled.current)
+    val style = if (blurEnabled) remember(blurRadius) {
         HazeBlurStyle {
             blurRadius(blurRadius)
             noiseFactor(0f)
         }
-    }
+    } else null
     val shape = RoundedCornerShape(radius)
     Column(
         modifier = modifier
@@ -246,7 +249,7 @@ fun LSGlassCard(
                 if (blurEnabled) {
                     Modifier.hazeBlur(
                         input = HazeInput.Sources(hazeState),
-                        style = style
+                        style = checkNotNull(style)
                     )
                 } else Modifier
             )
@@ -276,6 +279,10 @@ fun LSGlassPanel(
 ) {
     val c = ls
     val shape = RoundedCornerShape(radius)
+    if (!UiCompatibility.glassEnabled(android.os.Build.VERSION.SDK_INT, LocalBlurEnabled.current)) {
+        Box(modifier.clip(shape).background(tint ?: glassFallback(), shape).lsEdge(shape), content = content)
+        return
+    }
     val style = remember(c.glassFill, radius) {
         GlassStyle.regular.then {
             tint(tint ?: c.glassFill)

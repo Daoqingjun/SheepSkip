@@ -13,9 +13,13 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -86,7 +90,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.layout.height
 import androidx.compose.ui.graphics.Color
-import dev.chrisbanes.haze.hazeSource
+import com.sheepskip.app.ui.compatHazeSource
+import com.sheepskip.app.ui.UiCompatibility
 import androidx.compose.foundation.rememberScrollState
 import com.sheepskip.app.ui.CollapsingTitle
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -95,19 +100,19 @@ private val keepAliveDispatcher = Dispatchers.IO.limitedParallelism(1)
 
 class MainActivity : ComponentActivity() {
     private var foregroundUpdateJob: kotlinx.coroutines.Job? = null
-    private fun syncKeepAlive() {
+    private fun syncKeepAlive(retryFailed: Boolean = false) {
         val context = applicationContext
         // Re-read the preference on the serial worker so an older resume cannot win over a toggle.
         lifecycleScope.launch(keepAliveDispatcher) {
             val enabled = context.getSharedPreferences("sheepskip_settings", MODE_PRIVATE)
                 .getBoolean("foreground_service", false)
-            KeepAliveService.sync(context, enabled)
+            KeepAliveService.sync(context, enabled, retryFailed = retryFailed && enabled)
         }
     }
 
     private fun setKeepAliveEnabled(settings: Settings, enabled: Boolean) {
         settings.foregroundService = enabled
-        syncKeepAlive()
+        syncKeepAlive(retryFailed = enabled)
         if (enabled && android.os.Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -393,6 +398,7 @@ private fun MainScreenContent(
      * 单独注册一份：内容 → contentHaze，只有顶部玻璃条读它。
      */
     val contentHaze = rememberHazeState()
+    val scrollScope = rememberCoroutineScope()
     // 与页面共用真实滚动状态，切回标签、返回二级页或程序定位时不丢失玻璃进度。
     val homeScroll = rememberScrollState()
     val settingsScroll = rememberScrollState()
@@ -435,7 +441,7 @@ private fun MainScreenContent(
      * 全部玻璃组件实时切换（无需重启）。
      */
     settings.revision.intValue
-    val blurOn = settings.glassBlur
+    val blurOn = UiCompatibility.blurEnabled(android.os.Build.VERSION.SDK_INT, settings.glassBlur)
 
     var tab by rememberSaveable { mutableStateOf(0) }
     var showCustom by rememberSaveable { mutableStateOf(false) }
@@ -457,6 +463,7 @@ private fun MainScreenContent(
     var showReleaseNotes by rememberSaveable { mutableStateOf(false) }
     var detailApp by remember { mutableStateOf<AppEntry?>(null) }
     var addRulePkg by remember { mutableStateOf<String?>(null) }
+    var addRulePrefill by remember { mutableStateOf<Pair<String, String>?>(null) }
     val reviewLearning = LearningControlOverlay.reviewBatch
     val openSnapshot by com.sheepskip.app.engine.LearningSnapshotStore.openSnapshot.collectAsState()
     LaunchedEffect(reviewLearning, openSnapshot) {
@@ -626,6 +633,7 @@ private fun MainScreenContent(
      * 胶囊能透出背景的光斑，层次比实色胶囊好得多。
      */
     val navDensity = LocalDensity.current
+    val statusHeightPx = WindowInsets.statusBars.getTop(navDensity)
     var navHeightPx by remember { mutableIntStateOf(0) }
     val navHeight = if (navHeightPx == 0) 96.dp else with(navDensity) { navHeightPx.toDp() }
     androidx.compose.runtime.CompositionLocalProvider(
@@ -636,6 +644,22 @@ private fun MainScreenContent(
         Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            .pointerInput(tab, detailApp, showLearning, showCustom, showSources, showSplashLabels, showReleaseNotes, showAiAssistant, showCompanionScope, showScopedService, showDiagnostics, showHomeFaq, statementKind) {
+                detectTapGestures(onDoubleTap = { offset ->
+                    if (offset.y <= statusHeightPx + 4.dp.toPx()) {
+                        scrollScope.launch {
+                            when {
+                                detailApp != null -> Unit
+                                tab == 0 -> homeScroll.animateScrollTo(0)
+                                tab == 2 -> rulesList.animateScrollToItem(0)
+                                tab == 3 -> recordsList.animateScrollToItem(0)
+                                tab == 4 -> settingsScroll.animateScrollTo(0)
+                                tab == 1 -> appsListState.animateScrollToItem(0)
+                            }
+                        }
+                    }
+                })
+            }
     ) {
         /*
          * 背景层：渐变 + 光斑，并标记为 hazeSource。
@@ -654,7 +678,7 @@ private fun MainScreenContent(
              */
             Modifier
                 .fillMaxSize()
-                .then(if (appsTab) Modifier else Modifier.hazeSource(contentHaze))
+                .then(if (appsTab) Modifier else Modifier.compatHazeSource(contentHaze))
                 .background(MaterialTheme.colorScheme.background),
             contentAlignment = Alignment.TopCenter
         ) {
@@ -675,15 +699,15 @@ private fun MainScreenContent(
             ) { (detail, splashLabels, extraPage, savedAt, manualPkg) ->
                 if (manualPkg != null) {
                     com.sheepskip.app.ui.pages.AddRulePage(manualPkg, detail?.name ?: manualPkg, settings, store, repo,
-                        isCurrent = addRulePkg == manualPkg, onBack = { addRulePkg = null })
+                        isCurrent = addRulePkg == manualPkg, prefill = addRulePrefill,
+                        onBack = { addRulePkg = null; addRulePrefill = null })
                 } else if (detail != null) {
                     AppDetailPage(
                         pkg = detail.pkg,
                         appName = detail.name,
                         settings = settings,
                         repo = repo,
-                        onBack = { detailApp = null },
-                        onAddRule = { addRulePkg = it }
+                        onBack = { detailApp = null }
                     )
                 } else if (extraPage == 13) {
                     if (savedAt != null) com.sheepskip.app.ui.pages.SnapshotLearningPage(

@@ -1430,33 +1430,14 @@ class RuleEngine(
         fun isNoRuleTarget(pkg: String?): Boolean {
             val p = pkg ?: return true
             if (p.isEmpty() || p == "android") return true
-            if (p in NEVER_SCAN) return true
             return p.startsWith("com.android.systemui") || p.contains("systemui") ||
                 p.contains("screenshot") || p.contains("screenrecord") ||
                 // 系统安全组件曾经被当成开屏固化过坐标规则, 在系统弹层上乱点
                 p == "com.oplus.safecenter" || p == "com.coloros.securityguard" ||
-                p == "com.android.permissioncontroller"
+                p == "com.android.permissioncontroller" ||
+                // 一加 / OPPO / 真我安装器允许专属流程规则，但不能再固化为开屏广告规则。
+                p == "com.oplus.appdetail"
         }
-
-        /**
-         * 明确**整包排除、完全不扫描**的系统组件。
-         *
-         * 只留系统组件 —— 它们不会出现在应用列表里, 用户也没法对它们做判断。
-         * 微信、相机、相册这类**用户可见**的应用改走「应用白名单」(`Settings.whitelist`):
-         * 默认同样完全不碰, 但用户能在列表和详情页里看见、并且随时改。
-         *
-         * 系统安全组件: `com.oplus.safecenter` / `com.coloros.securityguard` 会以
-         * "前台应用"的姿态弹一个提示层, 把真正的应用顶掉 —— 它们没有广告可跳,
-         * 却会被当成新会话扫一遍。实测一次启动里有一半的扫描是扫它们。
-         */
-        val NEVER_SCAN = setOf(
-            "com.oplus.safecenter",
-            "com.coloros.securityguard",
-            "com.android.permissioncontroller",
-            // 系统「应用详情 / 安装器」页: 上面全是开关和「继续安装」, 没有任何广告。
-            // 之前把它当成开屏, 学过一条 [vid="coui_switch"], 还固化成了坐标规则。
-            "com.oplus.appdetail"
-        )
 
         /** 只有扫描窗口内的「开屏」动作才值得弹提示 (窗口时长见 scanWindowMs) */
 
@@ -1753,7 +1734,7 @@ class RuleEngine(
         val pkg = topAppWindowPkg() ?: return
         // A screen switch can arrive while the window IPC is blocked.
         if (!screenTransitions.isCurrent(revision) || !screenWorkAllowed()) return
-        if (pkg == service.packageName || isMuted(pkg) || isLauncher(pkg) || isSystemUiPkg(pkg)) return
+        if (pkg == service.packageName || isLauncher(pkg) || isSystemUiPkg(pkg)) return
         currentPkg = pkg
         if (sessionPkg != pkg || sessionStart == 0L) startSession(pkg)
         requestScan(true, null, true)
@@ -1910,22 +1891,6 @@ class RuleEngine(
         // Activity 变化 → 重置 activity 作用域的配额（在覆盖 currentActivity 之前判）
         if (!activity.isNullOrEmpty() && activity != currentActivity) {
             resetActivityScopedRules(p, activity)
-        }
-        /*
-         * 微信这类「整包排除」的应用: 连会话都不开。
-         * 只记下当前窗口, 让后面的判断知道前台是谁, 然后立刻返回。
-         */
-        if (p in NEVER_SCAN) {
-            if (sessionPkg != p) {
-                sessionPkg = p
-                setLastForeground(p)
-                sessionStart = 0L
-                idleSince = 0L
-                RunLog.i("MUTE pkg=$p 已整包排除扫描")
-            }
-            currentPkg = p
-            setCurrentActivity(activity, p)
-            return
         }
         if (!screenWorkAllowed()) {
             requestScreenReconcile("window-paused")
@@ -2719,7 +2684,6 @@ class RuleEngine(
             noteHold(now, "系统界面覆盖")
             return
         }
-        if (isMuted(currentPkg)) return
         // 这个应用已经没有可执行的类型, 且过了启动期: 连界面树都不抓
         // 阅读页规则的应用除外: 它的规则就是要等到「很久以后翻到广告」才用得上
         if (!hasNativeRules(currentPkg) && isIdle(now, currentPkg) && !grant) return
@@ -2745,8 +2709,6 @@ class RuleEngine(
         if (!hasNativeRules(currentPkg) && now - lastRunAt < currentInterval(now)) return
         run(force = false, splashEventPkg = pkg)
     }
-
-    private fun isMuted(pkg: String?): Boolean = pkg != null && pkg in NEVER_SCAN
 
     private enum class FocusedWindow { APPLICATION, INPUT_METHOD }
 
@@ -2779,7 +2741,7 @@ class RuleEngine(
             !isSystemUiOverlay(pkg) && (isLauncher(pkg) || !isSystemWindow(pkg))) confirmFocusedApp(pkg, windowId) else null
         if (focus == FocusedWindow.INPUT_METHOD) return
         if (focus == FocusedWindow.APPLICATION && pkg != null) {
-            if (isLauncher(pkg) || isMuted(pkg) || settings.isWhitelisted(pkg) ||
+            if (isLauncher(pkg) || settings.isWhitelisted(pkg) ||
                 (isSystemApp(pkg) && !hasApplicableGlobalSplash(pkg)) || pkg == service.packageName) {
                 deferredScan.clear()
                 lastForegroundPkg = null
@@ -2883,12 +2845,10 @@ class RuleEngine(
          */
         if (sessionStart == 0L) {
             val top = topAppWindowPkg() ?: return
-            if (isMuted(top)) return
             startSession(top)
             run(force = false, splashEventPkg = top)
             return
         }
-        if (isMuted(currentPkg)) return
         /*
          * 开屏已经跳掉了, 这条会话的活干完了。
          *
@@ -3245,7 +3205,7 @@ class RuleEngine(
          */
         if (!settings.isBrandAdapt(pkg)) return
         // 系统界面 / 截屏浮窗: 不给它们固化规则 (见 isNoRuleTarget)
-        if (isNoRuleTarget(pkg) || isLauncher(pkg) || pkg in NEVER_SCAN) return
+        if (isNoRuleTarget(pkg) || isLauncher(pkg)) return
         // 白名单应用: 引擎根本没在它上面跑, 也就不该为它留下一条规则
         if (settings.isWhitelisted(pkg)) return
         /*
@@ -3616,7 +3576,7 @@ class RuleEngine(
             when (learning.rejection) {
                 "focus_unconfirmed" -> "目标窗口未获得焦点，请收起通知栏后再点快照"
                 "window_changed", "previous_window_mismatch" -> "窗口已切换，请等当前页面稳定后再点快照"
-                "activity_namespace" -> "页面受保护或无法确认归属，未采集"
+                "activity_namespace" -> "无法确认页面身份，未采集"
                 "previous_window_expired" -> "页面信息已过期，未采集"
                 else -> "系统未提供可确认的页面信息，未采集"
             }
@@ -4061,10 +4021,6 @@ class RuleEngine(
                 landingBackAt = System.currentTimeMillis()
                 RunLog.i("LANDING auto-back pkg=$pkg act=$actNow")
                 if (screenActionCurrent()) service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-                return
-            }
-            if (pkg in NEVER_SCAN) {
-                if (debugDump) RunLog.i("RUN bail: muted $pkg")
                 return
             }
             /*

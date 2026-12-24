@@ -33,7 +33,13 @@ object Device {
         val w = metrics.widthPixels
         val h = metrics.heightPixels
         val refresh = try {
-            (context.display?.refreshRate ?: 60f).roundToInt()
+            val rate = if (Build.VERSION.SDK_INT >= 30) context.display?.refreshRate
+            else {
+                @Suppress("DEPRECATION")
+                val display = context.getSystemService(android.view.WindowManager::class.java)?.defaultDisplay
+                display?.refreshRate
+            }
+            (rate ?: 60f).roundToInt()
         } catch (_: Throwable) {
             60
         }

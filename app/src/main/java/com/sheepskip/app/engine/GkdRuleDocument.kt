@@ -291,17 +291,37 @@ internal object GkdRuleDocument {
         }
     }
 
+    /** 快捷弹窗只生成本应用的一条原生规则；target 是弹窗文案/控件 ID，back=true 时命中后执行系统返回。 */
+    fun quickPopupRule(pkg: String, appName: String, title: String, target: String, at: Long, back: Boolean = false): Rule {
+        require(pkg.isNotBlank() && at > 0) { "应用信息无效，请重新打开页面" }
+        val input = target.trim()
+        require(input.isNotEmpty() && !input.contains('\n') && !input.contains('\r')) { "请输入单行弹窗文案或控件选择器" }
+        val selector = when {
+            input.startsWith("[") || input.startsWith("@") -> input
+            input.contains(":id/") -> manualSelector("", input, "", "")
+            else -> manualSelector(input, "", "", "")
+        }
+        val note = title.trim().ifBlank { "快捷弹窗 · $input" }
+        return load(fromModels(listOf(Rule(
+            id = "user:$pkg:$at", source = RuleSource.USER, category = RuleCategory.POPUP,
+            pkg = pkg, matchSelector = selector, skipType = SkipType.FULL_AD.key,
+            groupName = "全屏广告-快捷弹窗-$at", appName = appName, note = note,
+            actionKind = if (back) ActionKind.BACK else ActionKind.CLICK,
+            actionMax = 1, actionCdS = 1, resetMatch = "match", createdAt = at
+        )))).models.single()
+    }
+
     fun newManualRule(pkg: String, appName: String, at: Long): Rule = load(fromModels(listOf(Rule(
         id = "user:$pkg:$at", source = RuleSource.USER, category = RuleCategory.SPLASH,
         pkg = pkg, matchSelector = "[vid=\"__draft__\"]", skipType = SkipType.SPLASH.key,
-        appName = appName, note = "${SkipType.SPLASH.label} · 已确认", createdAt = at
+        appName = appName, note = "${SkipType.SPLASH.label}·自建", createdAt = at
     )))).models.single()
 
     fun changeType(edit: CustomEdit, originalType: String, type: SkipType): CustomEdit {
         val previous = SkipType.of(edit.skipType ?: originalType)
-        val automatic = previous != null && (edit.note == "${previous.label} · 已确认" ||
-            edit.note == "演示学习 · ${previous.label} · 用户确认") || edit.note.isBlank()
-        val note = if (automatic) "${type.label} · 已确认" else edit.note
+        val automatic = previous != null && automaticNote(edit.note, previous) || edit.note.isBlank()
+        val suffix = Regex("自建([0-9]+)$").find(edit.note)?.groupValues?.get(1).orEmpty()
+        val note = if (automatic) "${type.label}·自建$suffix" else edit.note
         return edit.copy(skipType = type.key, note = note)
     }
 
@@ -374,12 +394,20 @@ internal object GkdRuleDocument {
         put("duration", duration)
     }
 
-    fun changeCustom(root: JsonObject, original: Rule, edit: CustomEdit?): JsonObject {
+    class CustomRuleConflict : IllegalArgumentException("规则已变化，已刷新列表，请核对后重新操作")
+
+    internal fun currentCustom(models: List<Rule>, original: Rule): Rule {
         require(original.source == RuleSource.USER || original.source == RuleSource.LEARNED)
+        val current = models.firstOrNull { it.pkg == original.pkg && it.id == original.id && it.source == original.source }
+        fun sameJson(a: String?, b: String?) = a != null && b != null && (a == b || parse(a) == parse(b))
+        if (current == null || !sameJson(current.nativeRuleJson, original.nativeRuleJson) ||
+            !sameJson(current.nativeGroupJson, original.nativeGroupJson)) throw CustomRuleConflict()
+        return current
+    }
+
+    fun changeCustom(root: JsonObject, original: Rule, edit: CustomEdit?): JsonObject {
+        val current = currentCustom(load(root).models, original)
         fun same(r: Rule) = r.pkg == original.pkg && r.id == original.id && r.source == original.source
-        val current = load(root).models.firstOrNull(::same)
-        require(current != null && current.nativeRuleJson == original.nativeRuleJson &&
-            current.nativeGroupJson == original.nativeGroupJson) { "规则已发生变化，请重新打开后操作" }
         if (edit == null) return replace(root, emptyList(), ::same)
         val before = customEdit(current)
         if (current.learnedRegion) {
@@ -471,6 +499,105 @@ internal object GkdRuleDocument {
                 else -> ActionKind.CLICK
             })
         return replace(root, listOf(updated), ::same)
+    }
+
+    enum class SnapshotSaveMode { CHECK, REPLACE, KEEP_BOTH }
+    class SnapshotDuplicates(val rules: List<Rule>) : IllegalArgumentException("检测到重复规则，是否覆盖？")
+    data class SnapshotSave(val document: JsonObject, val rule: Rule)
+
+    /** Exact semantic scope, not a guessed ID substring. Delays, notes and timestamps are editable. */
+    internal fun snapshotKey(rule: Rule): String? {
+        if (rule.source != RuleSource.LEARNED || ":snapshot:" !in rule.id ||
+            rule.groupName.startsWith("多步录制-")) return null
+        val raw = if (rule.nativeRuleJson != null) parse(rule.nativeRuleJson)
+            else parse(load(fromModels(listOf(rule))).models.single().nativeRuleJson!!)
+        val group = rule.nativeGroupJson?.let(::parse).orEmpty()
+        fun canonical(value: JsonElement): JsonElement = when (value) {
+            is JsonObject -> JsonObject(value.toSortedMap().mapValues { canonical(it.value) })
+            is JsonArray -> JsonArray(value.map(::canonical))
+            else -> value
+        }
+        val fields = listOf("matches", "anyMatches", "excludeMatches", "excludeAllMatches", "activityIds",
+            "excludeActivityIds", "action", "position", "swipeArg", "matchRoot", "versionCode", "versionName")
+        return canonical(buildJsonObject {
+            put("pkg", rule.pkg)
+            for (field in fields) (raw[field] ?: group[field])?.let { put(field, it) }
+        }).toString()
+    }
+
+    internal fun snapshotOrigin(rule: Rule): String = rule.id.substringBefore(":target:")
+    internal fun snapshotRank(rule: Rule): Long = rule.creationTime
+        ?: snapshotOrigin(rule).substringAfter(":snapshot:", "").substringBefore(':').toLongOrNull() ?: 0L
+
+    internal fun snapshotTargetId(rule: Rule): String {
+        val key = checkNotNull(snapshotKey(rule))
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
+        return "${snapshotOrigin(rule)}:target:$digest"
+    }
+
+    internal fun automaticNote(note: String, type: SkipType): Boolean = note.isBlank() ||
+        note == "${type.label} · 已确认" || note == "演示学习 · ${type.label} · 用户确认" ||
+        Regex("^${Regex.escape(type.label)}\\s*·\\s*自建(?:[2-9][0-9]*|1[0-9]+)?$").matches(note)
+
+    /** Re-read under Store's write lock. A stale overwrite confirmation must never delete new work. */
+    fun saveSnapshot(root: JsonObject, incoming: Rule, mode: SnapshotSaveMode = SnapshotSaveMode.CHECK,
+        expected: List<Rule>? = null, now: Long = System.currentTimeMillis()): SnapshotSave {
+        val key = checkNotNull(snapshotKey(incoming)) { "不是快照规则" }
+        val all = load(root).models.distinctBy { it.pkg to it.id }
+        val duplicates = all.filter { snapshotKey(it) == key }.asReversed().sortedByDescending(::snapshotRank)
+        if (expected != null) {
+            if (duplicates.map { it.id }.toSet() != expected.map { it.id }.toSet()) throw SnapshotDuplicates(duplicates)
+            expected.forEach { currentCustom(all, it) }
+        }
+        val sameFrame = duplicates.firstOrNull { old ->
+            snapshotOrigin(old) == snapshotOrigin(incoming) || old.nativeRuleJson?.let(::parse)
+                ?.get(META)?.jsonObject?.get("snapshotOrigins")?.jsonArray.orEmpty()
+                .any { it.jsonPrimitive.content == snapshotOrigin(incoming) }
+        }
+        if (sameFrame == null && duplicates.isNotEmpty() && mode == SnapshotSaveMode.CHECK)
+            throw SnapshotDuplicates(duplicates)
+        val previous = sameFrame ?: duplicates.firstOrNull().takeIf { mode == SnapshotSaveMode.REPLACE }
+        val type = SkipType.of(incoming.skipType) ?: SkipType.OTHER
+        val note = if (automaticNote(incoming.note, type)) {
+            if (previous != null) if (automaticNote(previous.note, type))
+                previous.note.replace(" · 已确认", "·自建").replace("演示学习 · ${type.label} · 用户确认", "${type.label}·自建")
+                else previous.note
+            else {
+                val used = all.filter { it.pkg == incoming.pkg }.map {
+                    val oldType = SkipType.of(it.skipType)
+                    if (oldType != null && automaticNote(it.note, oldType) &&
+                        (it.note.isBlank() || "已确认" in it.note || "用户确认" in it.note)) "${oldType.label}·自建"
+                    else it.note.replace(" ", "")
+                }.toSet()
+                var index = 1
+                while ("${type.label}·自建${if (index == 1) "" else index}" in used) index++
+                "${type.label}·自建${if (index == 1) "" else index}"
+            }
+        } else incoming.note
+        val targetId = snapshotTargetId(incoming)
+        // An older rule may have been edited to a different target without changing its ID.
+        // Never silently overwrite it merely because its historical ID matches this new target.
+        val id = previous?.id ?: if (all.none { it.pkg == incoming.pkg && it.id == targetId }) targetId
+            else "$targetId:${java.util.UUID.randomUUID()}"
+        val raw = parse(incoming.nativeRuleJson ?: load(fromModels(listOf(incoming))).models.single().nativeRuleJson!!)
+        val origins = (previous?.nativeRuleJson?.let(::parse)?.get(META)?.jsonObject
+            ?.get("snapshotOrigins")?.jsonArray.orEmpty().map { it.jsonPrimitive.content } +
+            listOfNotNull(previous?.let(::snapshotOrigin), snapshotOrigin(incoming))).distinct()
+        val meta = JsonObject((raw[META] as? JsonObject).orEmpty() +
+            ("snapshotOrigins" to JsonArray(origins.map(::JsonPrimitive))))
+        val group = previous?.nativeGroupJson ?: incoming.nativeGroupJson
+        val groupKey = group?.let(::parse)?.get("key")
+        val usedKeys = all.filter { it.pkg == incoming.pkg && it.nativeGroupJson?.let(::parse)?.get("key") == groupKey }
+            .mapNotNull { it.key }.toSet()
+        var keyValue = previous?.key ?: id.hashCode()
+        if (previous == null) while (keyValue in usedKeys) keyValue++
+        val base = incoming.copy(id = id, note = note, createdAt = now,
+            nativeGroupJson = group,
+            nativeRuleJson = JsonObject(raw + mapOf(META to meta,
+                "key" to JsonPrimitive(keyValue))).toString())
+        val next = replace(root, listOf(base)) { it.pkg == base.pkg && it.id == base.id }
+        return SnapshotSave(next, load(next).models.first { it.pkg == base.pkg && it.id == base.id })
     }
 
     fun upsertLocal(root: JsonObject, rule: Rule, now: Long = System.currentTimeMillis()): JsonObject {

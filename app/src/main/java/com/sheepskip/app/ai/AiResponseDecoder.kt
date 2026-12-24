@@ -12,8 +12,11 @@ data class AiReply(val content: String, val truncated: Boolean = false, val inte
 class AiProtocolFailure(message: String) : Exception(message)
 class AiHttpFailure(val status: Int) : Exception("AI HTTP $status")
 
+// The snapshot JSON is escaped once more inside the prompt. Allow the envelope and selected IDs too.
+internal const val AI_REQUEST_BYTES = 8 * 1024 * 1024 + 128 * 1024
+
 data class AiResponseLimits(
-    val requestBytes: Int = 2 * 1024 * 1024,
+    val requestBytes: Int = AI_REQUEST_BYTES,
     val bodyBytes: Int = 4 * 1024 * 1024,
     val lineBytes: Int = 64 * 1024,
     val eventChars: Int = 256 * 1024,

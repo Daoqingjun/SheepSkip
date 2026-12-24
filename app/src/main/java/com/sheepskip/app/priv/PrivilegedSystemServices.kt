@@ -5,13 +5,29 @@ import priv.kit.core.binder.PrivilegeBinderWrapper
 
 /** Resolve in the app's current framework, then forward the target with the server's identity. */
 internal object PrivilegedSystemServices {
-    fun require(name: String): IBinder {
+    fun resolve(name: String): IBinder? {
         AutomationConnection.enableHiddenApiAccess()
-        // The server can survive zygote/system_server restart; its by-name cache can contain dead binders.
-        val binder = Class.forName("android.os.ServiceManager")
-            .getMethod("getService", String::class.java).invoke(null, name) as? IBinder
-            ?: error("系统服务尚未就绪：$name")
-        check(binder.isBinderAlive) { "系统服务连接已失效：$name" }
-        return PrivilegeBinderWrapper.fromBinder(binder)
+        val type = Class.forName("android.os.ServiceManager")
+        val lookup = type.getMethod("getService", String::class.java)
+        return resolveLive({ lookup.invoke(null, name) as? IBinder }) { binder ->
+            // AOSP getService returns sCache entries without a liveness check. Remove only the dead
+            // entry in this process; never clear live caches or another lookup's replacement.
+            val field = type.getDeclaredField("sCache").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val cache = field.get(null) as MutableMap<String, IBinder>
+            synchronized(cache) {
+                if (cache[name] === binder && !binder.isBinderAlive) cache.remove(name)
+            }
+        }
     }
+
+    internal fun resolveLive(lookup: () -> IBinder?, removeDead: (IBinder) -> Unit): IBinder? {
+        val binder = lookup() ?: return null
+        if (binder.isBinderAlive) return binder
+        removeDead(binder)
+        return lookup()?.takeIf { it.isBinderAlive }
+    }
+
+    fun require(name: String): IBinder = PrivilegeBinderWrapper.fromBinder(
+        resolve(name) ?: error("系统服务尚未就绪：$name"))
 }
