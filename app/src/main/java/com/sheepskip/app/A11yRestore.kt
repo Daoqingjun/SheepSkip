@@ -26,10 +26,10 @@ internal object A11yRestorePolicy {
     const val COMPANION_SERVICE = "com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion"
     val mainServices = setOf(STANDARD_SERVICE, PRIVILEGED_SERVICE, "com.sheepskip.app.SkipService")
 
-    /** Internal variants stay hidden unless the secure accessibility list references them. */
+    /** Keep the companion visible; only the privileged variant follows secure-list visibility. */
     val internalServices = setOf(PRIVILEGED_SERVICE, COMPANION_SERVICE)
     fun internalComponentNeeded(entries: List<String>, packageName: String, serviceName: String): Boolean =
-        entries.any { it.trim() == "$packageName/$serviceName" }
+        serviceName == COMPANION_SERVICE || entries.any { it.trim() == "$packageName/$serviceName" }
 
     fun preferredService(inputAvailable: Boolean): String = if (inputAvailable) PRIVILEGED_SERVICE else STANDARD_SERVICE
 
@@ -183,7 +183,6 @@ object A11yRestore {
     @Volatile private var retryQueued = false
     @Volatile private var stopping = false
     @Volatile private var repairing = false
-    @Volatile private var shortcutOffUntil = 0L
     private var lastObservedAuthorized: Boolean? = null
     private val recoveryEpoch = java.util.concurrent.atomic.AtomicLong()
     private val recoveryToken = Any()
@@ -257,9 +256,6 @@ object A11yRestore {
         Unit
     }
 
-    fun markShortcutToggle() {
-        shortcutOffUntil = SystemClock.elapsedRealtime() + 5_000L
-    }
     @Volatile private var bindGeneration = 0L
     private val bootInstallLock = Any()
 
@@ -268,11 +264,7 @@ object A11yRestore {
     internal fun preferredServiceName(): String = A11yRestorePolicy.preferredService(
         com.sheepskip.app.priv.PrivilegedTouch.available)
 
-    /**
-     * Internal accessibility components are declared disabled so system settings only show the
-     * single standard "羊跳跳" entry. Enable one only while the secure enabled list references it
-     * (privileged input session / automation companion); otherwise keep it hidden.
-     */
+    /** Component visibility only; secure-list authorization and service lifecycle are separate. */
     @Synchronized
     internal fun setInternalComponentState(context: Context, serviceName: String, enabled: Boolean): Boolean = runCatching {
         val pm = context.packageManager
@@ -528,8 +520,8 @@ object A11yRestore {
             val oldVersion = p.getLong(KEY_VERSION, -1)
             val oldBoot = p.getInt(KEY_BOOT_COUNT, -1)
             val entries = currentList(app)
-            // Upgrade path: restore the hidden internal component only if the enabled list
-            // already references it, and hide any internal component that is no longer used.
+            // Upgrade path: keep the companion entry visible, including old disabled overrides;
+            // the privileged variant alone follows the secure enabled list.
             syncInternalComponents(app)
             // A confirmed OFF persisted before this process died. An enabled system state now
             // means the user enabled it externally while the app was not observing changes.
@@ -678,17 +670,6 @@ object A11yRestore {
             }
             edit.commit()
             com.sheepskip.app.data.Settings(context).silentMode = false
-        }
-        if (!on && SystemClock.elapsedRealtime() < shortcutOffUntil) {
-            invalidateRecovery()
-            p.edit().putBoolean(KEY_OFF, true).putBoolean(KEY_OFF_CONFIRMED, true).remove(KEY_PENDING).commit()
-            com.sheepskip.app.data.Settings(context).silentMode = true
-            BootJobService.cancel(context)
-            com.sheepskip.app.priv.PrivilegedKeepAlive.stop()
-            KeepAliveRuntime.stopGuardConfirmed()
-            KeepAliveService.sync(context, false)
-            append(context, "explicit_user_disable", "volume_shortcut", "observed")
-            return
         }
         if (!on && !repairing) {
             val edit = p.edit().putBoolean(KEY_UNKNOWN, true).putBoolean(KEY_OWNER_BOUND, false)
@@ -959,18 +940,23 @@ object A11yRestore {
         }
     }
 
-    /** 历史安装入口：只允许显式后台调用，不在 Application 或绑定回调里自动探测 root。 */
-    fun installBootScript(context: Context): Boolean = synchronized(bootInstallLock) {
-        if (Looper.myLooper() == Looper.getMainLooper()) return false
+    /** Explicit requests may use su; automatic callers must supply a live Binder executor. */
+    fun installBootScript(context: Context, executor: ((String) -> Boolean)? = null,
+        current: () -> Boolean = { true }, runOnce: Boolean = true): Boolean = synchronized(bootInstallLock) {
+        if (Looper.myLooper() == Looper.getMainLooper() || !current()) return false
+        fun execute(command: String): Boolean {
+            if (!current()) return false
+            return if (executor != null) executor(command) else RootShell.exec(command)
+        }
         val assets = runCatching {
             listOf("boot_heal.sh", "sheepskip_guard.sh").map { asset ->
                 context.assets.open(asset).use { it.readBytes() }
             }
         }.getOrElse { return false }
         if (android.os.Process.myUid() / 100000 != 0) return false
-        if (!RootShell.available()) return false
+        if (executor == null && !RootShell.available()) return false
         // Do not invent a boot directory on temporary-root-only devices.
-        if (!RootShell.exec("test -d /data/adb/service.d && { test -d /data/adb/ksu || test -d /data/adb/magisk || command -v magisk >/dev/null 2>&1; }")) {
+        if (!execute("test -d /data/adb/service.d && { test -d /data/adb/ksu || test -d /data/adb/magisk || command -v magisk >/dev/null 2>&1; }")) {
             append(context, "boot_script_install", "boot_manager_missing", "unsupported")
             return false
         }
@@ -984,7 +970,7 @@ object A11yRestore {
                 .joinToString("") { "%02x".format(it.toInt() and 0xff) }
             "test -x $dir/$name && [ \"\$(sha256sum $dir/$name | cut -d ' ' -f 1)\" = '$digest' ]"
         }
-        if (RootShell.exec(matches)) {
+        if (execute(matches)) {
             com.sheepskip.app.priv.PrivilegeService.log("开机自愈脚本已存在且有效，跳过安装与执行")
             return true
         }
@@ -995,13 +981,17 @@ object A11yRestore {
         val backups = names.joinToString(" && ") { name ->
             "if [ -f $dir/$name ]; then cp -p $dir/$name $backup/$name; fi"
         }
-        val ok = RootShell.exec("mkdir -p $backup && $backups && $writes && $matches")
-        append(context, "boot_script_install", "explicit_background_request", if (ok) "success" else "failed")
+        val ok = execute("mkdir -p $backup && $backups && $writes && $matches")
+        append(context, "boot_script_install", if (executor == null) "explicit_background_request" else "authorized_root_server",
+            if (ok) "success" else "failed")
         if (!ok) return false
         com.sheepskip.app.priv.PrivilegeService.log("开机自愈脚本已安装，原脚本备份：$backup")
         // 未开启过服务或用户已关闭时，不运行恢复入口，更不等待凭据存储。
-        if (!shouldRun(context)) return true
-        val ran = RootShell.exec("sh $dir/sheepskip_guard.sh once")
+        if (!runOnce || !current() || !shouldRun(context) ||
+            com.sheepskip.app.data.Settings(context).silentMode ||
+            com.sheepskip.app.priv.AutomationRuntime.isSelected(context) ||
+            com.sheepskip.app.priv.ScopedServiceController.blocks(context)) return true
+        val ran = execute("sh $dir/sheepskip_guard.sh once")
         append(context, "boot_script_run", "root_start", if (ran) "success" else "failed")
         ran
     }
@@ -1082,7 +1072,7 @@ object A11yRestore {
         if (ok) {
             com.sheepskip.app.data.Settings(context).silentMode = false
             ensureExempt(context)
-            AccessibilityShortcut.ensureAutomatic(context)
+            AccessibilityShortcut.removeOwnedShortcut(context)
             BootJobService.schedule(context)
             KeepAliveRuntime.syncGuard()
             KeepAliveService.restoreConfigured(context)

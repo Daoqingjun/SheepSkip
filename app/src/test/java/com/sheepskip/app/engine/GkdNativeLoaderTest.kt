@@ -43,8 +43,13 @@ class GkdNativeLoaderTest {
         )
         val retainedDefaultOff = "gkd:com.android.settings:1:0:0"
         assertEquals(retainedNone, all.filter { it.actionKind == ActionKind.NONE }.associate { it.id to it.key })
-        val defaultOff = all.filter { it.defaultEnabled == false }.single()
-        assertEquals(retainedDefaultOff, defaultOff.id)
+        val hongguoDefaultOff = setOf(
+            "gkd:com.phoenix.read:1:0:0",
+            "gkd:com.phoenix.read:1:1:0",
+        )
+        assertEquals(hongguoDefaultOff + retainedDefaultOff,
+            all.filter { it.defaultEnabled == false }.map { it.id }.toSet())
+        val defaultOff = all.single { it.id == retainedDefaultOff }
         assertEquals(ActionKind.CLICK, defaultOff.actionKind)
         val addedIds = retainedNone.keys + retainedDefaultOff
         assertEquals(4_071 + addedIds.size, loaded.ruleCount)
@@ -74,10 +79,10 @@ class GkdNativeLoaderTest {
         val raw = File("src/main/assets/gkd.json5").readText()
         val loaded = GkdNativeLoader.load(raw)
         assertEquals(667L, loaded.subscriptionId)
-        assertEquals(667, loaded.version)
+        assertEquals(671, loaded.version)
         assertEquals(1026, loaded.appCount)
-        assertEquals(4170, loaded.ruleCount)
-        assertEquals(4088, loaded.logicalCount())
+        assertEquals(4189, loaded.ruleCount)
+        assertEquals(4108, loaded.logicalCount())
         assertFalse(SubscriptionClient.canOverrideBundled(SubscriptionClient.Identity(667, 662),
             SubscriptionClient.Identity(loaded.subscriptionId, loaded.version)))
         val all = loaded.byApp.values.flatten() + loaded.global
@@ -99,13 +104,11 @@ class GkdNativeLoaderTest {
         )
         val ids = all.mapTo(mutableSetOf()) { it.id }
         assertTrue(ids.containsAll(newIds))
-        val retiredId = "gkd:com.phoenix.read:1:1:0"
-        assertFalse(retiredId in ids)
-        val baseIds = ((ids - newIds) + retiredId).sorted().joinToString("\n")
-        val digest = MessageDigest.getInstance("SHA-256").digest(baseIds.toByteArray(Charsets.UTF_8))
+        assertTrue("gkd:com.phoenix.read:1:1:0" in ids) // Restored five-second swipe is a real bundled rule.
+        val digest = MessageDigest.getInstance("SHA-256").digest(ids.sorted().joinToString("\n").toByteArray(Charsets.UTF_8))
             .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-        // 将明确退役的一条加回后，仍须命中原v667稳定ID集合；其余ID不能漂移。
-        assertEquals("9909b20ed102a61f05af23c3325a79e5b0f93b8458a35c876d2ecfca83077144", digest)
+        // Full v671 adapted identity snapshot: a count-preserving swap still changes this set digest.
+        assertEquals("12bc762a8fe8aaa1b73248d6142e40146c234c53cc50ac469cb107e8239c854d", digest)
         assertTrue("gkd:com.tencent.androidqqmail:-1:0:0" in ids)
         assertTrue("gkd:com.sina.weibo:33:0:0" in ids)
         assertFalse("gkd:com.jingdong.app.mall:2:2:0" in ids)

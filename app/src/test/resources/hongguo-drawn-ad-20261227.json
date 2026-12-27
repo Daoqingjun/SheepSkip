@@ -1,0 +1,26 @@
+{
+  "appId":"com.phoenix.read",
+  "activityId":"com.dragon.read.component.shortvideo.impl.ShortSeriesActivity",
+  "nodes":[
+    {"id":117,"pid":-1,"attr":{"name":"android.widget.FrameLayout","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":1,"index":0,"left":0,"top":0,"right":1440,"bottom":3168}},
+    {"id":118,"pid":117,"attr":{"name":"android.widget.FrameLayout","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":1,"index":0,"left":0,"top":0,"right":1440,"bottom":3168}},
+    {"id":119,"pid":118,"attr":{"name":"android.widget.FrameLayout","vid":"i7c","text":null,"desc":null,"visibleToUser":true,"childCount":1,"index":0,"left":0,"top":0,"right":1440,"bottom":3168}},
+    {"id":120,"pid":119,"attr":{"name":"android.widget.FrameLayout","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":1,"index":0,"left":0,"top":0,"right":1440,"bottom":3168}},
+    {"id":121,"pid":120,"attr":{"name":"android.widget.FrameLayout","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":1,"index":0,"left":0,"top":0,"right":1440,"bottom":3168}},
+    {"id":122,"pid":121,"attr":{"name":"android.widget.FrameLayout","vid":"ayj","text":null,"desc":null,"visibleToUser":true,"childCount":1,"index":0,"left":0,"top":0,"right":1440,"bottom":3168}},
+    {"id":123,"pid":122,"attr":{"name":"android.widget.FrameLayout","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":2,"index":0,"left":0,"top":0,"right":1440,"bottom":3168}},
+    {"id":124,"pid":123,"attr":{"name":"android.view.ViewGroup","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":2,"index":0,"left":0,"top":0,"right":1440,"bottom":3168}},
+    {"id":125,"pid":124,"attr":{"name":"android.view.ViewGroup","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":4,"index":0,"left":0,"top":0,"right":1440,"bottom":2972}},
+    {"id":126,"pid":125,"attr":{"name":"android.widget.FrameLayout","vid":null,"text":null,"desc":null,"visibleToUser":false,"childCount":1,"index":0,"left":0,"top":0,"right":0,"bottom":0}},
+    {"id":127,"pid":126,"attr":{"name":"android.widget.FrameLayout","vid":null,"text":null,"desc":null,"visibleToUser":false,"childCount":1,"index":0,"left":0,"top":0,"right":0,"bottom":0}},
+    {"id":128,"pid":127,"attr":{"name":"android.view.TextureView","vid":null,"text":null,"desc":null,"visibleToUser":false,"childCount":0,"index":0,"left":0,"top":0,"right":0,"bottom":0}},
+    {"id":129,"pid":125,"attr":{"name":"android.widget.FrameLayout","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":1,"index":1,"left":0,"top":0,"right":1440,"bottom":2972}},
+    {"id":130,"pid":129,"attr":{"name":"android.widget.FrameLayout","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":1,"index":0,"left":0,"top":0,"right":1440,"bottom":2972}},
+    {"id":131,"pid":130,"attr":{"name":"android.view.TextureView","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":0,"index":0,"left":0,"top":0,"right":972,"bottom":2972}},
+    {"id":132,"pid":125,"attr":{"name":"android.view.ViewGroup","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":1,"index":2,"left":0,"top":158,"right":1440,"bottom":312}},
+    {"id":133,"pid":132,"attr":{"name":"android.view.ViewGroup","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":0,"index":0,"left":1300,"top":193,"right":1384,"bottom":277}},
+    {"id":134,"pid":125,"attr":{"name":"android.view.ViewGroup","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":0,"index":3,"left":0,"top":1992,"right":1440,"bottom":2972}},
+    {"id":135,"pid":124,"attr":{"name":"android.widget.ImageView","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":0,"index":1,"left":514,"top":3070,"right":570,"bottom":3126}},
+    {"id":136,"pid":123,"attr":{"name":"android.view.ViewGroup","vid":null,"text":null,"desc":null,"visibleToUser":true,"childCount":0,"index":1,"left":436,"top":2433,"right":1004,"bottom":2587}}
+  ]
+}

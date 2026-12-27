@@ -33,6 +33,7 @@ class SkipApp : Application() {
                 com.sheepskip.app.ui.pages.AppsListHolder.packageRevision++
             }
         }, packageFilter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+        com.sheepskip.app.priv.PrivilegeService.initialize(this)
         KeepAliveRuntime.initialize(this)
         com.sheepskip.app.priv.ScopedServiceController.initialize(this)
         A11yRestore.registerSettingsObserver(this)
@@ -62,7 +63,7 @@ class SkipApp : Application() {
                 RunLog.setEnabled(settings.runLogEnabled)
                 BootJobService.schedule(this)
                 settingsReady.complete(settings)
-                // 仅同步已有权限状态，启动时不补授系统权限。
+                // Attach an existing authorized Root service; never request su from startup.
                 com.sheepskip.app.priv.Privilege.autoGrantWriteSecure(this, "app_start")
             } catch (error: Exception) {
                 settingsReady.completeExceptionally(error)
@@ -70,7 +71,7 @@ class SkipApp : Application() {
                 return@Thread
             }
             com.sheepskip.app.engine.UpdateChecker.cleanupInstalledApks(this)
-            AccessibilityShortcut.migrateOwnedShortcut(this)
+            AccessibilityShortcut.removeOwnedShortcut(this)
             pruneLegacyCoordRules()
             normalizeLearnedSkipTexts()
             purgeAmbiguousSplashRules()
@@ -197,7 +198,7 @@ class SkipApp : Application() {
                         n++
                         r.copy(
                             matchSelector = "[text^=\"${m.groupValues[1]}\"]" +
-                                "[text.length<10][width<500][height<300]"
+                                "[text.length<10]"
                         ).also { it.compile() }
                     }
                 }.toMutableList()

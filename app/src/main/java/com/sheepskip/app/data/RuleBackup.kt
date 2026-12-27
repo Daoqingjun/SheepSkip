@@ -7,6 +7,7 @@ import com.sheepskip.app.engine.LttNativeImport
 import kotlinx.serialization.json.jsonPrimitive
 import com.sheepskip.app.engine.Rule
 import com.sheepskip.app.engine.RuleCategory
+import com.sheepskip.app.engine.RuleRepository
 import com.sheepskip.app.engine.RuleSource
 import org.json.JSONArray
 import org.json.JSONObject
@@ -26,6 +27,30 @@ class RuleBackup(private val context: Context) {
     companion object {
         const val FILE_VERSION = 2
         const val MIME = "application/json"
+        /** TXT/JSON share the same content parser; only an explicit BOM selects UTF-16. */
+        internal fun decodeDocument(bytes: ByteArray): String {
+            val charset = when {
+                bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
+                bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
+                else -> Charsets.UTF_8
+            }
+            return charset.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+                .removePrefix("\uFEFF").also { require(it.isNotBlank()) { "规则文档为空" } }
+        }
+
+        internal fun knownPackages(snapshot: RuleRepository.NativeSnapshot): Set<String> = buildSet {
+            val subscriptions = snapshot.sources.map { it.subscription } +
+                listOfNotNull(snapshot.brand?.subscription, snapshot.local?.subscription)
+            for (subscription in subscriptions) {
+                subscription.apps.mapTo(this) { it.id }
+                for (group in subscription.globalGroups) {
+                    group.apps.orEmpty().mapTo(this) { it.id }
+                    for (rule in group.rules) rule.apps.orEmpty().mapTo(this) { it.id }
+                }
+            }
+            snapshot.models.mapTo(this) { it.pkg }
+            remove("")
+        }
     }
 
     data class Summary(
@@ -92,13 +117,11 @@ class RuleBackup(private val context: Context) {
         return summary
     }
 
-    /** Called on IO dispatcher; explicit UTF-8 matches the exported format. */
+    /** Called on IO dispatcher; accept UTF-8 and BOM-marked UTF-16, regardless of extension. */
     fun readDocument(uri: android.net.Uri): String {
         val input = context.contentResolver.openInputStream(uri)
             ?: throw java.io.IOException("无法打开规则文档")
-        return input.bufferedReader(Charsets.UTF_8).use { it.readText() }.also {
-            require(it.isNotBlank()) { "规则文档为空" }
-        }
+        return input.use { decodeDocument(it.readBytes()) }
     }
 
     /** 备份文件名: 羊跳跳-规则备份-20260101-120000.json */
@@ -112,9 +135,10 @@ class RuleBackup(private val context: Context) {
      * @return 解析结果, 失败时抛异常
      */
     fun parseBackup(text: String, knownPackages: Set<String> = emptySet()): Parsed {
-        val json = runCatching { GkdRuleDocument.parse(text) }.getOrNull()
+        val content = text.removePrefix("\uFEFF")
+        val json = runCatching { GkdRuleDocument.parse(content) }.getOrNull()
         if (json == null || (!GkdRuleDocument.isNative(json) && json["app"]?.jsonPrimitive?.content != "sheepskip")) {
-            val result = LttNativeImport.parse(text, knownPackages)
+            val result = LttNativeImport.parse(content, knownPackages)
             val models = GkdRuleDocument.load(result.document).models.distinctBy { it.pkg to it.id }
             return Parsed(emptyList(), models, result.document.toString(), null, emptySet(), emptySet(),
                 formatVersion = FILE_VERSION, sourceLabel = "李跳跳规则库", issues = result.issues, notices = result.notices)

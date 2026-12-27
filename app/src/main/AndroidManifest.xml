@@ -42,6 +42,8 @@
         而且只有用户自己在页面上打开那个开关才会用，平时一条网络请求都不发。
     -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 更新线路成功记录仅绑定当前网络，不读取运营商或位置。 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!--
         Android 16 起，访问局域网里的其它设备要单独申请本地网络权限。
@@ -130,10 +132,9 @@
         </service>
 
         <!--
-            内部变体：默认禁用，不出现在系统无障碍服务列表里。
-            鸿蒙 4.2 会逐个列出同一应用的三个无障碍服务，手动开第二个（无手势能力）
-            或同时开两个都不能正常工作。由应用在真正需要时用
-            setComponentEnabledSetting 临时启用，见 A11yRestore.syncInternalComponents。
+            特权输入变体：默认禁用，避免被误当作普通无障碍手工开启。
+            由应用在真正需要时用 setComponentEnabledSetting 临时启用，
+            见 A11yRestore.syncInternalComponents。
         -->
         <service
             android:name="com.google.android.accessibility.selecttospeak.SelectToSpeakServicePrivileged"
@@ -148,9 +149,10 @@
                 android:resource="@xml/accessibility_service_privileged" />
         </service>
 
+        <!-- 纯伴生入口始终可见；是否绑定仍由自动化运行生命周期管理，不接收匹配事件。 -->
         <service
             android:name="com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion"
-            android:enabled="false"
+            android:enabled="true"
             android:exported="false"
             android:label="@string/pure_companion_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">

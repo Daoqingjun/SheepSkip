@@ -8,13 +8,16 @@ import org.junit.Test
 
 class AutomationTransportTest {
     @Test fun auxiliaryGuardRechecksTheHandshakeAfterFailedLaunchAndBoundsRetries() {
-        val source = File("src/main/java/com/sheepskip/app/priv/PrivilegedKeepAlive.kt").readText()
+        val file = File("src/main/java/com/sheepskip/app/priv/PrivilegedKeepAlive.kt").readText()
+        val source = file
             .substringAfter("if (channel == Privilege.Channel.NONE) return@execute")
             .substringBefore("/** Called on recovery worker")
         assertFalse(source.contains("if (launch.ok) connect()"))
         assertTrue(source.contains("repeat(2)"))
         assertTrue(source.indexOf("Privilege.exec(") < source.lastIndexOf("if (connect()) return@execute"))
-        assertTrue(source.contains("generation != intentGeneration.get() || !A11yRestore.shouldRun(app)"))
+        assertTrue(file.contains("generation == intentGeneration.get() && PrivilegeService.isCurrent(privilegeTicket)"))
+        assertTrue(file.contains("A11yRestore.shouldRun(app) && !AutomationRuntime.isSelected(app)"))
+        assertTrue(source.contains("if (!allowed()) return@execute"))
         assertFalse(source.contains("enableByUser"))
         assertFalse(source.contains("disableSelf"))
     }
@@ -197,7 +200,11 @@ class AutomationTransportTest {
     @Test fun automationUsesSameSubscriptionHostWithoutSecondMatchingEngineOrPolling() {
         val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
         assertTrue(runtime.contains("GkdExecutionHost(context, settings, repo"))
-        assertTrue(runtime.contains("!interactive || !effective -> 0"))
+        val mask = runtime.substringAfter("private fun updateMask()").substringBefore("@Suppress(\"DEPRECATION\") fun event(")
+        assertTrue(mask.contains("NativeEventSubscription.mask("))
+        assertTrue(mask.contains("interactive = interactive && effective"))
+        for (quiet in listOf(false,true)) for (manual in listOf(false,true)) for (clicks in listOf(false,true))
+            assertEquals("inactive automation never subscribes",0,NativeEventSubscription.mask(false,quiet,manual,clicks))
         assertTrue(runtime.contains("checkGkdActionGuard()"))
         assertTrue(runtime.contains("connection.server.lifecycleBinder"))
         assertFalse(runtime.contains("Timer("))

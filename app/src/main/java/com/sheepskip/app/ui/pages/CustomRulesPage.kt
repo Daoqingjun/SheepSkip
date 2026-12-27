@@ -146,6 +146,8 @@ internal fun CustomRulesPage(settings: Settings, repo: RuleRepository, store: St
                                 Spacer(Modifier.height(4.dp))
                                 Text(rule.creationTime?.let { "创建于 ${dateFormat.format(java.util.Date(it))}" } ?: "创建时间未知",
                                     color = c.textTertiary, fontSize = 12.sp)
+                                if (rule.activityIds.isNullOrEmpty() && (rule.nativeMatchTimeMs ?: rule.matchTimeMs) <= 0)
+                                    Text("未限定页面/匹配窗口 · 可能在应用内重复查询", color = c.textSecondary, fontSize = 11.sp)
                                 if (rule.groupName.startsWith("多步录制-")) Text("多步组 · 第 ${(rule.nativeRuleIndex ?: 0)+1} 步",color=c.accentText,fontSize=11.sp)
                             }
                             if (single) key(switchRevision) {
@@ -197,6 +199,7 @@ internal fun CustomRulesPage(settings: Settings, repo: RuleRepository, store: St
             if (saving || initial == null) return@LsAlertDialog
             val requested = if (deleting) null else edit ?: return@LsAlertDialog
             submit {
+                requested?.requireScopeAcknowledged()
                 store.changeCustomRule(original, requested)
                 repo.reloadLocal()
                 repo.localRulesError?.let { error("已写入，但重新加载失败：$it") }
@@ -278,8 +281,8 @@ internal fun RecordingChainPage(candidates: List<com.sheepskip.app.data.LearnCan
                             .format(java.util.Date(created)), color=c.textTertiary,fontSize=11.sp)
                         if(expanded==index) Text(fields.activityIds?.takeIf { it.isNotBlank() } ?: "页面不限",color=c.textTertiary,fontSize=11.sp,maxLines=2)
                         val actionLabel = when (fields.action) {
-                            "clickNode" -> "节点点击"; "clickCenter" -> "中心点击"; "back" -> "返回"
-                            "longClick" -> "长按"; "longClickNode" -> "节点长按"; "longClickCenter" -> "中心长按"
+                            "clickNode" -> "节点点击"; "clickCenter" -> "坐标点击"; "back" -> "返回"
+                            "longClick" -> "长按"; "longClickNode" -> "节点长按"; "longClickCenter" -> "坐标长按"
                             "swipe" -> "滑动"; else -> "点击"
                         }
                         Text("动作：$actionLabel · 最多次数：${fields.actionMaximum?.takeIf { it.isNotBlank() } ?: "继承 / 不限"}",
@@ -317,6 +320,7 @@ internal fun RecordingChainPage(candidates: List<com.sheepskip.app.data.LearnCan
                             try {
                                 withContext(Dispatchers.IO) {
                                     check(!settings.captureEnabled && !settings.silentMode && models.none { settings.isWhitelisted(it.pkg) }) { "请先退出录制、静默或白名单" }
+                                    requested.forEach { it.requireScopeAcknowledged() }
                                     if(document==null) {
                                         val selected = retained.map { checkNotNull(candidates)[it] }
                                         if (selected.size == 1) {
@@ -476,8 +480,19 @@ internal fun CustomRuleFields(original: Rule, edit: GkdRuleDocument.CustomEdit, 
                         shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp), colors = fieldColors, modifier = Modifier.fillMaxWidth(), minLines = 1, maxLines = 3, enabled = !saving)
                     OutlinedTextField(excludeAllMatches, { onChange(edit.copy(excludeAllMatches = it)) }, label = { Text("排除规则 excludeAllMatches（可选）") },
                         shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp), colors = fieldColors, modifier = Modifier.fillMaxWidth(), minLines = 1, maxLines = 3, enabled = !saving)
-                    OutlinedTextField(activityIds, { onChange(edit.copy(activityIds = it)) }, label = { Text(if (original.learnedRegion) "快照限定页面" else "限定页面 ActivityId（可选，每行一个）") },
+                    OutlinedTextField(activityIds, { onChange(edit.copy(activityIds = it, scopeAcknowledged = false)) }, label = { Text(if (original.learnedRegion) "快照限定页面" else "限定页面 ActivityId（可选，每行一个）") },
+                        placeholder = { Text("未限定页面，按应用与控件条件匹配") },
                         shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp), colors = fieldColors, modifier = Modifier.fillMaxWidth(), minLines = 1, maxLines = 3, enabled = !saving, readOnly = original.learnedRegion)
+                    if (edit.needsScopeConfirmation()) {
+                        Text("未限定页面和匹配窗口：应用内相关事件都可能触发查询。最多次数与动作冷却不限制未命中查询；建议用快照带入页面，或填写 ActivityId。",
+                            color = c.textSecondary, fontSize = 12.sp, lineHeight = 18.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = edit.scopeAcknowledged, enabled = enabled, onCheckedChange = {
+                                onChange(edit.copy(scopeAcknowledged = it))
+                            })
+                            Text("我确认需要全应用范围匹配", color = c.textPrimary, fontSize = 12.sp)
+                        }
+                    }
 
                     Text("执行动作", color = c.accentText, fontSize = 12.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
                     val actionKind = when (actionName) {
@@ -515,7 +530,7 @@ internal fun CustomRuleFields(original: Rule, edit: GkdRuleDocument.CustomEdit, 
                         lineHeight = 18.sp, color = c.accentText, fontSize = 12.sp,
                         fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(matchTime, { onChange(edit.copy(matchTime = it.filter(Char::isDigit))) },
+                        OutlinedTextField(matchTime, { onChange(edit.copy(matchTime = it.filter(Char::isDigit), scopeAcknowledged = false)) },
                             label = { Text("匹配窗口（毫秒）") }, placeholder = { Text("不限") }, shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp), colors = fieldColors,
                             modifier = Modifier.weight(1f), singleLine = true, enabled = !saving)
                         OutlinedTextField(matchDelay, { onChange(edit.copy(matchDelay = it.filter(Char::isDigit))) },

@@ -7,13 +7,12 @@ internal object KeepAlivePolicy {
         reason != previousReason || now < last || now - last >= 1_000L
     fun allowGrantRetry(now: Long, last: Long, sameChannel: Boolean, userEvent: Boolean): Boolean =
         last == 0L || now < last || !sameChannel || now - last >= if (userEvent) 2_000L else 600_000L
-    /** 仅在生命周期/显式通道事件准备已授权Root；成功后权限被撤销不由后台重授。 */
+    /** A live uid0 Binder is rechecked on bounded lifecycle events, independent of old grant markers. */
+    @Suppress("UNUSED_PARAMETER")
     fun allowRootSetup(rootKnown: Boolean, reason: String, hasWss: Boolean, preparedBefore: Boolean): Boolean =
-        rootKnown && reason in setOf("app_start", "activity_resume", "channel_connected") &&
-            (hasWss || !preparedBefore || reason == "channel_connected")
+        rootKnown && reason in setOf("app_start", "activity_resume", "channel_connected",
+            "root_server_connected", "user_unlocked", "guard_restart")
 
-    fun mergeShortcut(existing: List<String>, target: String): List<String> =
-        (existing.filter { it.isNotBlank() && it != "null" } + target).distinct()
 }
 
 internal data class RecoveryPermit(val allowed: Boolean, val retryAfterMs: Long = 0L, val reason: String = "allowed")

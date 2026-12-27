@@ -121,10 +121,98 @@ class GkdExecutionCatalogTest {
             runtime, { null }, { _, _ -> true })
     }
 
+    @Test fun contentDemandKeepsGlobalNewAppsAndNativePrerequisitesButNotDisabledRules() {
+        val loaded = GkdNativeLoader.load("""{id:667,name:'test',version:1,
+            globalGroups:[{key:9,name:'开屏广告-global',rules:[{matches:'[text="skip"]'}]}],
+            apps:[{id:'app.test',groups:[{key:1,name:'分段广告-test',activityIds:['.Article'],rules:[
+                {key:0,matches:'[text="ad"]',actionCd:30000},
+                {key:1,preKeys:[0],matches:'[text="close"]'}]}]}]}""")
+        var global = false
+        var first = true
+        var next = true
+        fun build() = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten() + loaded.global,
+            RuleRuntime(now = { 10000L }), { null }, { pkg, rule ->
+                pkg != "app.off" && if (rule.isGlobal) global else if (rule.key == 0) first else next
+            })
+        val graph = build()
+        assertTrue(graph.hasMatchDemand("app.test", "app.test.Article"))
+        assertFalse(graph.hasMatchDemand("app.test", "app.test.Home"))
+        assertTrue("unknown activity must not become a false negative", graph.hasMatchDemand("app.test"))
+        assertFalse(graph.hasMatchDemand("new.app"))
+        graph.definitions.appIdToRules.getValue("app.test").first().trigger()
+        assertTrue("cooldown is not a disabled rule", graph.hasMatchDemand("app.test", "app.test.Article"))
+        first = false
+        val successor = build()
+        assertEquals(RuleStatus.PrerequisitePending, successor.definitions.appIdToRules.getValue("app.test").single().status)
+        assertTrue("pending prerequisites still need content events", successor.hasMatchDemand("app.test", "app.test.Article"))
+        next = false
+        assertFalse(build().hasMatchDemand("app.test"))
+        global = true
+        val withGlobal = build()
+        assertTrue("new packages remain eligible for global rules", withGlobal.hasMatchDemand("new.app"))
+        assertFalse(withGlobal.hasMatchDemand("app.off"))
+    }
+
+    @Test fun contentAdmissionDistinguishesNoDemandFromUnconfirmedForeground() {
+        assertEquals(GkdContentAdmission.IGNORE, GkdContentAdmission.decide(false, true))
+        assertEquals(GkdContentAdmission.CONFIRM, GkdContentAdmission.decide(false, false))
+        assertEquals(GkdContentAdmission.MATCH, GkdContentAdmission.decide(true, true))
+        assertEquals(GkdContentAdmission.MATCH, GkdContentAdmission.decide(true, false))
+        assertEquals(GkdContentAdmission.CONFIRM, GkdContentAdmission.decide(null, true))
+        assertEquals(GkdContentAdmission.CONFIRM, GkdContentAdmission.decide(null, false))
+        var roots = 0
+        var sources = 0
+        fun dispatch(demand: Boolean?, confirmed: Boolean) {
+            when (GkdContentAdmission.decide(demand, confirmed)) {
+                GkdContentAdmission.IGNORE -> Unit
+                GkdContentAdmission.CONFIRM -> roots++
+                GkdContentAdmission.MATCH -> { roots++; sources++ }
+            }
+        }
+        repeat(1000) { dispatch(false, true) }
+        assertEquals(0, roots)
+        assertEquals(0, sources)
+        dispatch(false, false)
+        assertEquals("unconfirmed foreground retains safety confirmation", 1, roots)
+        assertEquals(0, sources)
+        dispatch(true, true)
+        assertEquals(2, roots)
+        assertEquals(1, sources)
+    }
+
+    @Test fun currentSnapshotDemandCorrectsCachedNegativesWithoutTrustingOldSnapshots() {
+        assertEquals("current nonempty execution snapshot repairs a cached negative", GkdContentAdmission.MATCH,
+            GkdContentAdmission.decide(false, true, snapshotDemand = true))
+        assertEquals("the current empty page can ignore content despite app-wide demand", GkdContentAdmission.IGNORE,
+            GkdContentAdmission.decide(true, true, snapshotDemand = false))
+        assertEquals("old snapshot is represented by no override", GkdContentAdmission.MATCH,
+            GkdContentAdmission.decide(true, true, snapshotDemand = null))
+        assertEquals("unknown/loading config keeps confirmation", GkdContentAdmission.CONFIRM,
+            GkdContentAdmission.decide(null, true, snapshotDemand = null))
+        assertEquals("unconfirmed foreground is never ignored for lack of rules", GkdContentAdmission.CONFIRM,
+            GkdContentAdmission.decide(false, false, snapshotDemand = null))
+    }
+
+    @Test fun contentGateRunsBeforeEventOwnershipAndNodeReads() {
+        val host = File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
+        val ingress = host.substringAfter("fun event(event: AccessibilityEvent").substringBefore("private val operationSlot")
+        assertTrue(ingress.indexOf("acceptsContentEvent(") in 0 until ingress.indexOf("event.toA11yEvent("))
+        val consume = host.substringAfter("private suspend fun consumeEvent(").substringBefore("private suspend fun <T> readNode(")
+        assertTrue(consume.indexOf("contentAdmission(") in 0 until consume.indexOf("requestRoot(byEvent = true"))
+        assertTrue(consume.indexOf("!available") in 0 until consume.indexOf("event.takeSource()"))
+        assertTrue("the consumer must honor current snapshot corrections", consume.contains(
+            "admission == GkdContentAdmission.MATCH else demand == true"))
+    }
+
     @Test fun emptyContentShortcutMustNotHideAConfigurationChange() {
         val source = File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
-        val shortcut = source.substringAfter("private suspend fun consumeEvent(").substringBefore("prepareCatalog(event.key.appId)")
-        assertTrue(shortcut.contains("snapshot.currentRules.isEmpty() && revision == settings.revision.intValue"))
+        val beforePrepare = source.substringAfter("private suspend fun consumeEvent(").substringBefore("prepareCatalog(event.key.appId)")
+        assertFalse("the old snapshot cannot bypass catalog refresh", beforePrepare.contains("snapshot.currentRules.isEmpty()"))
+        val admission = source.substringAfter("private fun contentAdmission(").substringBefore("fun acceptsContentEvent(")
+        assertTrue(admission.contains("repo.loaded && catalog != null && revision == settings.revision.intValue"))
+        assertTrue(admission.contains("snapshot.ruleSummary.appIdToRules === catalog?.definitions?.appIdToRules"))
+        assertTrue(source.substringAfter("private fun prepareCatalog(").substringBefore("val source = repo.nativeSnapshot()")
+            .contains("if (!repo.loaded) return"))
     }
 
     @Test fun observedAppOffThenOnDropsQuotaButUnchangedRebuildRetainsIt() {
@@ -305,6 +393,103 @@ class GkdExecutionCatalogTest {
         val rules = catalog.definitions.appIdToRules.getValue("app.x")
         assertEquals(2, rules.size)
         assertEquals(2, rules.mapNotNull { catalog.identities[it]?.id }.toSet().size)
+    }
+
+    private fun momentsSubscription(id: Long = 667L, pkg: String = "com.tencent.mm", group: Int = 0,
+        name: String = "分段广告-朋友圈广告", action: String = "back", source: String = "gkd") =
+        GkdNativeLoader.load("""{id:$id,name:'test',version:669,apps:[{id:'$pkg',groups:[
+            {key:$group,name:'$name',desc:'保留原说明',rules:[
+                {key:1,matches:'[text="广告"]'},
+                {key:25,preKeys:[1],matches:'[text="关闭"]'},
+                {key:100,name:'⑤误触后-按[返回键]',preKeys:[1],action:'$action',matches:'[parent=null]'},
+                {key:101,preKeys:[100],matches:'[text="后续"]'}]}]}]}""", source)
+
+    @Test fun momentsAutomaticBackIsPausedWithoutChangingDefinitionsLabelsOrOtherSteps() {
+        val loaded = momentsSubscription()
+        val original = loaded.subscription.apps.single().groups.single()
+        val rawBack = original.rules.single { it.key == 100 }
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten(),
+            RuleRuntime(now = { 10_000L }), { null }, { _, _ -> true })
+        val summary = graph.summary("com.tencent.mm")
+        val rules = summary.appIdToRules.getValue("com.tencent.mm")
+        assertEquals(listOf(1, 25, 101), rules.map { it.key })
+        assertEquals(listOf(0, 1, 3), rules.map { it.index })
+        assertEquals(RuleStatus.PrerequisitePending, rules.single { it.key == 101 }.status)
+        rules.single { it.key == 1 }.trigger()
+        assertEquals(RuleStatus.Ready, rules.single { it.key == 25 }.status)
+        assertEquals(RuleStatus.PrerequisitePending, rules.single { it.key == 101 }.status)
+        assertSame(original, summary.appIdToGroups.getValue("com.tencent.mm").single())
+        assertSame(rawBack, original.rules.single { it.key == 100 })
+        assertEquals("back", rawBack.action)
+        assertEquals("⑤误触后-按[返回键]", rawBack.name)
+        assertEquals("保留原说明", original.desc)
+        assertEquals(4, graph.diagnosticModelsFor("com.tencent.mm").size)
+    }
+
+    @Test fun momentsBackPauseNeverTouchesOtherSourcesGroupsPackagesOrActions() {
+        val variants = listOf(momentsSubscription(id = 1), momentsSubscription(pkg = "other.app"),
+            momentsSubscription(group = 35), momentsSubscription(name = "其它规则"),
+            momentsSubscription(action = "clickNode"), momentsSubscription(source = "aux:seed-667"))
+        for (loaded in variants) {
+            val pkg = loaded.subscription.apps.single().id
+            val source = loaded.sourceKey
+            val graph = GkdExecutionCatalog(listOf(RuleRepository.SourceSubscription(source, loaded.subscription)),
+                loaded.byApp.values.flatten(), RuleRuntime(now = { 10_000L }), { null }, { _, _ -> true })
+            assertEquals("source=$source pkg=$pkg", listOf(1, 25, 100, 101),
+                graph.summary(pkg).appIdToRules.getValue(pkg).map { it.key })
+        }
+    }
+
+    @Test fun momentsBackPauseDoesNotOverrideUserOwnedDefinitions() {
+        val loaded = momentsSubscription()
+        val models = loaded.byApp.values.flatten().map { it.copy(source = RuleSource.USER) }
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), models,
+            RuleRuntime(now = { 10_000L }), { null }, { _, _ -> true })
+        assertEquals(listOf(1, 25, 100, 101),
+            graph.summary("com.tencent.mm").appIdToRules.getValue("com.tencent.mm").map { it.key })
+    }
+
+    @Test fun pausedMomentsBackCannotMatchOrDispatchAfterItsPrerequisiteSucceeds() = runBlocking {
+        val loaded = momentsSubscription()
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten(),
+            RuleRuntime(now = { 10_000L }), { null }, { _, _ -> true })
+        val summary = graph.summary("com.tencent.mm")
+        summary.appIdToRules.getValue("com.tencent.mm").single { it.key == 1 }.trigger()
+        val matchedKeys = arrayListOf<Int?>()
+        val actions = arrayListOf<String?>()
+        val nodes = object : RuleQueryNodes<Int> {
+            override suspend fun root() = 1
+            override fun appId(node: Int) = "com.tencent.mm"
+            override suspend fun refresh(node: Int) = node
+            override suspend fun match(rule: ResolvedRule, node: Int): Int? {
+                matchedKeys += rule.key
+                return if (rule.key == 100) node else null
+            }
+            override suspend fun perform(rule: ResolvedRule, node: Int): ActionResult {
+                actions += rule.parameters.action
+                return ActionResult("back", true)
+            }
+        }
+        queryRules(MatchWork(1, MatchTimingPolicy(), MatchDiagnostics()) { true },
+            ForegroundRuleSnapshot(TopActivity("com.tencent.mm"), false, summary), nodes,
+            null, false, { true }, { _, _, _ -> }, {}, { _, _, _ -> })
+        assertFalse(matchedKeys.contains(100))
+        assertTrue(matchedKeys.contains(25))
+        assertTrue(actions.isEmpty())
+    }
+
+    @Test fun bundledMomentsBackTextAndRuleRemainButCannotEnterTheExecutionList() {
+        val loaded = GkdNativeLoader.load(File("src/main/assets/gkd.json5").readText())
+        val group = loaded.subscription.apps.single { it.id == "com.tencent.mm" }.groups.single { it.key == 0 }
+        val back = group.rules.single { it.key == 100 }
+        assertEquals("⑤误触后-按[返回键]", back.name)
+        assertEquals("back", back.action)
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten() + loaded.global,
+            RuleRuntime(now = { 10_000L }), { null }, { _, _ -> true })
+        val rules = graph.summary("com.tencent.mm").appIdToRules.getValue("com.tencent.mm")
+        assertFalse(rules.any { it.g.group.key == 0 && it.key == 100 })
+        assertTrue(rules.any { it.g.group.key == 0 && it.key == 50 })
+        assertTrue(rules.any { it.g.group.key == 35 && it.key == 0 })
     }
 
     @Test fun anyMatchesStaysOneExecutionWithOriginalPrerequisite() {

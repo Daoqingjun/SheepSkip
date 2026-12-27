@@ -15,6 +15,122 @@ class StructuredRunLogTest {
         fun log(runId: String = "test-run") = StructuredRunLog({ wall }, { monotonic }, runId)
     }
 
+    @Test fun nativeCacheEvidenceHasExportableFixedCountersAndNoExtraNodeReads() {
+        val source = java.io.File("src/main/java/com/sheepskip/app/data/StructuredRunLog.kt").readText()
+        assertTrue(source.contains("enum class NativeCacheReason"))
+        assertTrue(source.contains("put(\"nativeCacheCounts\""))
+        val host = java.io.File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
+        assertTrue(host.contains("onCleared = cacheObserver"))
+        assertTrue(host.contains("NativeCacheReason.ROOT_CACHE_EXPIRED"))
+        assertTrue(host.contains("NativeCacheReason.ROOT_EVENT_STARTED"))
+        val context = java.io.File("src/main/java/li/gkd/app/matching/query/A11yQueryContext.kt").readText()
+        assertTrue(context.contains("onCleared: ((NodeCacheClearObservation) -> Unit)? = null"))
+    }
+
+    @Test fun cacheCountsRemainExactWhenSamplesAreSuppressedAndKeysAreFixed() {
+        val clock = Clock()
+        val log = clock.log()
+        repeat(10_000) { log.nativeCache(NativeCacheReason.CLEAR_EVENT_WITHOUT_SOURCE,
+            arrayOf("taskId" to it, "pageToken" to it)) }
+        log.nativeCache(NativeCacheReason.CLEAR_ROOT_SOURCE, emptyArray())
+        var snapshot = log.snapshot()
+        assertEquals(10_000L, snapshot.nativeCacheCounts[NativeCacheReason.CLEAR_EVENT_WITHOUT_SOURCE.ordinal])
+        assertEquals(1L, snapshot.nativeCacheCounts[NativeCacheReason.CLEAR_ROOT_SOURCE.ordinal])
+        assertEquals(2, snapshot.sampleKeyCount)
+        assertEquals(2, snapshot.diagnostics.records.size)
+        assertEquals(9_999L, snapshot.sampledOut)
+        clock.monotonic += 2_000
+        log.nativeCache(NativeCacheReason.CLEAR_EVENT_WITHOUT_SOURCE, emptyArray())
+        snapshot = log.snapshot()
+        assertEquals(10_001L, snapshot.nativeCacheCounts[NativeCacheReason.CLEAR_EVENT_WITHOUT_SOURCE.ordinal])
+        assertEquals(3, snapshot.diagnostics.records.size)
+        assertEquals(2, snapshot.sampleKeyCount)
+    }
+
+    @Test fun cacheIntervalIsNotTheFiveMinuteStreamAndFreezeStaysStable() {
+        val clock = Clock()
+        val log = clock.log()
+        log.nativeCache(NativeCacheReason.CLEAR_LOCAL_SOURCE, emptyArray())
+        clock.monotonic += 400_000
+        clock.wall -= 10_000
+        log.setEnabled(true) // Effective true->true must not reset cumulative evidence.
+        val frozen = log.snapshot()
+        assertTrue(frozen.diagnostics.records.isEmpty())
+        val meta = Json.parseToJsonElement(frozen.metadata(0, 0, 3_000)).jsonObject
+            .getValue("nativeCacheCounts").jsonObject
+        assertEquals("current_process_effective_log_enabled_interval", meta.getValue("scope").jsonPrimitive.content)
+        assertEquals(100_000L, meta.getValue("startedAt").jsonPrimitive.long)
+        assertEquals(400_000L, meta.getValue("intervalMs").jsonPrimitive.long)
+        assertEquals(1L, meta.getValue("counts").jsonObject.getValue("clear_local_source").jsonPrimitive.long)
+        log.nativeCache(NativeCacheReason.CLEAR_LOCAL_SOURCE, emptyArray())
+        log.setEnabled(false)
+        log.nativeCache(NativeCacheReason.CLEAR_LOCAL_SOURCE, emptyArray())
+        assertTrue(log.snapshot().nativeCacheCounts.all { it == 0L })
+        assertNull(log.snapshot().nativeCacheStartedAt)
+        assertEquals(1L, frozen.nativeCacheCounts[NativeCacheReason.CLEAR_LOCAL_SOURCE.ordinal])
+        clock.wall = 200_000
+        log.setEnabled(true)
+        log.nativeCache(NativeCacheReason.CLEAR_NONE, emptyArray())
+        assertEquals(200_000L, log.snapshot().nativeCacheStartedAt)
+        assertEquals(0L, log.snapshot().nativeCacheIntervalMs)
+        assertEquals(1L, log.snapshot().nativeCacheCounts.sum())
+    }
+
+    @Test fun cacheSamplesOnlyExportScalarCountsWithoutPageContent() {
+        val log = Clock().log()
+        log.nativeCache(NativeCacheReason.CLEAR_ROOT_SOURCE, arrayOf(
+            "taskId" to 4L, "pageToken" to 6, "byEvent" to true, "hasSource" to true,
+            "childBefore" to 100, "parentBefore" to 90, "indexBefore" to 80,
+            "childAfter" to 0, "parentAfter" to 0, "indexAfter" to 0, "rebuilt" to false,
+            "text" to "private", "node" to object { override fun toString(): String = error("no node serialization") }))
+        val fields = Json.parseToJsonElement(log.snapshot().diagnostics.records.single())
+            .jsonObject.getValue("fields").jsonObject
+        assertEquals(100L, fields.getValue("childBefore").jsonPrimitive.long)
+        assertEquals(0L, fields.getValue("parentAfter").jsonPrimitive.long)
+        assertEquals("clear_root_source", fields.getValue("reason").jsonPrimitive.content)
+        assertEquals("true", fields.getValue("hasSource").jsonPrimitive.content)
+        assertFalse(fields.containsKey("text") || fields.containsKey("node"))
+    }
+
+    @Test fun rootAndQueryCountsAreDistinctAndCounterStorageIsBounded() {
+        val log = Clock().log()
+        repeat(3) { log.nativeCache(NativeCacheReason.ROOT_CALL, emptyArray()) }
+        log.nativeCache(NativeCacheReason.ROOT_COALESCED, emptyArray())
+        log.nativeCache(NativeCacheReason.ROOT_STARTED, emptyArray())
+        log.nativeCache(NativeCacheReason.ROOT_ACCEPTED, emptyArray())
+        val before = log.snapshot()
+        assertEquals(0L, before.nativeCacheCounts[NativeCacheReason.QUERY_STARTED.ordinal])
+        log.nativeCache(NativeCacheReason.QUERY_STARTED, emptyArray())
+        NativeCacheReason.entries.forEach { reason ->
+            repeat(10) { log.nativeCache(reason, arrayOf("pageToken" to it)) }
+        }
+        val after = log.snapshot()
+        assertEquals(NativeCacheReason.entries.size, after.nativeCacheCounts.size)
+        assertEquals(NativeCacheReason.entries.size, after.sampleKeyCount)
+        assertEquals(0L, before.nativeCacheCounts[NativeCacheReason.QUERY_STARTED.ordinal])
+    }
+
+    @Test fun cacheObservationKeepsOriginalShortCircuitAndDoesNotReadNodesForLogging() {
+        val host = java.io.File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
+        val root = host.substringAfter("private fun queryRootNode()").substringBefore("private fun request(")
+        val ordered = listOf("root == null", "root.page !== input.page", "context.queryPage != null",
+            "root.node.isExpired(1000)", "input.isCurrentWindow(root.node.windowId, root.node.packageName?.toString())")
+        ordered.zipWithNext().forEach { (a, b) -> assertTrue(root.indexOf(a) in 0 until root.indexOf(b)) }
+        assertEquals(1, Regex("root.node.isExpired").findAll(root).count())
+        assertEquals(1, Regex("root.node.windowId").findAll(root).count())
+        assertEquals(1, Regex("root.node.packageName").findAll(root).count())
+        assertTrue(root.contains("queryRoot = root.takeIf"))
+        val observer = host.substringAfter("val cacheObserver:").substringBefore("if (!context.clearOldAppNodeCache")
+        listOf("readRoot(", "takeSource(", ".packageName", ".windowId", ".text", ".snapshot(")
+            .forEach { assertFalse(observer.contains(it)) }
+        assertTrue(observer.contains("if (!RunLog.isEnabled()) null"))
+        val context = java.io.File("src/main/java/li/gkd/app/matching/query/A11yQueryContext.kt").readText()
+        assertTrue(context.contains("val before = if (onCleared != null) cacheSizes() else null"))
+        val clear = context.substringAfter("fun clearNodeCache(").substringBefore("private var lastAppChangeTime")
+        assertTrue(clear.indexOf("} catch (_: Exception)") < clear.lastIndexOf("onCleared(NodeCacheClearObservation("))
+        assertEquals(1, Regex("parentCache\\[eventNode\\]").findAll(clear).count())
+    }
+
     @Test fun adAdmissionEvidenceKeepsAreasAndCodesButNotNodeText() {
         val log = Clock().log()
         log.sampleEvent("ad", 2000L, "native.action", arrayOf(

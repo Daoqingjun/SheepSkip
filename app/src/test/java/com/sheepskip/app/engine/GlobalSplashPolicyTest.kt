@@ -9,15 +9,147 @@ class GlobalSplashPolicyTest {
     private fun broadRules(): List<Rule> = GkdNativeLoader.load(
         java.io.File("src/main/assets/gkd.json5").readText()).global.filter(GlobalSplashPolicy::guardsBroadTarget)
 
-    @Test fun broadCornerGeometryUsesStrictPixelAndPositionBoundaries() {
+    @Test fun kugouLocalDefaultOnlyRemovesItsKnownMainSubscriptionShadowing() {
+        val loaded = localDefaultFixture()
+        val raw = loaded.subscription
+        val group = raw.globalGroups.first()
+        val exclusions = raw.globalGroupAppGroupNameDisableMap
+        val effective = GlobalSplashPolicy.localDefaultSubscription(raw, group, "main")
+        assertNotSame(raw, effective)
+        assertEquals(exclusions.getValue(0) - "com.kugou.android", effective.globalGroupAppGroupNameDisableMap[0])
+        assertEquals(exclusions[1], effective.globalGroupAppGroupNameDisableMap[1])
+        assertSame(raw.apps, effective.apps)
+        assertSame(raw.globalGroups, effective.globalGroups)
+        assertSame(group.rules, effective.globalGroups.first().rules)
+        assertSame(exclusions, raw.globalGroupAppGroupNameDisableMap)
+        assertTrue("original remains shadowed", "com.kugou.android" in exclusions.getValue(0))
+        assertSame(raw, GlobalSplashPolicy.localDefaultSubscription(raw, group, "aux:seed-667"))
+        assertSame(raw, GlobalSplashPolicy.localDefaultSubscription(raw, raw.globalGroups[1], "main"))
+        val otherId = raw.copy(id = 123L)
+        assertSame(otherId, GlobalSplashPolicy.localDefaultSubscription(otherId, group, "main"))
+        val renamedGroup = group.copy(name = "开屏广告-其它")
+        val renamed = raw.copy(globalGroups = listOf(renamedGroup))
+        assertSame(renamed, GlobalSplashPolicy.localDefaultSubscription(renamed, renamedGroup, "main"))
+        val noShadow = raw.copy(apps = emptyList())
+        assertSame(noShadow, GlobalSplashPolicy.localDefaultSubscription(noShadow, group, "main"))
+        val inherited = noShadow.copy(originalGlobalExclusions = exclusions)
+        assertSame(inherited, GlobalSplashPolicy.localDefaultSubscription(inherited, group, "main"))
+    }
+
+    @Test fun kugouLocalDefaultUsesNativePageAndVersionChecksNotManualInclusion() {
+        val loaded = localDefaultFixture(
+            "activityIds:['.Start'],excludeActivityIds:['.StartBlocked'],versionCode:{include:[5]}",
+            "apps:[{id:'com.kugou.android',activityIds:['.RuleStart'],excludeActivityIds:['.RuleStartBlocked']}],")
+        val raw = loaded.subscription
+        fun catalog(version: Int = 5) = GkdExecutionCatalog(listOf(raw),
+            loaded.byApp.values.flatten() + loaded.global, li.gkd.app.rule.RuleRuntime(now = { 10_000L }),
+            { id -> li.gkd.app.model.AppInfo(id, id, version, "$version", false, 0, false, 0) }, { _, _ -> true })
+        val graph = catalog()
+        val native = graph.definitions.globalRules.single { it.group.key == 0 }
+        assertTrue(native.matchActivity("com.kugou.android", "com.kugou.android.RuleStart"))
+        assertFalse(native.matchActivity("com.kugou.android", "com.kugou.android.Start"))
+        assertFalse(native.matchActivity("com.kugou.android", "com.kugou.android.Home"))
+        assertFalse(native.matchActivity("com.kugou.android", "com.kugou.android.RuleStartBlocked"))
+        assertFalse(catalog(6).definitions.globalRules.single { it.group.key == 0 }
+            .matchActivity("com.kugou.android", "com.kugou.android.RuleStart"))
+        assertTrue(native.excludeData.appIds.isEmpty())
+        assertSame(raw.globalGroups.first().rules.first(), native.rule)
+        assertSame(loaded.global.first(), graph.identities.getValue(native))
+        assertEquals(0, native.index)
+        assertTrue(native.groupExcludeAppIds.containsAll(listOf("com.kugou.concept", "com.kugou.android.beta", "other.app")))
+        for (pkg in listOf("com.kugou.concept", "com.kugou.android.beta", "other.app"))
+            assertFalse(pkg, native.matchActivity(pkg, "$pkg.Home"))
+        assertFalse(graph.definitions.globalRules.single { it.group.key == 1 }
+            .matchActivity("com.kugou.android", "com.kugou.android.RuleStart"))
+        assertSame(raw, graph.definitions.globalRules.single { it.group.key == 1 }.rawSubs)
+        assertTrue(graph.definitions.appIdToRules.getValue("com.kugou.android").all { it.rawSubs === raw })
+        val aux = GkdNativeLoader.adapt(raw, "aux:seed-667")
+        val auxiliary = GkdExecutionCatalog(listOf(RuleRepository.SourceSubscription("aux:seed-667", raw)),
+            aux.byApp.values.flatten() + aux.global, li.gkd.app.rule.RuleRuntime(now = { 10_000L }),
+            { null }, { _, _ -> true })
+        assertFalse(auxiliary.definitions.globalRules.single { it.group.key == 0 }
+            .matchActivity("com.kugou.android", "com.kugou.android.RuleStart"))
+    }
+
+    @Test fun kugouLocalDefaultDoesNotOverrideAuthorDisabledPackageOrNativeRuleExclusions() {
+        val disabled = localDefaultFixture("enable:false")
+        val raw = disabled.subscription
+        assertSame(raw, GlobalSplashPolicy.localDefaultSubscription(raw, raw.globalGroups.first(), "main"))
+        val graph = GkdExecutionCatalog(listOf(raw), disabled.byApp.values.flatten() + disabled.global,
+            li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null }, { _, _ -> true })
+        assertFalse(graph.definitions.globalRules.single { it.group.key == 0 }
+            .matchActivity("com.kugou.android", "com.kugou.android.Home"))
+        val excluded = localDefaultFixture(ruleProps = "excludeMatches:'[text=\"do not skip\"]',")
+        val guarded = GkdExecutionCatalog(listOf(excluded.subscription),
+            excluded.byApp.values.flatten() + excluded.global, li.gkd.app.rule.RuleRuntime(now = { 10_000L }),
+            { null }, { _, _ -> true }).definitions.globalRules.single { it.group.key == 0 }
+        assertSame(excluded.subscription.globalGroups.first().rules.first(), guarded.rule)
+        assertEquals(listOf("[text=\"do not skip\"]"), guarded.rule.excludeMatches)
+    }
+
+    private fun localDefaultFixture(appProps: String = "", ruleProps: String = ""): GkdNativeLoader.Loaded =
+        GkdNativeLoader.load("""{id:667,name:'test',version:1,globalGroups:[
+            {key:0,name:'开屏广告-全局',disableIfAppGroupMatch:'开屏广告',
+                apps:[{id:'com.kugou.android'${if (appProps.isEmpty()) "" else ",$appProps"}}],
+                rules:[{key:0,${ruleProps}matches:'[text="跳过"]'}]},
+            {key:1,name:'开屏广告-其它',disableIfAppGroupMatch:'开屏广告',rules:[{matches:'[text="skip"]'}]}],
+            apps:[${listOf("com.kugou.android", "com.kugou.concept", "com.kugou.android.beta", "other.app").joinToString(",") {
+                "{id:'$it',groups:[{key:0,name:'开屏广告',rules:[{matches:'[text=\"专属\"]'}]}]}"
+            }}]}""")
+
+    @Test fun generatedLabelsAndGlobalAdmissionDoNotClassifyButtonsByPixelDimensions() {
+        val selector = checkNotNull(GlobalSplashPolicy.customLabelSelector(setOf("略过")))
+        assertFalse(selector.contains("width"))
+        assertFalse(selector.contains("height"))
+        for ((width, height) in listOf(1080 to 2400, 2400 to 1080, 2880 to 1800, 720 to 900)) {
+            for (scale in listOf(1, 2, 4)) {
+                val small = GlobalSplashPolicy.Box(1, 1, 2, 2)
+                val large = GlobalSplashPolicy.Box(0, 0, width / 3, height / 4)
+                for (b in listOf(small, large)) {
+                    val target = GlobalSplashPolicy.Box(b.left * scale, b.top * scale, b.right * scale, b.bottom * scale)
+                    assertNull("$width x $height scale=$scale target=$b",
+                        GlobalSplashPolicy.broadGeometryRejection(width * scale, height * scale, target))
+                }
+            }
+        }
+    }
+    @Test fun newlyGeneratedLearnedLabelsNeverAddPhysicalWidthOrHeightFilters() {
+        val engine = java.io.File("src/main/java/com/sheepskip/app/engine/RuleEngine.kt").readText()
+        val generated = engine.substringAfter("val textSelector = text?.let { raw ->").substringBefore("val rule = when")
+        assertTrue(generated.contains("[text.length<10]"))
+        assertFalse(generated.contains("[width"))
+        assertFalse(generated.contains("[height"))
+        val migration = java.io.File("src/main/java/com/sheepskip/app/SkipApp.kt").readText()
+            .substringAfter("private fun normalizeLearnedSkipTexts()").substringBefore("private fun ")
+        assertFalse(migration.contains("[width"))
+        assertFalse(migration.contains("[height"))
+        assertTrue("native user definitions remain authoritative", migration.contains("r.nativeRuleJson != null"))
+    }
+    @Test fun djcityUsesIdentityAndStructureRatherThanLeafOrCapsuleSize() {
+        val pkg = SplashNodeClickPolicy.DJCITY
+        for ((width, height) in listOf(1080 to 2400, 2400 to 1080, 2880 to 1800, 720 to 900)) {
+            val leaf = SplashNodeClickPolicy.Target(pkg, 7, "pkg:id/skip",
+                GlobalSplashPolicy.Box(0, 0, width / 2, height / 2), "跳过", null, 0,
+                true, true, true, false, false, true)
+            assertTrue(SplashNodeClickPolicy.accepts(leaf, leaf, pkg, 7, width, height))
+            val text = leaf.copy(clickable = false, supportsClick = false)
+            val capsule = leaf.copy(text = null, childCount = 1,
+                bounds = GlobalSplashPolicy.Box(0, 0, width * 3 / 4, height * 3 / 4))
+            assertTrue(SplashNodeClickPolicy.acceptsCapsule(text, text, capsule, capsule,
+                listOf(text), listOf(text), pkg, 7, width, height))
+            val bad = text.copy(text = "查看详情")
+            assertFalse(SplashNodeClickPolicy.acceptsCapsule(bad, bad, capsule, capsule,
+                listOf(bad), listOf(bad), pkg, 7, width, height))
+        }
+    }
+    @Test fun broadCornerGeometryKeepsViewportAndRelativePositionButNotButtonSizeLimits() {
         fun allowed(box: GlobalSplashPolicy.Box) = GlobalSplashPolicy.broadGeometryRejection(1080, 2400, box) == null
         assertTrue(allowed(GlobalSplashPolicy.Box(920, 70, 1040, 130)))
         assertTrue(allowed(GlobalSplashPolicy.Box(30, 2100, 160, 2180)))
-        assertTrue(allowed(GlobalSplashPolicy.Box(10, 10, 549, 334))) // width539, height324
-        assertFalse(allowed(GlobalSplashPolicy.Box(10, 10, 550, 334))) // width540
-        assertFalse(allowed(GlobalSplashPolicy.Box(10, 10, 100, 335))) // height325
-        assertFalse(allowed(GlobalSplashPolicy.Box(10, 10, 29, 29)))
-        assertTrue(allowed(GlobalSplashPolicy.Box(10, 10, 30, 29)))
+        for (box in listOf(GlobalSplashPolicy.Box(10, 10, 549, 334),
+            GlobalSplashPolicy.Box(10, 10, 550, 334), GlobalSplashPolicy.Box(10, 10, 100, 335),
+            GlobalSplashPolicy.Box(10, 10, 29, 29), GlobalSplashPolicy.Box(10, 10, 30, 29)))
+            assertTrue("button dimensions are not a matching condition: $box", allowed(box))
         for (cx in listOf(432, 540, 648)) {
             assertFalse(allowed(GlobalSplashPolicy.Box(cx - 40, 100, cx + 40, 160)))
         }

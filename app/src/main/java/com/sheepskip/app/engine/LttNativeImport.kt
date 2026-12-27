@@ -11,6 +11,8 @@ internal object LttNativeImport {
     private val bounds = Regex("-?\\d+\\s*,\\s*-?\\d+\\s*,\\s*-?\\d+\\s*,\\s*-?\\d+(?:\\s*,\\s*[01])?")
     private val supported = setOf("popup_rules", "keywords", "keywords_append", "click_way_popup",
         "delay", "delay_popup", "search_times_popup", "unite_popup_rules")
+    private val globalSettings = setOf("ltt_suggestions_a", "exclude_from_recents", "hide_toast", "toast_text",
+        "foreground_service", "volume_mode", "is_main_switch_on", "show_all_apps")
 
     /** Each & operand constrains the SAME node, not independent nodes somewhere in the page. */
     private fun selector(value: String, includeDescription: Boolean = true): String {
@@ -54,29 +56,57 @@ internal object LttNativeImport {
     }
 
     fun parse(text: String, knownPackages: Set<String>): Result {
-        val issues = arrayListOf<String>()
+        val entries = arrayListOf<Pair<String, JsonElement>>()
         val notices = linkedSetOf<String>()
-        val apps = linkedMapOf<String, MutableList<JsonObject>>()
-        val hashes = knownPackages.groupBy { it.hashCode().toString() }
-        val seen = hashSetOf<Pair<String, String>>()
-        var recognized = false
-        var accepted = 0
-        fun entry(key: String, raw: JsonElement) {
-            recognized = true
-            val pkg = if (packageName.matches(key)) key else {
-                val candidates = hashes[key].orEmpty()
-                if (candidates.size != 1) {
-                    issues.add("$key：${if (candidates.isEmpty()) "包名哈希未解析" else "包名哈希冲突"}，未转换")
-                    return
+        fun walk(value: JsonElement, depth: Int) {
+            require(depth <= 6) { "导出嵌套过深" }
+            when (value) {
+                is JsonPrimitive -> {
+                    require(value.isString) { "不是李跳跳导出" }
+                    walk(Json5.parseToJsonElement(value.content), depth + 1)
                 }
-                candidates.single()
+                is JsonArray -> value.forEach { walk(it, depth + 1) }
+                is JsonObject -> value.forEach { (key, raw) ->
+                    if (key in globalSettings) {
+                        notices.add("$key：李跳跳全局设置已忽略，不迁移、不更改羊跳跳设置")
+                    } else {
+                        require(packageName.matches(key) || key.toIntOrNull() != null) { "不是带包名或包名哈希的李跳跳导出：$key" }
+                        entries.add(key to raw)
+                    }
+                }
             }
+        }
+        walk(Json5.parseToJsonElement(text.removePrefix("\uFEFF")), 0)
+        require(entries.isNotEmpty() || notices.isNotEmpty()) { "没有识别到李跳跳应用条目" }
+        val issues = arrayListOf<String>()
+        val apps = linkedMapOf<String, MutableList<JsonObject>>()
+        // Match Java String.hashCode only against explicit names; never guess missing packages.
+        val candidates = knownPackages.filterTo(linkedSetOf(), packageName::matches)
+        entries.filter { packageName.matches(it.first) }.mapTo(candidates) { it.first }
+        val hashes = candidates.groupBy { it.hashCode().toString() }
+        val seen = hashSetOf<Pair<String, String>>()
+        var accepted = 0
+        var ignoredServiceOnly = 0
+        fun entry(key: String, raw: JsonElement) {
+            var pkg = key
             try {
                 var value = raw
                 repeat(5) {
                     if (value is JsonPrimitive && value.isString) value = Json5.parseToJsonElement(value.content)
                 }
                 val definition = value.jsonObject
+                if (definition.keys == setOf("ltt_service")) {
+                    ignoredServiceOnly++
+                    return
+                }
+                pkg = if (packageName.matches(key)) key else {
+                    val candidates = hashes[key].orEmpty()
+                    if (candidates.size != 1) {
+                        issues.add("$key：${if (candidates.isEmpty()) "包名哈希未解析" else "包名哈希冲突"}，未转换")
+                        return
+                    }
+                    candidates.single()
+                }
                 require(definition.keys.any { it in setOf("popup_rules", "keywords", "keywords_append") }) { "没有支持的规则字段" }
                 val unknown = definition.keys - supported
                 require(unknown.isEmpty()) { "规则说明未定义参数 ${unknown.joinToString()}，整包未转换" }
@@ -177,22 +207,9 @@ internal object LttNativeImport {
                 issues.add("$pkg：${e.message}，未转换")
             }
         }
-        fun walk(value: JsonElement, depth: Int) {
-            require(depth <= 6) { "导出嵌套过深" }
-            when (value) {
-                is JsonPrimitive -> {
-                    require(value.isString) { "不是李跳跳导出" }
-                    walk(Json5.parseToJsonElement(value.content), depth + 1)
-                }
-                is JsonArray -> value.forEach { walk(it, depth + 1) }
-                is JsonObject -> value.forEach { (key, raw) ->
-                    require(packageName.matches(key) || key.toIntOrNull() != null) { "不是带包名或包名哈希的李跳跳导出：$key" }
-                    entry(key, raw)
-                }
-            }
-        }
-        walk(Json5.parseToJsonElement(text), 0)
-        require(recognized) { "没有识别到李跳跳应用条目" }
+        entries.forEach { (key, raw) -> entry(key, raw) }
+        if (ignoredServiceOnly > 0) notices.add(
+            "已忽略 $ignoredServiceOnly 条仅含 ltt_service 的李跳跳应用开关；不是规则，不迁移、不更改羊跳跳服务或应用开关")
         val document = JsonObject(GkdRuleDocument.empty() + ("apps" to JsonArray(apps.map { (pkg, groups) ->
             buildJsonObject { put("id", pkg); put("groups", JsonArray(groups)) }
         })))

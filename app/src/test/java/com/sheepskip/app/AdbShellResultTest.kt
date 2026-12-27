@@ -182,7 +182,7 @@ class AdbShellResultTest {
         assertTrue(callback.contains("pendingAction = null"))
         assertTrue(callback.contains("if (adbPermissions(context, pendingPairing).isEmpty()) action()"))
         assertFalse(callback.contains("permissions.launch("))
-        assertEquals(2, Regex("withAdbPermissions(?:\\(| \\{)").findAll(tab).count() - 1)
+        assertEquals(3, Regex("withAdbPermissions(?:\\(| \\{)").findAll(tab).count() - 1)
         val permissions = source.substringAfter("private fun adbPermissions(")
         assertTrue(permissions.contains("if (pairing &&"))
         assertTrue(permissions.contains("AdbDiscovery.hasLocalNetworkPermission(context)"))
@@ -201,6 +201,119 @@ class AdbShellResultTest {
         assertTrue(submit.indexOf("discovery?.stop()") < submit.indexOf("PrivilegeService.startAdb(this)"))
         assertTrue(pair.substringAfter("fun start(ctx: Context)").substringBefore("fun stop(ctx:")
             .contains("!AdbDiscovery.hasLocalNetworkPermission(ctx)"))
+    }
+
+    @Test
+    fun pairingNotificationKeepsInputWhenDiscoveryHasNoTarget() {
+        val source = File("src/main/java/com/sheepskip/app/priv/AdbPairService.kt").readText()
+        val notification = source.substringAfter("private fun buildNotification()")
+        assertFalse(notification.contains("if (target != null && !pairing)"))
+        assertTrue(notification.contains("if (!pairing)"))
+        assertTrue(notification.contains("手动配对"))
+        assertTrue(notification.contains("配对端口 配对码"))
+    }
+
+    @Test
+    fun manualPairingUsesOnlyLoopbackAndCanStartWithoutDiscovery() {
+        val source = File("src/main/java/com/sheepskip/app/priv/AdbPairService.kt").readText()
+        val submit = source.substringAfter("private fun doPair(").substringBefore("private fun release()")
+        assertTrue(submit.contains("AdbPairInput.parse("))
+        assertTrue(submit.contains("\"127.0.0.1\""))
+        assertFalse(submit.contains("val t = target\n"))
+        val action = source.substringAfter("ACTION_SUBMIT ->").substringBefore("else -> if (!active)")
+        assertTrue(action.contains("if (!active && intent.getBooleanExtra(EXTRA_MANUAL_PAIRING, false)) startSession()"))
+        assertTrue(action.contains("stopSelf()"))
+        assertTrue(source.substringAfter("fun submit(ctx:").substringBefore("private val main")
+            .contains(".putExtra(EXTRA_MANUAL_PAIRING, true)"))
+    }
+
+    @Test
+    fun wirelessNetworkTrustIsGuidedThroughSystemSettingsNotAppPreferences() {
+        val settings = File("src/main/java/com/sheepskip/app/priv/WirelessDebuggingSettings.kt").readText()
+        assertTrue(settings.contains("fun needsNetworkConfirmation("))
+        assertTrue(settings.contains("\"adb_wifi_enabled\""))
+        assertTrue(settings.contains("Settings.Global.putInt(context.contentResolver, \"adb_wifi_enabled\", 1)"))
+        assertFalse(settings.contains("putInt(context.contentResolver, \"adb_wifi_enabled\", 0)"))
+        assertFalse(settings.contains("allowWirelessDebugging("))
+        val page = File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText()
+        assertTrue(page.contains("fun AdbNetworkTrustDialog("))
+        assertTrue(page.contains("系统的网络信任弹窗"))
+        assertTrue(page.contains("WirelessDebuggingSettings.needsNetworkConfirmation(context)"))
+        assertTrue(page.contains("showManualPair"))
+        assertTrue(page.contains("配对端口"))
+        assertFalse(page.contains("putBoolean(\"trusted"))
+    }
+
+    @Test
+    fun manualPairingKeepsAndroid11MinimumAtPageAndServiceEntryPoints() {
+        val page = File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText()
+        assertTrue(page.contains("if (showManualPair && android.os.Build.VERSION.SDK_INT >= 30)"))
+        val service = File("src/main/java/com/sheepskip/app/priv/AdbPairService.kt").readText()
+        val start = service.substringAfter("fun start(ctx:").substringBefore("fun stop(ctx:")
+        val submit = service.substringAfter("fun submit(ctx:").substringBefore("private val main")
+        listOf(start, submit).forEach {
+            assertTrue(it.indexOf("Build.VERSION.SDK_INT < 30") < it.indexOf("startForegroundService("))
+            assertTrue(it.contains("Build.VERSION.SDK_INT < 30 || !AdbDiscovery.hasLocalNetworkPermission(ctx)"))
+        }
+        val request = page.substringAfter("WirelessDebuggingSettings.NetworkRequest.REQUESTED ->")
+            .substringBefore("WirelessDebuggingSettings.NetworkRequest.OPEN_SETTINGS ->")
+        assertTrue(request.contains("networkNextStep = true"))
+        assertFalse(request.contains("showPair = true"))
+        assertFalse(request.contains("resumePairAfterNetwork = true"))
+    }
+
+    @Test
+    fun manualInputWorksWithoutDiscoveryPreservesLeadingZeroAndOverridesStalePort() {
+        val parse = com.sheepskip.app.priv.AdbPairInput
+        assertEquals(com.sheepskip.app.priv.AdbPairInput.Request(37123, "012345", true),
+            parse.parse(" 37123 012345 "))
+        assertEquals(37123, parse.parse("37123\t012345", 44444)?.port)
+        assertEquals(com.sheepskip.app.priv.AdbPairInput.Request(44444, "012345", false),
+            parse.parse("012345", 44444))
+        assertNull(parse.parse("012345"))
+        assertNull(parse.parse("012345", 0))
+    }
+
+    @Test
+    fun manualInputRejectsInvalidPortCodesAddressesAndExtraFields() {
+        val parse = com.sheepskip.app.priv.AdbPairInput
+        listOf("", "0 012345", "65536 012345", "-1 012345", "+12 012345",
+            "123456789 012345", "37a23 012345", "37123 12345", "37123 1234567",
+            "37123 １２３４５６", "192.168.1.2:37123 012345", "37123 012345 extra")
+            .forEach { assertNull(it, parse.parse(it, 44444)) }
+        assertEquals(1, parse.parse("1 000001")?.port)
+        assertEquals(65535, parse.parse("65535 999999")?.port)
+    }
+
+    @Test
+    fun networkConfirmationRetriesAfterCancellationButSkipsAlreadyEnabledNetwork() {
+        val settings = com.sheepskip.app.priv.WirelessDebuggingSettings
+        var writes = 0
+        val enable = { writes++; true }
+        repeat(2) {
+            // 系统未信任/取消后仍是关闭；每次用户主动点击都能重新请求。
+            assertEquals(com.sheepskip.app.priv.WirelessDebuggingSettings.NetworkRequest.REQUESTED,
+                settings.requestNetworkConfirmation(false, true, enable))
+        }
+        assertEquals(2, writes)
+        repeat(2) {
+            assertEquals(com.sheepskip.app.priv.WirelessDebuggingSettings.NetworkRequest.READY,
+                settings.requestNetworkConfirmation(true, true, enable))
+        }
+        assertEquals(2, writes)
+    }
+
+    @Test
+    fun networkConfirmationFallsBackToSettingsWithoutPermissionOrWhenWriteFails() {
+        val settings = com.sheepskip.app.priv.WirelessDebuggingSettings
+        val fallback = com.sheepskip.app.priv.WirelessDebuggingSettings.NetworkRequest.OPEN_SETTINGS
+        assertEquals(fallback, settings.requestNetworkConfirmation(false, false) {
+            fail("没有 WSS 不得写系统开关"); true
+        })
+        assertEquals(fallback, settings.requestNetworkConfirmation(false, true) { false })
+        assertEquals(fallback, settings.requestNetworkConfirmation(false, true) { throw SecurityException() })
+        assertEquals(com.sheepskip.app.priv.WirelessDebuggingSettings.NetworkRequest.READY,
+            settings.requestNetworkConfirmation(true, false) { fail("已开启不得重写"); true })
     }
 
     private fun decode(bytes: ByteArray) = AdbConnectionClient.decodeShell(ByteArrayInputStream(bytes))

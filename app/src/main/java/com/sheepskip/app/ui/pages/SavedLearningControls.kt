@@ -10,9 +10,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import com.sheepskip.app.ui.AppIcon
 import com.sheepskip.app.ui.LSCard
 import com.sheepskip.app.ui.TinyBadge
@@ -82,21 +84,15 @@ internal enum class LearningStatus(val label: String) {
 }
 
 internal fun LearningSnapshotStore.Entry.status(settings: Settings, rules: List<Rule>): LearningStatus {
-    val base = "learned:$appId:snapshot:$savedAt"
-    val active = rules.any { rule ->
-        val origin = GkdRuleDocument.snapshotOrigin(rule)
-        val linked = if (recording) rule.id == recordingRuleId else
-            origin == base || origin == "$base:underlay" ||
-                (origin.startsWith("$base:window:") && origin.substringAfter(":window:").toIntOrNull() != null) ||
-                rule.nativeRuleJson?.let(GkdRuleDocument::parse)?.get("_sheepskip")?.let {
-                    (it as? kotlinx.serialization.json.JsonObject)?.get("snapshotOrigins")
-                }?.let { it as? kotlinx.serialization.json.JsonArray }?.any {
-                    val value = (it as? kotlinx.serialization.json.JsonPrimitive)?.content
-                    value == base || value == "$base:underlay" || value?.startsWith("$base:window:") == true
-                } == true
-        linked && rule.pkg == appId && settings.isAppEnabled(appId) && settings.isRuleConfiguredEnabled(rule)
+    val linked = rules.filter { rule ->
+        if (recording) rule.pkg == appId && rule.id == recordingRuleId else
+            com.sheepskip.app.engine.SnapshotRuleRestore.linked(rule, appId, savedAt)
     }
-    return if (active) LearningStatus.ACTIVE else LearningStatus.SAVED
+    return when {
+        linked.any { settings.isAppEnabled(appId) && settings.isRuleConfiguredEnabled(it) } -> LearningStatus.ACTIVE
+        linked.isNotEmpty() -> LearningStatus.SAVED
+        else -> LearningStatus.DRAFT
+    }
 }
 
 internal fun LearningSnapshotStore.Entry.detail() = if (recording) "第 $step 步"
@@ -106,9 +102,11 @@ internal fun LearningSnapshotStore.Entry.detail() = if (recording) "第 $step �
 internal fun LearningCard(
     pkg: String, name: String, status: LearningStatus, detail: String, time: Long,
     editLabel: String, deleteLabel: String, enabled: Boolean, blocked: Boolean,
-    onEdit: () -> Unit, onDelete: () -> Unit, issue: String? = null, onShare: (() -> Unit)? = null
+    onEdit: () -> Unit, onDelete: () -> Unit, issue: String? = null, onShare: (() -> Unit)? = null,
+    editUnavailableReason: String? = null
 ) {
     val c = ls
+    val context = LocalContext.current
     val stamp = remember(time) { SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date(time)) }
     LSCard(padding = 0.dp) {
         // Keep the 44dp touch target; its 11dp inset belongs inside the card's right margin.
@@ -132,6 +130,15 @@ internal fun LearningCard(
             if (onShare != null) Icon(Icons.Outlined.Share, "分享快照",
                 Modifier.size(44.dp).clickable(enabled = enabled, onClick = onShare).padding(11.dp), tint = c.textTertiary)
             if (!blocked && enabled) RuleEditButton(editLabel, onEdit)
+            else if (editUnavailableReason != null) {
+                // 保留入口的位置；此处只解释原因，不绕过采集或白名单的编辑限制。
+                IconButton(onClick = {
+                    android.widget.Toast.makeText(context, editUnavailableReason, android.widget.Toast.LENGTH_SHORT).show()
+                }) {
+                    Icon(Icons.Filled.Edit, "$editLabel，暂不可编辑：$editUnavailableReason",
+                        tint = c.textTertiary.copy(alpha = .5f), modifier = Modifier.size(18.dp))
+                }
+            }
             Icon(Icons.Outlined.Delete, deleteLabel, Modifier.size(44.dp)
                 .clickable(enabled = enabled, onClick = onDelete).padding(11.dp), tint = c.textTertiary)
         }
@@ -140,9 +147,12 @@ internal fun LearningCard(
 
 @Composable
 internal fun SavedLearningControls(settings: Settings, idle: Boolean, onOpen: (Long) -> Unit,
-    list: SnapshotListState, learned: List<Rule>): androidx.compose.foundation.lazy.LazyListScope.() -> Unit {
+    list: SnapshotListState, learned: List<Rule>,
+    inactiveEditReason: String = "请先停止快照学习或录制后再编辑"
+): androidx.compose.foundation.lazy.LazyListScope.() -> Unit {
     val context = LocalContext.current
-    val rulesByApp = remember(learned) { learned.groupBy { it.pkg } }
+    // Rule.equals is ID-only: do not memoize away updated snapshot aliases or native fields.
+    val rulesByApp = learned.groupBy { it.pkg }
     val archive = remember { LearningSnapshotStore(context.noBackupFilesDir) }
     val revision by LearningSnapshotStore.revision.collectAsState()
     val notice by LearningSnapshotStore.notice.collectAsState()
@@ -165,7 +175,8 @@ internal fun SavedLearningControls(settings: Settings, idle: Boolean, onOpen: (L
                     val file = com.sheepskip.app.engine.SnapshotShareFiles.write(context.cacheDir, snapshot,
                         includeScreenshot = snapshot.screenshotPng != null,
                         versionName = com.sheepskip.app.BuildConfig.VERSION_NAME,
-                        versionCode = com.sheepskip.app.BuildConfig.VERSION_CODE.toLong())
+                        versionCode = com.sheepskip.app.BuildConfig.VERSION_CODE.toLong(),
+                        appName = com.sheepskip.app.engine.AppNames.get(context, saved.appId))
                     check(archive.load(saved.savedAt) == snapshot) { "快照已变化，请重新分享" }
                     file
                 }
@@ -227,15 +238,24 @@ internal fun SavedLearningControls(settings: Settings, idle: Boolean, onOpen: (L
                     com.sheepskip.app.engine.AppNames.get(context, saved.appId).ifBlank { saved.appId }
                 }
             }
+            val blocked = settings.isWhitelisted(saved.appId)
+            val editUnavailableReason = when {
+                blocked -> "该应用已加入白名单，请先移出白名单后再编辑"
+                !idle -> inactiveEditReason
+                !ready -> "正在读取快照，请稍后再编辑"
+                sharing != null -> "正在生成快照分享包，请稍后再编辑"
+                else -> null
+            }
             LearningCard(
                 pkg = saved.appId, name = label ?: saved.appId,
                 status = saved.status(settings, rulesByApp[saved.appId].orEmpty()),
                 detail = saved.detail(), time = saved.savedAt,
                 editLabel = if (saved.recording) "编辑录制规则" else "编辑快照", deleteLabel = "删除快照",
-                enabled = idle && ready && sharing == null, blocked = settings.isWhitelisted(saved.appId),
+                enabled = idle && ready && sharing == null, blocked = blocked,
                 onEdit = { onOpen(saved.savedAt) }, onDelete = { deleting = saved.savedAt },
                 issue = if (sharing == saved.savedAt) "正在生成快照分享包…" else null,
-                onShare = if (saved.recording) null else ({ share(saved) })
+                onShare = if (saved.recording) null else ({ share(saved) }),
+                editUnavailableReason = editUnavailableReason
             )
         }
     }
@@ -290,11 +310,28 @@ internal fun SnapshotLearningPage(settings: Settings, store: Store, savedAt: Lon
         val labels = remember(saved) { saved.windowLabels() }
         val layer = remember(saved, windowIndex) { saved.windowLayer(windowIndex) }
         key(savedAt, windowIndex) {
-        SnapshotEditor(layer, isCurrent, windowIndex > 0,
+        var restored by remember(layer) { mutableStateOf<List<com.sheepskip.app.engine.SnapshotRuleRestore.Saved>?>(null) }
+        var restoreError by remember(layer) { mutableStateOf<String?>(null) }
+        LaunchedEffect(layer) {
+            try {
+                restored = withContext(Dispatchers.IO) {
+                    com.sheepskip.app.engine.SnapshotRuleRestore.restore(layer, store.nativeRuleSnapshot().models, windowIndex > 0)
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) { restoreError = "已保存规则读取失败，请返回后重试" }
+        }
+        if (restored == null) {
+            BackHandler(enabled = isCurrent, onBack = onBack)
+            SubpageHeader("快照选点", onBack, rememberScrollState()) { top ->
+                Column(Modifier.padding(top = top, start = LsSpace.page, end = LsSpace.page)) {
+                    SubpageIntro(restoreError ?: "正在恢复已保存规则…")
+                }
+            }
+        } else SnapshotEditor(layer, isCurrent, windowIndex > 0, checkNotNull(restored), settings,
             labels.mapIndexed { index, label -> label to (index == 0 || saved.windows.isEmpty() ||
                 saved.windows.filter { it.windowId != saved.selectedWindow }[index - 1].tree != null) },
             windowIndex, { windowIndex = it },
-            onClose = onBack, onSave = { id, candidate, edited, mode, expected ->
+            onClose = onBack, onSave = { id, candidate, edited, mode, expected, previous ->
             val persisted = withContext(Dispatchers.IO) {
                 check(archive.load(saved.savedAt) == saved) { "快照已变化，请重新打开" }
                 require(!settings.isWhitelisted(edited.pkg)) { "白名单应用不能学习" }
@@ -305,7 +342,11 @@ internal fun SnapshotLearningPage(settings: Settings, store: Store, savedAt: Lon
                 check(!settings.captureEnabled && !settings.silentMode && !settings.isWhitelisted(candidate.pkg)) {
                     "请先检查白名单、静默模式和录制状态"
                 }
-                val persisted = store.saveSnapshotRule(edited.copy(appName = name), mode, expected)
+                val persisted = if (previous == null) store.saveSnapshotRule(edited.copy(appName = name), mode, expected) else {
+                    store.changeCustomRule(previous, GkdRuleDocument.customEdit(edited))
+                    (context.applicationContext as com.sheepskip.app.SkipApp).repo.reloadLocal()
+                    store.nativeRuleSnapshot().models.single { it.pkg == previous.pkg && it.id == previous.id }
+                }
                 val repo = (context.applicationContext as com.sheepskip.app.SkipApp).repo
                 check(repo.localRulesError == null) { "规则已写入，但重新加载失败，请到自定义名单检查" }
                 val learned = repo.localLearned()
@@ -362,6 +403,7 @@ private fun RecordingHistoryPage(history: com.sheepskip.app.engine.RecordingHist
                                 val repo=(context.applicationContext as com.sheepskip.app.SkipApp).repo
                                 val live=repo.localLearned().firstOrNull { it.id==original.id && it.pkg==original.pkg }
                                 check(live==null || GkdRuleDocument.customEdit(live)==GkdRuleDocument.customEdit(original)) { "规则已在其他页面修改，请到自定义名单编辑" }
+                                edit.requireScopeAcknowledged()
                                 val changed=GkdRuleDocument.load(GkdRuleDocument.changeCustom(history.document,original,edit)).models.single()
                                 history.copy(document=GkdRuleDocument.fromModels(listOf(changed))).validate()
                                 store.upsertLearnedRule(changed)
@@ -392,19 +434,23 @@ private fun RecordingHistoryPage(history: com.sheepskip.app.engine.RecordingHist
 
 @Composable
 private fun SnapshotEditor(frame: LearningSnapshot, isCurrent: Boolean, background: Boolean,
+    savedRules: List<com.sheepskip.app.engine.SnapshotRuleRestore.Saved>, settings: Settings,
     windowLabels: List<Pair<String, Boolean>>, windowIndex: Int, switchLayer: (Int) -> Unit, onClose: () -> Unit,
-    onSave: suspend (Int, LearnCandidate, Rule, GkdRuleDocument.SnapshotSaveMode, List<Rule>?) -> Unit) {
+    onSave: suspend (Int, LearnCandidate, Rule, GkdRuleDocument.SnapshotSaveMode, List<Rule>?, Rule?) -> Unit) {
     val context = LocalContext.current
     val c = ls
     val scope = rememberCoroutineScope()
-    var selection by remember(frame) { mutableStateOf<Pair<Int,LearnCandidate>?>(null) }
+    var restored by remember(frame) { mutableStateOf(savedRules.firstOrNull()) }
+    var selection by remember(frame) { mutableStateOf(restored?.let { it.targetId to it.candidate }) }
     var selecting by remember(frame) { mutableStateOf(false) }
     var anchor by remember(frame) { mutableStateOf(false) }
     var wholeImage by remember(frame) { mutableStateOf(false) }
-    var markerId by remember(frame) { mutableStateOf<Int?>(null) }
+    var markerId by remember(frame) { mutableStateOf(restored?.markerId) }
     var saving by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf(if (frame.tree.activityId == null)
-        "系统未提供页面名，可查看保存的画面和控件，暂不能生成规则。请从应用内重新打开该页面再拍。"
+    var message by remember(frame) { mutableStateOf(if (restored != null)
+        "已恢复保存的目标、标识和规则，无需重复生成"
+        else if (frame.tree.activityId == null)
+        "本次未能确认页面名，仍可选择控件或图片标识生成规则；执行时按应用与目标条件匹配。"
         else "在静态副本中点选操作目标，不会点击原应用") }
     var screenshot by remember(frame) { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(frame) {
@@ -424,10 +470,12 @@ private fun SnapshotEditor(frame: LearningSnapshot, isCurrent: Boolean, backgrou
     }
     val scroll = rememberLazyListState()
     val picked = selection
-    val generated = remember(picked) { runCatching {
-        val source = LearnedRuleFactory.fromSnapshot(checkNotNull(picked).second, frame.savedAt, background,
-            frame.selectedWindow)
-        GkdRuleDocument.load(GkdRuleDocument.fromModels(listOf(source))).models.single()
+    val generated = remember(picked, restored?.rule?.nativeRuleJson) { runCatching {
+        restored?.rule ?: run {
+            val source = LearnedRuleFactory.fromSnapshot(checkNotNull(picked).second, frame.savedAt, background,
+                frame.selectedWindow)
+            GkdRuleDocument.load(GkdRuleDocument.fromModels(listOf(source))).models.single()
+        }
     } }
     val original = generated.getOrNull()
     var edit by remember(picked, original?.nativeRuleJson) { mutableStateOf(original?.let(GkdRuleDocument::customEdit)) }
@@ -444,6 +492,12 @@ private fun SnapshotEditor(frame: LearningSnapshot, isCurrent: Boolean, backgrou
             }
         }
     }
+    val canChooseMarker = isCurrent && picked != null && !saving && !selecting
+    val canSave = isCurrent && picked != null && original != null && edit != null && !anchor && !saving && !selecting &&
+        validation?.isSuccess == true && (restored == null || edit != original?.let(GkdRuleDocument::customEdit))
+    val missingMarker = picked?.second?.region?.evidence?.isBlank() == true ||
+        (original?.contextSelectors?.isEmpty() == true && validation?.isFailure == true)
+    val highlightMarker = canChooseMarker && restored == null && !anchor && missingMarker
     var imageChoices by remember(frame, picked) { mutableStateOf<List<SnapshotLearning.ImageMarker>?>(null) }
     var imageChoice by remember(frame, picked) { mutableStateOf<Int?>(null) }
     fun loadImageMarker(requested: Int? = null) {
@@ -509,11 +563,12 @@ private fun SnapshotEditor(frame: LearningSnapshot, isCurrent: Boolean, backgrou
         duplicate = null
         scope.launch {
             try {
+                requested.requireScopeAcknowledged()
                 val changed = pending?.first ?: withContext(Dispatchers.Default) {
                     GkdRuleDocument.load(GkdRuleDocument.changeCustom(
                         GkdRuleDocument.fromModels(listOf(base)), base, requested)).models.single()
                 }
-                onSave(target.first, target.second, changed, mode, pending?.second)
+                onSave(target.first, target.second, changed, mode, pending?.second, restored?.rule)
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (e: GkdRuleDocument.SnapshotDuplicates) {
                 val changed = pending?.first ?: GkdRuleDocument.load(GkdRuleDocument.changeCustom(
@@ -560,8 +615,29 @@ private fun SnapshotEditor(frame: LearningSnapshot, isCurrent: Boolean, backgrou
                                     color = c.textSecondary, fontSize = 12.sp)
                                 Spacer(Modifier.height(LsSpace.groupAfter))
                             }
-                            Text(if (screenshot == null) "静态控件布局" else "已保存画面",
-                                color = c.textSecondary, fontSize = 12.sp)
+                            restored?.let { saved ->
+                                Text(if (settings.isAppEnabled(saved.rule.pkg) && settings.isRuleConfiguredEnabled(saved.rule))
+                                    "规则已保存 · 已生效" else "规则已保存 · 当前未启用",
+                                    color = c.accentText, fontSize = 12.sp)
+                            }
+                            if (savedRules.size > 1 && !saving && !selecting) FlowRow(horizontalArrangement = Arrangement.spacedBy(LsSpace.listGap)) {
+                                savedRules.forEach { saved ->
+                                    OutlinePill(saved.rule.note, {
+                                        restored = saved
+                                        selection = saved.targetId to saved.candidate
+                                        markerId = saved.markerId
+                                        anchor = false; wholeImage = false
+                                        message = "已恢复保存的规则，无需重复生成"
+                                    }, small = true)
+                                }
+                            }
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(LsSpace.groupAfter)) {
+                                Text(if (screenshot == null) "静态控件布局" else "已保存画面",
+                                    modifier = Modifier.weight(1f), color = c.textSecondary, fontSize = 12.sp,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${frame.tree.nodes.size} 个节点", color = c.textTertiary, fontSize = 11.sp, maxLines = 1)
+                            }
                             Spacer(Modifier.height(4.dp))
                             Text(when {
                                 !frame.tree.complete -> "控件树不完整，仅供查看，请重新采集。"
@@ -576,16 +652,15 @@ private fun SnapshotEditor(frame: LearningSnapshot, isCurrent: Boolean, backgrou
                                     { wholeImage = !wholeImage }, small = true)
                             }
                         }
-                        Text("${frame.tree.nodes.size} 个节点", color = c.textTertiary, fontSize = 11.sp)
                     }
                     Spacer(Modifier.height(LsSpace.groupAfter))
                     // 由宽度决定高度，整张图随列表滚动；绘制和点击共享同一个画布坐标系。
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                         ControlsCanvas(frame, picked?.first, markerId, screenshot) { x,y ->
-                            if (isCurrent && frame.tree.complete && frame.tree.activityId != null && !saving && !selecting) {
+                            if (isCurrent && frame.tree.complete && !saving && !selecting) {
                                 val previous = if (anchor) selection else null
                                 val imageMode = wholeImage && previous != null
-                                if (previous == null) { selection = null; markerId = null }
+                                if (previous == null) { selection = null; markerId = null; restored = null }
                                 selecting = true
                                 message = if (previous == null) "正在核对快照中的目标…" else "正在核对标识和目标…"
                                 scope.launch {
@@ -638,7 +713,9 @@ private fun SnapshotEditor(frame: LearningSnapshot, isCurrent: Boolean, backgrou
                         Text("页面标识与目标全部满足后，才执行所选动作。", color = c.accentText, fontSize = 12.sp)
                         if (validation?.isFailure == true) Text(validation?.exceptionOrNull()?.message ?: "请补选独立标识",
                             color = c.textSecondary, fontSize = 12.sp)
-                        else if (original.contextSelectors.isEmpty()) Text("使用应用、页面及唯一按钮特征定位，可按需补选标识。", color = c.textSecondary, fontSize = 12.sp)
+                        else if (original.contextSelectors.isEmpty()) Text(if (frame.tree.activityId == null)
+                            "使用应用与唯一按钮特征定位，可按需补选标识。"
+                            else "使用应用、页面及唯一按钮特征定位，可按需补选标识。", color = c.textSecondary, fontSize = 12.sp)
                         else original.contextSelectors.forEach { condition ->
                             Text("标识条件：$condition", color = c.textSecondary, fontSize = 12.sp)
                         }
@@ -652,21 +729,33 @@ private fun SnapshotEditor(frame: LearningSnapshot, isCurrent: Boolean, backgrou
             LSCard(Modifier.fillMaxWidth().padding(horizontal = LsSpace.page, vertical = LsSpace.listGap), padding = LsSpace.listGap) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(LsSpace.listGap),
                     verticalAlignment = Alignment.CenterVertically) {
-                Button(enabled = isCurrent && picked != null && !saving && !selecting, onClick = {
-                    anchor = !anchor
-                    wholeImage = false
-                    message = if (anchor) "正在从同一弹窗智能载入图片标识…" else "已返回目标选择"
-                    if (anchor) loadImageMarker()
+                Button(enabled = canChooseMarker, onClick = {
+                    if (restored != null) {
+                        restored = null; selection = null; markerId = null; anchor = false; wholeImage = false
+                        message = "请重新选择目标；原有规则保留，确认保存前不会修改"
+                    } else {
+                        anchor = !anchor
+                        wholeImage = false
+                        message = if (anchor) "正在从同一弹窗智能载入图片标识…" else "已返回目标选择"
+                        if (anchor) loadImageMarker()
+                    }
                     scope.launch { scroll.animateScrollToItem(0) }
                 }, modifier = Modifier.weight(1f).heightIn(min = 48.dp), shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = c.choicePillBg, contentColor = c.choicePillText)) {
-                    Text(if (anchor) "取消标识" else "补选标识", fontSize = 15.sp)
+                    border = if (highlightMarker) androidx.compose.foundation.BorderStroke(2.dp, c.accentText) else null,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (highlightMarker) c.actionPillBg else c.choicePillBg,
+                        contentColor = if (highlightMarker) c.accentText else c.choicePillText)) {
+                    Text(if (restored != null) "重新选点" else if (anchor) "取消标识" else "补选标识", fontSize = 15.sp,
+                        fontWeight = if (highlightMarker) FontWeight.Bold else FontWeight.Medium)
                 }
-                Button(enabled = isCurrent && picked != null && original != null && edit != null && !anchor && !saving && !selecting &&
-                    validation?.isSuccess == true,
+                Button(enabled = canSave,
                     onClick = { submit() }, modifier = Modifier.weight(1f).heightIn(min = 48.dp), shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = c.actionPillBg, contentColor = c.accentText)) {
-                    Text(if (saving) "正在保存…" else "确认保存", fontSize = 15.sp)
+                    border = if (canSave) androidx.compose.foundation.BorderStroke(2.dp, c.accentText) else null,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (canSave) c.actionPillBg else c.choicePillBg, contentColor = c.accentText)) {
+                    Text(if (saving) "正在保存…" else if (restored != null && edit == original?.let(GkdRuleDocument::customEdit))
+                        "已保存" else "确认保存", fontSize = 15.sp,
+                        fontWeight = if (canSave) FontWeight.Bold else FontWeight.Medium)
                 }
                 }
             }

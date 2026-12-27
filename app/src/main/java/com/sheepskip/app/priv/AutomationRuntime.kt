@@ -112,7 +112,7 @@ object AutomationRuntime {
         if (AdbConnectionClient.isConnected()) return Privilege.Channel.ADB
         if (Privilege.shizukuReady()) return Privilege.Channel.SHIZUKU
         val prefs = context.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE)
-        if (!explicit) return if (prefs.getBoolean("root_authorized", false)) Privilege.Channel.ROOT else Privilege.Channel.NONE
+        if (!explicit) return if (Privilege.liveRootServer() != null) Privilege.Channel.ROOT else Privilege.Channel.NONE
         // Only an explicit start may request root. An external grant need not have a local marker.
         val result = Privilege.exec(context, Privilege.Channel.ROOT, "id", 8_000L)
         val granted = result.ok && Regex("(?:^|\\s)uid=0(?:\\D|$)").containsMatchIn(result.output)
@@ -164,10 +164,12 @@ object AutomationRuntime {
         val context = contextArg.applicationContext
         initialize(context)
         if (Build.VERSION.SDK_INT < 26) { status.value = Status(message = "自动化需要 Android 8 或更高版本"); done(false); return }
+        val privilegeTicket = if (explicit) PrivilegeService.beginStart(context) else
+            PrivilegeService.setupTicket(context) ?: run { done(false); return }
         val ticket = generation.get()
         scope.launch {
             val ok = lock.withLock {
-                if (ticket != generation.get()) return@withLock false
+                if (ticket != generation.get() || !PrivilegeService.isCurrent(privilegeTicket)) return@withLock false
                 if (active) return@withLock true
                 if (explicit) {
                     A11yRestore.invalidateRecovery()
@@ -199,13 +201,18 @@ object AutomationRuntime {
                         val channel = selectAutomationChannel(context, explicit)
                         check(channel != Privilege.Channel.NONE) { "没有可用特权通道；请连接 ADB、Shizuku，或允许 Root 授权" }
                         KeepAliveDiagnostics.record(context, "automation_start", "channel_${channel.name.lowercase()}", "starting")
-                        val result = Privilege.exec(context, channel, BinderPrivilege.nativeStarterCommand, 15_000L)
+                        check(explicit || PrivilegeService.setupTicket(context) != null) { "特权通道已停止" }
+                        val result = if (!explicit && channel == Privilege.Channel.ROOT)
+                            Privilege.execRootServer(BinderPrivilege.nativeStarterCommand, 15_000L, current = {
+                                ticket == generation.get() && PrivilegeService.isCurrent(privilegeTicket)
+                            })
+                        else Privilege.exec(context, channel, BinderPrivilege.nativeStarterCommand, 15_000L)
                         check(result.ok) { result.error ?: result.output.ifBlank { "特权 Binder 服务启动失败" } }
                         withTimeout(8_000L) {
                             BinderPrivilege.serverState.first { it != null }!!
                         }
                     }
-                    check(ticket == generation.get()) { "启动已取消" }
+                    check(ticket == generation.get() && PrivilegeService.isCurrent(privilegeTicket)) { "启动已取消" }
                     check(BinderPrivilege.checkServerPermission("android.permission.RETRIEVE_WINDOW_CONTENT") == PackageManager.PERMISSION_GRANTED) {
                         "特权服务缺少读取界面权限"
                     }
@@ -219,29 +226,29 @@ object AutomationRuntime {
                     repo.userDisabled = { pkg, ruleId -> runtimeSettings.isRuleDisabled(pkg, ruleId) }
                     candidate = Session(context, AutomationConnection(context, server), repo)
                     candidate.connection.connect(candidate::event)
-                    check(ticket == generation.get()) { "启动已取消" }
+                    check(ticket == generation.get() && PrivilegeService.isCurrent(privilegeTicket)) { "启动已取消" }
                     // Prove foreground readiness without persisting a mode change or stopping accessibility.
                     foregroundPreparation = ticket
                     KeepAliveService.awaitReady(context, retryFailed = explicit)
                     candidate.prepare()
                     checkStartPermissions(context)
-                    check(ticket == generation.get()) { "启动已取消" }
+                    check(ticket == generation.get() && PrivilegeService.isCurrent(privilegeTicket)) { "启动已取消" }
                     // All prerequisites are ready. Recovery must stand down before ownership handoff.
                     writeIntent(context, true, true)
                     modeCommitted = true
                     Settings(context).silentMode = false
                     val previous = withContext(Dispatchers.Main) {
-                        check(ticket == generation.get()) { "启动已取消" }
+                        check(ticket == generation.get() && PrivilegeService.isCurrent(privilegeTicket)) { "启动已取消" }
                         accessibilitySuspended = SkipService.instance != null
                         SkipService.instance?.suspendForAutomation()
                     }
                     withTimeout(5_000L) { previous?.awaitNativeStopped() }
                     PrivilegedKeepAlive.stop()
-                    check(ticket == generation.get()) { "启动已取消" }
+                    check(ticket == generation.get() && PrivilegeService.isCurrent(privilegeTicket)) { "启动已取消" }
                     session = candidate
                     RunLog.setEnabled(runtimeSettings.runLogEnabled)
                     candidate.begin()
-                    check(ticket == generation.get()) { "启动已取消" }
+                    check(ticket == generation.get() && PrivilegeService.isCurrent(privilegeTicket)) { "启动已取消" }
                     cancelConnectionRecovery()
                     recoveryExhausted = false
                     A11yRestore.recordExplicitEnable(context, true)
@@ -363,6 +370,10 @@ object AutomationRuntime {
         session?.let { current -> current.refreshManualDelivery() }
     }
 
+    internal fun onManualAdmissionChanged() {
+        session?.manualAdmissionChanged()
+    }
+
     fun reloadRules() {
         session?.let { current -> scope.launch {
             current.repo.reloadLocal()
@@ -471,15 +482,30 @@ object AutomationRuntime {
                 if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED && canObserve()) host.operation(event)
                 else if (canMatch()) host.event(event, cls?.takeIf { pkg != null && isActivity(pkg, it) })
             }
-        }, onFailure = { RunLog.w("AUTOMATION ingress: ${it.message}") })
+        }, onFailure = { RunLog.w("AUTOMATION ingress: ${it.message}") },
+            contentScope = { com.sheepskip.app.engine.GkdServiceEventScope(it.windowId,
+                if (Build.VERSION.SDK_INT >= 33) it.displayId else android.view.Display.DEFAULT_DISPLAY) })
 
         private fun manualLogging() = settings.runLogEnabled || com.sheepskip.app.data.LogArchives.status.value.active
         private fun canObserve() = effective && session === this && interactive && maskReady &&
             !settings.silentMode && (!quiet || manualLogging())
         fun refreshManualDelivery() { handler.post { if (effective && session === this) updateMask() } }
 
+        private fun manualActionsPaused() = RuleEngine.manualActionsPausedInProcess || settings.captureEnabled
+        fun manualAdmissionChanged() {
+            val paused = manualActionsPaused()
+            queue.invalidate()
+            if (paused) host.pause()
+            handler.post {
+                if (!effective || session !== this) return@post
+                updateMask()
+                if (!paused && canMatch()) host.resume() // Resume confirms a fresh root, never replays queued actions.
+                status.value = status.value.copy(matching = canMatch())
+            }
+        }
+
         fun canMatch() = effective && session === this && interactive && maskReady && !quiet && !settings.silentMode &&
-            !ScopedServiceController.blocks(context)
+            !manualActionsPaused() && !ScopedServiceController.blocks(context)
         private suspend fun input(block: suspend () -> Unit): Boolean {
             checkGkdActionGuard()
             if (!canMatch()) return false
@@ -499,7 +525,11 @@ object AutomationRuntime {
                 AndroidSettings.Secure.DEFAULT_INPUT_METHOD).orEmpty())?.packageName.orEmpty()
         }
         private fun isActivity(pkg: String, cls: String) = activities.getOrPut(pkg to cls) {
-            runCatching { context.packageManager.getActivityInfo(ComponentName(pkg, cls), 0); true }.getOrDefault(false)
+            val declared = runCatching {
+                context.packageManager.getActivityInfo(ComponentName(pkg, cls), 0); true
+            }.getOrDefault(false)
+            // Share the normal-service page filter, including undeclared app-brand containers.
+            WindowPageClass.isPage(pkg, cls, declared)
         }
         fun prepare() {
             readIme()
@@ -566,13 +596,9 @@ object AutomationRuntime {
             }
         }
         private fun updateMask() {
-            val mask = when {
-                !interactive || !effective -> 0
-                quiet && !manualLogging() -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                else -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOWS_CHANGED or
-                    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
-                    AccessibilityEvent.TYPE_VIEW_CLICKED
-            }
+            val mask = NativeEventSubscription.mask(
+                interactive = interactive && effective, paymentQuiet = quiet,
+                manualRead = manualLogging(), clicks = settings.captureEnabled || manualLogging())
             maskReady = false
             runCatching { connection.setEventMask(mask); maskReady = true }.onFailure {
                 effective = false
@@ -599,6 +625,8 @@ object AutomationRuntime {
                     host.pause()
                 }
             }
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && !manualActionsPaused() &&
+                !host.acceptsContentEvent(event.packageName?.toString(), event.windowId)) return
             queue.offer(accept = { effective && interactive }) { AccessibilityEvent.obtain(event) }
         }
         override fun close() {

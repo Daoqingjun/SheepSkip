@@ -11,6 +11,134 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SettingsSwitchTest {
+    @Test fun requestedWechatRedPacketGroupsAreHiddenAndCannotBeRevivedBySavedOptIn() {
+        val pkg = "com.tencent.mm"
+        for ((id, source) in listOf(233L to "aux:seed-233", 666L to "aux:seed-666")) {
+            val loaded = com.sheepskip.app.engine.GkdNativeLoader.load(
+                java.io.File("src/main/assets/auxiliary/$id.json5").readText(), source)
+            val target = loaded.byApp.getValue(pkg).filter { it.groupKey == 5 }
+            assertEquals(3, target.size)
+            val prefs = preferences()
+            val settings = Settings(prefs, SELF)
+            settings.setAppEnabled(pkg, true)
+            settings.setTypeEnabledFromAppDetail(pkg, SkipType.FEATURE.key, true)
+            settings.setAuxGroupEnabled(pkg, source, target.first().groupName, true)
+            val before = prefs.all
+            assertTrue(target.all { it.isHiddenSubscriptionGroup })
+            assertTrue(target.none { settings.isRuleGroupEnabled(pkg, it) })
+            assertTrue(target.none { settings.isRuleConfiguredEnabled(it) })
+            val catalog = com.sheepskip.app.engine.GkdExecutionCatalog(
+                listOf(com.sheepskip.app.engine.RuleRepository.SourceSubscription(source, loaded.subscription)),
+                loaded.byApp.values.flatten(), li.gkd.app.rule.RuleRuntime(now = { 10_000L }),
+                { null }, settings::isRuleGroupEnabled)
+            assertTrue(catalog.summary(pkg).appIdToRules[pkg].orEmpty().none { it.g.group.key == 5 })
+            val first = target.first()
+            assertFalse(first.copy(pkg = "other.app").isHiddenSubscriptionGroup)
+            assertFalse(first.copy(groupKey = 6).isHiddenSubscriptionGroup)
+            assertFalse(first.copy(nativeSourceKey = "aux:custom").isHiddenSubscriptionGroup)
+            assertFalse(first.copy(nativeSourceKey = null, nativeSubscriptionId = 667L).isHiddenSubscriptionGroup)
+            assertTrue(first.copy(groupName = "功能类-订阅更新后改名").isHiddenSubscriptionGroup)
+            assertEquals(before, prefs.all)
+        }
+        val ui = java.io.File("src/main/java/com/sheepskip/app/ui/pages/AppDetailPage.kt").readText()
+        val apps = java.io.File("src/main/java/com/sheepskip/app/ui/pages/AppsPage.kt").readText()
+        val repo = java.io.File("src/main/java/com/sheepskip/app/engine/RuleRepository.kt").readText()
+        assertTrue(ui.contains("!it.isHiddenSubscriptionGroup"))
+        assertTrue(apps.contains("filterNot { it.isHiddenSubscriptionGroup }"))
+        assertTrue(repo.contains("if (!r.isHiddenSubscriptionGroup) add(pkg, r)"))
+    }
+
+    @Test fun mijiaGlobalSplashDefaultsOffWithoutChangingDedicatedSplashOrSavedChoices() {
+        val pkg = "com.xiaomi.smarthome"
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF, hasDedicatedSplash = { true }, hasGlobalSplash = { true })
+        val before = prefs.all
+        assertFalse(settings.isGlobalSplashEnabled(pkg))
+        assertTrue(settings.isTypeDefaultDisabled(pkg, Settings.GLOBAL_SPLASH_TYPE))
+        assertTrue(settings.isTypeEnabled(pkg, SkipType.SPLASH.key))
+        assertTrue(settings.isAppEnabled(pkg))
+        assertNull(settings.appEnabledOverride(pkg))
+        assertTrue(settings.explicitGlobalSplashApps().isEmpty())
+        for (other in listOf("com.xiaomi.smarthome.beta", "com.xiaomi.smarthome2", "other.app"))
+            assertTrue(other, settings.isGlobalSplashEnabled(other))
+        assertEquals(before, prefs.all)
+        settings.setAppEnabled(pkg, true)
+        assertFalse(settings.isGlobalSplashEnabled(pkg))
+        settings.setGlobalSplashEnabledFromAppDetail(pkg, true)
+        val restored = Settings(prefs, SELF, hasDedicatedSplash = { true }, hasGlobalSplash = { true })
+        assertTrue(restored.isGlobalSplashEnabled(pkg))
+        assertEquals(setOf(pkg), restored.explicitGlobalSplashApps())
+        restored.setGlobalSplashEnabledFromAppDetail(pkg, false)
+        assertFalse(settings.isGlobalSplashEnabled(pkg))
+        assertTrue(settings.isTypeEnabled(pkg, SkipType.SPLASH.key))
+        assertFalse(Settings(prefs, SELF, hasGlobalSplash = { true }).isGlobalSplashEnabled(pkg))
+    }
+
+    @Test fun splashPackageDefaultsAgreeWithNativeAdmissionAndRespectEverySavedGate() {
+        val loaded = com.sheepskip.app.engine.GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
+        val kugou = "com.kugou.android"
+        val mijia = "com.xiaomi.smarthome"
+        val raw = loaded.subscription.copy(apps = loaded.subscription.apps.filter { it.id in setOf(kugou, mijia) })
+        val group = raw.globalGroups.single { it.key == 0 }
+        val effective = com.sheepskip.app.engine.GlobalSplashPolicy.localDefaultSubscription(raw, group, "main")
+        val defaults = com.sheepskip.app.engine.GkdNativeLoader.adapt(effective, "gkd")
+        val globalSplash = defaults.global.filter { it.category == com.sheepskip.app.engine.RuleCategory.SPLASH }
+        assertTrue(globalSplash.isNotEmpty())
+        assertTrue("loader preserves global admission markers", globalSplash.all { it.isUnifiedGlobalSplash })
+        assertTrue(kugou in loaded.subscription.globalGroupAppGroupNameDisableMap.getValue(0))
+        assertTrue(globalSplash.any { it.matchesGlobalApp(kugou, false, false) })
+        for (pkg in listOf(kugou, mijia)) for (gate in listOf("default", "choice", "app", "whitelist", "fallback", "group", "excluded", "brand")) {
+            val prefs = preferences()
+            fun restoredSettings() = Settings(prefs, SELF,
+                hasDedicatedSplash = { id -> defaults.byApp[id].orEmpty().any { it.category == com.sheepskip.app.engine.RuleCategory.SPLASH } },
+                hasGlobalSplash = { id -> globalSplash.any { rule ->
+                    rule.matchesGlobalApp(id, false, false) &&
+                        rule.groupName !in prefs.getStringSet("disabled_groups_$id", mutableSetOf()).orEmpty() &&
+                        (rule.groupName in prefs.getStringSet("enabled_groups_$id", mutableSetOf()).orEmpty() || rule.defaultEnabled != false)
+                } }, hasGlobalSplashCandidate = { globalSplash.isNotEmpty() })
+            val settings = restoredSettings()
+            val before = prefs.all
+            assertEquals(pkg, pkg == kugou, settings.isGlobalSplashEnabled(pkg))
+            assertNull(settings.typeEnabledOverride(kugou, Settings.GLOBAL_SPLASH_TYPE))
+            assertTrue(settings.explicitGlobalSplashApps().isEmpty())
+            assertEquals(before, prefs.all)
+            if (pkg == mijia && gate != "default") settings.setGlobalSplashEnabledFromAppDetail(pkg, true)
+            when (gate) {
+                "choice" -> settings.setGlobalSplashEnabledFromAppDetail(pkg, pkg == mijia)
+                "app" -> settings.setAppEnabled(pkg, false)
+                "whitelist" -> settings.setWhitelisted(pkg, true)
+                "fallback" -> settings.fallbackEnabled = false
+                "group" -> settings.setGroupEnabled(pkg, group.name, false)
+                "excluded" -> settings.setTextFallbackExcluded(pkg, true)
+                "brand" -> prefs.edit().putStringSet("brand_adapt_off_v2", mutableSetOf(pkg)).commit()
+            }
+            fun admitted(value: Settings): Boolean {
+                val catalog = com.sheepskip.app.engine.GkdExecutionCatalog(listOf(raw),
+                    defaults.byApp.values.flatten() + defaults.global, li.gkd.app.rule.RuleRuntime(now = { 10_000L }),
+                    { null }, value::isRuleGroupEnabled, globalSplashEnabledApps = value.explicitGlobalSplashApps())
+                // 更新提示和青少年模式仍独立授权，不能计为全局开屏准入。
+                return catalog.summary(pkg).globalRules.any {
+                    catalog.identities.getValue(it).isUnifiedGlobalSplash && it.matchActivity(pkg, "$pkg.Home")
+                }
+            }
+            fun uiOn(value: Settings) = value.isGlobalSplashEnabled(pkg) &&
+                globalSplash.any { value.isRuleGroupEnabled(pkg, it) }
+            val expected = (gate == "default" && pkg == kugou) || (gate == "choice" && pkg == mijia)
+            assertEquals("$pkg/$gate UI", expected, uiOn(settings))
+            assertEquals("$pkg/$gate native", expected, admitted(settings))
+            val saved = prefs.all
+            val restored = restoredSettings()
+            assertEquals("$pkg/$gate restored UI", expected, uiOn(restored))
+            assertEquals("$pkg/$gate restored native", expected, admitted(restored))
+            assertEquals(saved, prefs.all)
+            if (gate == "group") {
+                settings.setGroupEnabled(pkg, group.name, true)
+                assertTrue(settings.isGlobalSplashEnabled(pkg))
+                assertTrue(admitted(settings))
+            }
+        }
+    }
+
     @Test fun biliMiddleAdRemainsOffEvenWithOldOptInAndRefreshedSubscription() {
         val pkg = "tv.danmaku.bili"
         val source = "aux:seed-557"
@@ -137,10 +265,10 @@ class SettingsSwitchTest {
         assertEquals("194 个节点（不完整）", frame.detail())
         assertEquals("194 个节点", frame.copy(complete = true).detail())
         assertEquals("第 2 步", history.detail())
-        assertEquals(LearningStatus.SAVED, frame.status(settings, emptyList()))
-        assertEquals(LearningStatus.SAVED, frame.status(settings, listOf(recorded, rule.copy(pkg = "other"),
+        assertEquals(LearningStatus.DRAFT, frame.status(settings, emptyList()))
+        assertEquals(LearningStatus.DRAFT, frame.status(settings, listOf(recorded, rule.copy(pkg = "other"),
             factory.fromSnapshot(candidate, 50001), rule.copy(id = "${rule.id}:window:bad:1"))))
-        assertEquals(LearningStatus.SAVED, history.status(settings, listOf(rule)))
+        assertEquals(LearningStatus.DRAFT, history.status(settings, listOf(rule)))
         assertEquals(LearningStatus.ACTIVE, history.status(settings, listOf(recorded)))
         assertEquals(LearningStatus.ACTIVE, frame.status(settings, listOf(factory.fromSnapshot(candidate, 5000, background = true))))
         val rules = listOf(rule, window)
@@ -2022,7 +2150,7 @@ class SettingsSwitchTest {
         assertTrue(settings.isGlobalSplashEnabled("org.example.ordinary"))
     }
 
-    @Test fun hongguoSwipeFeatureDefaultsOnForFreshInstallAndRespectsExplicitChoice() {
+    @Test fun hongguoSwipeFeatureDefaultsOffForFreshInstallAndRespectsExplicitChoice() {
         fun fresh() = MemoryPreferences().apply {
             val editor = edit()
             listOf(
@@ -2036,31 +2164,119 @@ class SettingsSwitchTest {
             editor.putInt("types_default_v", Settings.TYPE_DEFAULT_VERSION).commit()
         }
         val pkgs = listOf("com.phoenix.read", "com.kylin.read")
-        // 全新安装：两关都过，上滑默认真跑；未指定的普通应用保持原样。
+        // 全新安装不再播种整个功能类别，上滑必须由用户逐组开启。
         val fresh = fresh()
         val settings = Settings(fresh, SELF, hasDedicatedSplash = { false },
             hasDedicatedTeen = { false }, hasGlobalSplash = { false },
             hasGlobalSplashCandidate = { false })
         for (pkg in pkgs) {
-            assertTrue(pkg, settings.isAppEnabled(pkg))
-            assertTrue(pkg, settings.isTypeEnabled(pkg, "feature"))
-            assertTrue(pkg, settings.typeEnabledOverride(pkg, "feature") == true)
+            assertFalse(pkg, settings.isAppEnabled(pkg))
+            assertFalse(pkg, settings.isTypeEnabled(pkg, "feature"))
+            assertNull(pkg, settings.typeEnabledOverride(pkg, "feature"))
         }
         assertFalse("org.example.other", settings.isTypeEnabled("org.example.other", "feature"))
-        assertTrue("播种只跑一次", fresh.getBoolean("hongguo_swipe_default_on_v1", false))
+        assertFalse("不再写旧的默认开启标记", fresh.contains("hongguo_swipe_default_on_v1"))
+        assertTrue(fresh.getStringSet("enabled_types", mutableSetOf()).orEmpty().isEmpty())
         // 用户此前显式关过的不被播种覆盖。
         val opted = fresh()
         opted.edit().putStringSet("disabled_types", setOf("com.phoenix.read|feature")).commit()
         val afterOptOut = Settings(opted, SELF, hasDedicatedSplash = { false },
             hasDedicatedTeen = { false }, hasGlobalSplash = { false })
         assertFalse("显式关闭保留", afterOptOut.isTypeEnabled("com.phoenix.read", "feature"))
-        assertTrue("未选择的漫剧仍播种", afterOptOut.isTypeEnabled("com.kylin.read", "feature"))
+        assertFalse("未选择的漫剧不再播种", afterOptOut.isTypeEnabled("com.kylin.read", "feature"))
         // 显式开过的不被重复写入，保持开启。
         val optedIn = fresh()
         optedIn.edit().putStringSet("enabled_types", setOf("com.phoenix.read|feature")).commit()
         val afterOptIn = Settings(optedIn, SELF, hasDedicatedSplash = { false },
             hasDedicatedTeen = { false }, hasGlobalSplash = { false })
         assertTrue(afterOptIn.isTypeEnabled("com.phoenix.read", "feature"))
+    }
+
+    private fun hongguoSwipeRules(): List<com.sheepskip.app.engine.Rule> {
+        val main = com.sheepskip.app.engine.GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
+        val brand = com.sheepskip.app.engine.GkdRuleDocument.load(
+            com.sheepskip.app.engine.GkdRuleDocument.parse(java.io.File("src/main/assets/rules_brand.json").readText()),
+            com.sheepskip.app.engine.RuleSource.GKD)
+        return listOf("com.phoenix.read", "com.kylin.read").flatMap { pkg ->
+            main.byApp.getValue(pkg).filter { it.groupKey == 1 }
+        } + brand.models.filter {
+            it.pkg == "com.kylin.read" && it.groupKey == 202611141 ||
+                it.pkg == "com.phoenix.read" && it.groupKey == 2026122701
+        }
+    }
+
+    @Test fun hongguoSwipeGroupsDefaultOffEvenWithLegacySeededCategoryAndGlobalFeature() {
+        val rules = hongguoSwipeRules()
+        assertEquals(5, rules.size)
+        assertTrue(rules.any { it.id == "brand_hongguo_drawn_ad_swipe" })
+        assertTrue(rules.any { it.id == "gkd:com.phoenix.read:1:0:0" })
+        assertTrue(rules.any { it.id == "gkd:com.phoenix.read:1:1:0" })
+        for (rule in rules) {
+            val prefs = preferences()
+            prefs.edit().putStringSet("enabled_types", setOf("com.phoenix.read|feature", "com.kylin.read|feature"))
+                .putStringSet("global_on_types", setOf("feature")).commit()
+            val settings = Settings(prefs, SELF, hasDedicatedSplash = { true }, subscribedTypeDefault = { true })
+            val before = prefs.all
+            assertEquals(rule.id, false, rule.defaultEnabled)
+            assertTrue("保留旧类别选择", settings.isTypeEnabled(rule.pkg, "feature"))
+            assertFalse(rule.id, settings.isRuleConfiguredEnabled(rule))
+            assertFalse(rule.id, settings.isRuleGroupEnabled(rule.pkg, rule))
+            assertEquals("不清理无法区分来源的旧偏好", before, prefs.all)
+            assertEquals("不改变原有开屏专属默认", "${rule.pkg}|splash" !in Settings.DEFAULT_DISABLED_TYPES,
+                settings.isTypeEnabled(rule.pkg, "splash"))
+            assertTrue(settings.isRuleConfiguredEnabled(rule.copy(groupKey = 99,
+                groupName = "功能类-其它已选功能", defaultEnabled = null)))
+        }
+    }
+
+    @Test fun hongguoNativeCatalogDoesNotScheduleSwipesUntilTheGroupIsSelected() {
+        val main = com.sheepskip.app.engine.GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
+        val brand = com.sheepskip.app.engine.GkdRuleDocument.load(
+            com.sheepskip.app.engine.GkdRuleDocument.parse(java.io.File("src/main/assets/rules_brand.json").readText()),
+            com.sheepskip.app.engine.RuleSource.GKD)
+        val prefs = preferences()
+        prefs.edit().putStringSet("enabled_types", setOf("com.phoenix.read|feature", "com.kylin.read|feature")).commit()
+        val settings = Settings(prefs, SELF)
+        fun catalog() = com.sheepskip.app.engine.GkdExecutionCatalog(
+            listOf(main.subscription), main.byApp.values.flatten() + main.global + brand.models,
+            li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null },
+            { pkg, rule -> settings.isRuleGroupEnabled(pkg, rule) }, nativeDocuments = listOf(brand))
+        for (rule in hongguoSwipeRules()) {
+            assertTrue(rule.id, catalog().summary(rule.pkg).appIdToRules[rule.pkg].orEmpty()
+                .none { it.g.group.key == rule.groupKey })
+            settings.setGroupEnabled(rule.pkg, rule.groupName, true)
+            assertTrue(rule.id, catalog().summary(rule.pkg).appIdToRules.getValue(rule.pkg)
+                .any { it.g.group.key == rule.groupKey })
+            settings.setGroupEnabled(rule.pkg, rule.groupName, false)
+        }
+    }
+
+    @Test fun hongguoSwipeGroupChoicesAndLocalRulesRemainUserOwnedAcrossReload() {
+        for (rule in hongguoSwipeRules()) {
+            val prefs = preferences()
+            val settings = Settings(prefs, SELF)
+            settings.setTypeEnabled(rule.pkg, "feature", true)
+            settings.setGroupEnabled(rule.pkg, rule.groupName, true)
+            assertTrue(rule.id, settings.isRuleGroupEnabled(rule.pkg, rule))
+            assertTrue(Settings(prefs, SELF).isRuleGroupEnabled(rule.pkg, rule))
+            settings.setTypeEnabled(rule.pkg, "feature", false)
+            assertFalse("类别关优先于逐组开", settings.isRuleGroupEnabled(rule.pkg, rule))
+            settings.setTypeEnabled(rule.pkg, "feature", true)
+            settings.setGroupEnabled(rule.pkg, rule.groupName, false)
+            assertFalse(Settings(prefs, SELF).isRuleGroupEnabled(rule.pkg, rule))
+            settings.setGroupEnabled(rule.pkg, rule.groupName, true)
+            settings.setAppEnabled(rule.pkg, false)
+            assertFalse(settings.isRuleGroupEnabled(rule.pkg, rule))
+            settings.setAppEnabled(rule.pkg, true)
+            assertTrue(settings.isRuleGroupEnabled(rule.pkg, rule))
+            settings.setWhitelisted(rule.pkg, true)
+            assertFalse(settings.isRuleGroupEnabled(rule.pkg, rule))
+            settings.setWhitelisted(rule.pkg, false)
+            val local = rule.copy(id = "user:${rule.pkg}:123", groupName = "自定义上滑",
+                source = com.sheepskip.app.engine.RuleSource.USER,
+                nativeSubscriptionId = com.sheepskip.app.engine.GkdRuleDocument.LOCAL_ID, defaultEnabled = null)
+            assertTrue("不改用户自建规则", settings.isRuleGroupEnabled(rule.pkg, local))
+        }
     }
 
     private fun preferences(): MemoryPreferences = MemoryPreferences().apply {

@@ -25,7 +25,9 @@ class ScopedServicePolicyTest {
         assertTrue(restore.contains("if (!allowed()) return false"))
         assertTrue(src.contains("if (scoped) com.sheepskip.app.priv.ScopedServiceController.onScopedResumeBound(context)"))
         val host = java.io.File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
-        assertTrue(host.contains("blockMatch = settings.blocksScopedMatch(pkg)"))
+        assertTrue(host.contains("blockMatch = matchBlocked(pkg)"))
+        val blocked = host.substringAfter("private fun matchBlocked(").substringBefore("private fun contentAdmission(")
+        assertTrue("shared admission must retain scoped-service blocking", blocked.contains("settings.blocksScopedMatch(pkg)"))
         assertTrue(host.substringAfter("private suspend fun query(").substringBefore("work.trackRules").contains("blocksScopedMatch"))
         assertTrue(host.substringAfter("GkdActionGuard {").substringBefore("} + actionContext").contains("blocksScopedMatch"))
     }

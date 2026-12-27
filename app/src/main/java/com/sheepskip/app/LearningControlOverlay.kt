@@ -34,6 +34,22 @@ internal class LearningControlOverlay(private val owner: SkipService) {
     val visible get() = button != null
     private var batch = 0L
     private var panel: android.widget.LinearLayout? = null
+    private var startingEngine: RuleEngine? = null
+    private var startingTicket: Any? = null
+
+    private fun releaseStart(engine: RuleEngine, ticket: Any) {
+        engine.endManualRecordingStart(ticket)
+        if (startingEngine === engine && startingTicket === ticket) {
+            startingEngine = null
+            startingTicket = null
+        }
+    }
+
+    private fun clearStart() {
+        val engine = startingEngine ?: return
+        val ticket = startingTicket ?: return
+        releaseStart(engine, ticket)
+    }
 
     fun selectionEnded(id: Long) {
         if (batch == id) {
@@ -155,50 +171,59 @@ internal class LearningControlOverlay(private val owner: SkipService) {
 
     private fun start(control: TextView) {
         if (button !== control || !control.isEnabled) return
+        val engine = owner.engine ?: return
+        val ticket = engine.beginManualRecordingStart()
+        startingEngine = engine
+        startingTicket = ticket
         control.isEnabled = false
-        resolveStart(control, null)
+        resolveStart(control, null, engine, ticket)
     }
 
-    private fun resolveStart(control: TextView, previous: RecordingTarget?) {
+    private fun resolveStart(control: TextView, previous: RecordingTarget?, engine: RuleEngine, ticket: Any) {
+        fun current() = button === control && owner.engine === engine && engine.manualRecordingStartCurrent(ticket)
         owner.resolveLearningTarget { result ->
-            if (button !== control) return@resolveLearningTarget
+            if (button !== control) return@resolveLearningTarget releaseStart(engine, ticket)
+            if (!current()) { releaseStart(engine, ticket); return@resolveLearningTarget }
             val target = result.getOrNull()
             if (previous == null && target != null && !target.pageReady) {
                 // 只给同包同窗的页面信息一次到达机会，不能跟随切换后的另一个应用。
                 val task = Runnable {
                     probe = null
-                    if (button === control) resolveStart(control, target)
+                    if (current()) resolveStart(control, target, engine, ticket)
+                    else releaseStart(engine, ticket)
                 }
                 probe = task
                 main.postDelayed(task, 450L)
                 return@resolveLearningTarget
             }
             control.isEnabled = true
-            runCatching {
-                result.getOrThrow()
-                if (previous != null && target == null)
-                    throw RecordingUnavailable("window_changed", "未录制：目标窗口已切换")
-                val pkg = target?.requireReady(previous)
-                val engine = checkNotNull(owner.engine) { "服务未就绪" }
-                if (pkg == null) {
-                    control.text = "■ 停止"; control.contentDescription = "停止录制"
-                    main.removeCallbacks(expire)
-                    main.postDelayed(expire, RuleEngine.CAPTURE_TIMEOUT_MS)
-                    engine.waitingForApp = { target ->
-                        if (button === control && owner.engine === engine && owner.learningAllowed()) {
-                            runCatching { begin(control, engine, target, fromHome = true) }
-                                .onFailure { cancel("启动失败"); toast(it.message ?: "无法录制") }
+            try {
+                runCatching {
+                    result.getOrThrow()
+                    if (previous != null && target == null)
+                        throw RecordingUnavailable("window_changed", "未录制：目标窗口已切换")
+                    val pkg = target?.requireReady(previous)
+                    check(owner.engine === engine) { "服务未就绪" }
+                    if (pkg == null) {
+                        control.text = "■ 停止"; control.contentDescription = "停止录制"
+                        main.removeCallbacks(expire)
+                        main.postDelayed(expire, RuleEngine.CAPTURE_TIMEOUT_MS)
+                        engine.waitingForApp = { target ->
+                            if (button === control && owner.engine === engine && owner.learningAllowed()) {
+                                runCatching { begin(control, engine, target, fromHome = true) }
+                                    .onFailure { cancel("启动失败"); toast(it.message ?: "无法录制") }
+                            }
                         }
-                    }
-                    RunLog.event("recording.standby", "reason" to "armed")
-                    toast("请打开目标应用，仅记录控件单击")
-                } else begin(control, engine, pkg, fromHome = false)
-            }.onFailure {
-                RunLog.event("recording.start_failed", "reason" to ((it as? RecordingUnavailable)?.reason ?: "window_changed"))
-                control.text = "▶ 未录制 · 重试"
-                control.contentDescription = "未开始录制，点击重试"
-                toast(it.message ?: "无法录制，请重试")
-            }
+                        RunLog.event("recording.standby", "reason" to "armed")
+                        toast("请打开目标应用，仅记录控件单击")
+                    } else begin(control, engine, pkg, fromHome = false)
+                }.onFailure {
+                    RunLog.event("recording.start_failed", "reason" to ((it as? RecordingUnavailable)?.reason ?: "window_changed"))
+                    control.text = "▶ 未录制 · 重试"
+                    control.contentDescription = "未开始录制，点击重试"
+                    toast(it.message ?: "无法录制，请重试")
+                }
+            } finally { releaseStart(engine, ticket) }
         }
     }
 
@@ -271,8 +296,9 @@ internal class LearningControlOverlay(private val owner: SkipService) {
     private fun hide() {
         clearProbe()
         main.removeCallbacks(expire)
-        val control = button ?: return
         owner.engine?.waitingForApp = null
+        clearStart()
+        val control = button ?: return
         val window = panel ?: control
         batch = 0L; button = null; panel = null
         owner.refreshLearningDelivery()

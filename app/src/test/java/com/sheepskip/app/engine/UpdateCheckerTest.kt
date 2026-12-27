@@ -21,6 +21,73 @@ class UpdateCheckerTest {
             result.copy(url = "https://custom.example/app.apk")).map { it.url })
     }
 
+    @Test fun currentVersionAndManifestFallbackUseExistingMirrorsButLeaveCustomUrlsAlone() {
+        val version = "2.6.192"
+        val result = UpdateChecker.Result(true,true,"",version,1,
+            "https://www.daoqing.fun:2053/upload/sheepskip-$version.apk")
+        val github = "https://github.com/Daoqingjun/SheepSkip/releases/download/v$version/SheepSkip-$version.apk"
+        assertEquals(listOf("https://gh-proxy.com/$github","https://ghfast.top/$github",result.url,github),
+            UpdateChecker.downloadSources(result).map { it.url })
+        val manifest = UpdateChecker.manifestSources(UpdateChecker.DEFAULT_UPDATE_URL)
+        assertEquals(4,manifest.size)
+        assertEquals(manifest.size,manifest.map { it.url }.distinct().size)
+        assertEquals(UpdateChecker.DEFAULT_UPDATE_URL,manifest.first().url)
+        assertTrue(manifest.any { it.url.startsWith("https://gh-proxy.com/") })
+        assertEquals(listOf("https://custom.example/version.json"),
+            UpdateChecker.manifestSources("https://custom.example/version.json").map { it.url })
+        val attempted = mutableListOf<String>()
+        val fallback = UpdateChecker.firstSuccessful(manifest) { source ->
+            attempted += source.url
+            UpdateChecker.Result(attempted.size == 2,false,"test")
+        }
+        assertTrue(fallback.ok)
+        assertEquals(manifest.take(2).map { it.url },attempted)
+        assertFalse(UpdateChecker.firstSuccessful(manifest) { UpdateChecker.Result(false,false,"失败") }.ok)
+    }
+
+    @Test fun successfulRouteIsOnlyRememberedBrieflyForTheSameNetworkAndPurpose() {
+        val routes = UpdateRouteMemory()
+        val sources = listOf(UpdateChecker.DownloadSource("one","https://one.example/a"),
+            UpdateChecker.DownloadSource("two","https://two.example/b"))
+        routes.succeeded("apk","wifi-1",sources[1].url,1000)
+        assertEquals(sources.reversed(),routes.ordered("apk","wifi-1",sources,1001))
+        assertEquals(sources,routes.ordered("apk","mobile-2",sources,1001))
+        assertEquals(sources,routes.ordered("manifest","wifi-1",sources,1001))
+        assertEquals(sources,routes.ordered("apk",null,sources,1001))
+        assertEquals(sources,routes.ordered("apk","wifi-1",sources,601000))
+        assertEquals(sources,routes.ordered("apk","wifi-1",sources,999))
+        routes.failed("apk","wifi-1",sources[1].url)
+        assertEquals(sources,routes.ordered("apk","wifi-1",sources,1001))
+    }
+
+    @Test fun invalidRouteHintsNeverDisplaceAValidSuccessOrChangeCustomSources() {
+        val routes = UpdateRouteMemory()
+        val sources = listOf(UpdateChecker.DownloadSource("one","https://one.example/a"),
+            UpdateChecker.DownloadSource("two","https://two.example/b"))
+        routes.succeeded("apk","net",sources[1].url,1000)
+        for (url in listOf("invalid url","file:///tmp/file","https:///missing-host")) {
+            routes.succeeded("apk","net",url,1001)
+            routes.failed("apk","net",url)
+        }
+        assertEquals(sources.reversed(),routes.ordered("apk","net",sources,1002))
+        val custom = listOf(UpdateChecker.DownloadSource("custom","https://custom.example/version"))
+        assertEquals(custom,routes.ordered("apk","net",custom,1002))
+    }
+
+    @Test fun interruptedFallbackDoesNotAttemptAnotherRoute() {
+        var attempts = 0
+        try {
+            assertThrows(InterruptedException::class.java) {
+                UpdateChecker.firstSuccessful(UpdateChecker.manifestSources(UpdateChecker.DEFAULT_UPDATE_URL)) {
+                    attempts++
+                    Thread.currentThread().interrupt()
+                    UpdateChecker.Result(false,false,"cancelled")
+                }
+            }
+            assertEquals(1,attempts)
+        } finally { Thread.interrupted() }
+    }
+
     @Test fun downloadPercentUsesBytesAndUnknownTotalDoesNotFakeCompletion() {
         val bytes = ByteArray(150_000) { 7 }
         val output = java.io.ByteArrayOutputStream()
@@ -39,7 +106,23 @@ class UpdateCheckerTest {
     @Test fun updateUiDisplaysProgressAndRecordPageUsesRequestedSubtitle() {
         val page = File("src/main/java/com/sheepskip/app/ui/pages/AboutPage.kt").readText()
         assertTrue(page.contains("downloadMsg = progress.text()"))
-        assertTrue(page.contains("progress = { percent / 100f }"))
+        assertTrue(page.contains("UpdateDownloadProgress(downloadProgress?.percent)"))
+        val button = page.substringAfter("private fun UpdateDownloadProgress(")
+            .substringBefore("internal enum class OpenSourceLicense")
+        assertTrue(button.contains("val boundedPercent = percent?.coerceIn(0, 100)"))
+        assertTrue(button.contains("val fraction = boundedPercent?.div(100f)"))
+        assertTrue(button.contains("c.accentText.copy(alpha = 0.22f)"))
+        assertTrue(button.contains("Size(size.width * fraction, size.height)"))
+        assertTrue(button.contains("ProgressBarRangeInfo.Indeterminate"))
+        assertTrue(button.contains("rememberInfiniteTransition"))
+        assertTrue(button.contains("下载中 \$it%"))
+        assertFalse(button.contains("onClick"))
+        val dialog = page.substringAfter("if (showUpdateDialog && updateInfo != null)")
+            .substringBefore("private fun UpdateDownloadProgress(")
+        assertTrue(dialog.contains("if (updateState == UpdateUiState.DOWNLOADING) {"))
+        assertTrue(dialog.contains("} else TextButton("))
+        assertTrue(dialog.contains("if (updateState != UpdateUiState.DOWNLOADING)"))
+        assertFalse(dialog.contains("LinearProgressIndicator"))
         assertTrue(page.contains("downloadHandler.post"))
         assertTrue(File("src/main/java/com/sheepskip/app/ui/pages/RecordsPage.kt").readText()
             .contains("如果存在误触，长按该条记录可停用规则"))

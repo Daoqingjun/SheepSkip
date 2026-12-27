@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
@@ -26,6 +27,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -384,7 +386,7 @@ fun AppDetailPage(
              */
             val groupRows = remember(pkg, userRules, settings.revision.intValue, typeRevision) {
                 (repo.gkdByApp[pkg].orEmpty() + repo.auxByApp[pkg].orEmpty())
-                    .filter { it.groupName.isNotEmpty() && !it.isHiddenBiliMiddleAd }
+                    .filter { it.groupName.isNotEmpty() && !it.isHiddenSubscriptionGroup }
                     .groupBy { it.nativeSourceKey to it.groupName }
                     .map { (key, rs) ->
                         Triple(key.second, rs.first().groupDesc, rs)
@@ -842,33 +844,55 @@ fun AppDetailPage(
         var titleInput by remember { mutableStateOf("") }
         var targetInput by remember { mutableStateOf("") }
         var backClose by remember { mutableStateOf(false) }
+        var activityInput by remember { mutableStateOf("") }
+        var scopeAcknowledged by remember(activityInput) { mutableStateOf(false) }
         var saving by remember { mutableStateOf(false) }
         var saveError by remember { mutableStateOf<String?>(null) }
         LsAlertDialog(
             onDismissRequest = { if (!saving) showAddDialog = false },
             title = { Text("新增弹窗规则", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = c.textPrimary) },
             text = {
-                Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
+                Column(Modifier.fillMaxWidth().heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(LsSpace.rulesGap)) {
                     Text(
                         "仅用于快捷创建简易规则，如果无法满足需求，请至规则》自定义规则》快照学习。",
                         fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary
                     )
+                    val fieldShape = RoundedCornerShape(14.dp)
+                    val fieldTextStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, color = c.textPrimary)
                     val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = c.accent,
                         unfocusedBorderColor = c.accent.copy(alpha = .35f), cursorColor = c.accent)
                     OutlinedTextField(titleInput, { titleInput = it; saveError = null },
                         label = { Text("窗口文案或控件id", fontSize = 13.sp) }, enabled = !saving, singleLine = true,
-                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, color = c.textPrimary),
-                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), colors = fieldColors)
+                        textStyle = fieldTextStyle,
+                        modifier = Modifier.fillMaxWidth(), shape = fieldShape, colors = fieldColors)
                     OutlinedTextField(targetInput, { targetInput = it; saveError = null },
                         label = { Text("要关闭的弹窗文案、控件id", fontSize = 13.sp) }, enabled = !saving, singleLine = true,
-                        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, color = c.textPrimary),
-                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), colors = fieldColors)
+                        textStyle = fieldTextStyle,
+                        modifier = Modifier.fillMaxWidth(), shape = fieldShape, colors = fieldColors)
+                    OutlinedTextField(activityInput, { activityInput = it; saveError = null },
+                        label = { Text("限定页面 ActivityId（每行一个）", fontSize = 13.sp) },
+                        textStyle = fieldTextStyle, shape = fieldShape,
+                        enabled = !saving, modifier = Modifier.fillMaxWidth(), maxLines = 3, colors = fieldColors)
+                    if (activityInput.isBlank()) {
+                        Text("未限定页面会在应用各页面响应事件并重复查询，未匹配一次不会永久休眠。建议用快照学习获取 ActivityId。",
+                            fontSize = 12.sp, lineHeight = 18.sp, color = c.textSecondary)
+                        Row(Modifier.fillMaxWidth()
+                            .toggleable(value = scopeAcknowledged, enabled = !saving, role = Role.Checkbox) { scopeAcknowledged = it },
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(scopeAcknowledged, onCheckedChange = null, enabled = !saving,
+                                modifier = Modifier.size(48.dp))
+                            Text("我确认需要全应用范围匹配", modifier = Modifier.weight(1f),
+                                fontSize = 13.sp, lineHeight = 18.sp, color = c.textPrimary)
+                        }
+                    }
                     Row(Modifier.fillMaxWidth().clickable(enabled = !saving) { backClose = !backClose },
                         verticalAlignment = Alignment.CenterVertically) {
                         RadioButton(selected = backClose, onClick = null, enabled = !saving,
+                            modifier = Modifier.size(48.dp),
                             colors = RadioButtonDefaults.colors(selectedColor = c.accentText))
-                        Text("能否通过“返回”关闭弹窗", fontSize = 13.sp, color = c.textPrimary)
+                        Text("能否通过“返回”关闭弹窗", modifier = Modifier.weight(1f),
+                            fontSize = 13.sp, lineHeight = 18.sp, color = c.textPrimary)
                     }
                     Text("第一项既是窗口文案/控件 ID，也是自定义规则标题；第二项填写要关闭的弹窗文案或控件 ID。选中返回后，命中时直接执行系统返回，不点击 X 按钮。",
                         fontSize = 11.sp, lineHeight = 16.sp, color = c.textSecondary)
@@ -882,10 +906,13 @@ fun AppDetailPage(
                     val title = titleInput
                     val target = targetInput
                     val useBack = backClose
+                    val pages = activityInput.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    val broadScopeConfirmed = scopeAcknowledged
                     scope.launch {
                         try {
                             withContext(Dispatchers.IO) {
-                                val rule = GkdRuleDocument.quickPopupRule(pkg, appName, title, target, createdAt, useBack)
+                                require(pages.isNotEmpty() || broadScopeConfirmed) { "请填写限定页面，或确认全应用范围匹配" }
+                                val rule = GkdRuleDocument.quickPopupRule(pkg, appName, title, target, createdAt, useBack, pages)
                                 store.upsertUserRule(rule, confirmed = true)
                                 repo.reloadLocal()
                                 check(repo.localRulesError == null) { "规则已写入，但重新加载失败；请重试或关闭后到自定义规则检查" }

@@ -44,7 +44,7 @@ internal object LearnedRuleFactory {
         require(savedAt > 0)
         // Keep the original foreground key. Saving the backing page must not replace the popup.
         val layer = if (windowId != null) ":window:$windowId" else if (background) ":underlay" else ""
-        return create(candidate).copy(id = "learned:${candidate.pkg}:snapshot:$savedAt$layer")
+        return create(candidate, requireActivity = false).copy(id = "learned:${candidate.pkg}:snapshot:$savedAt$layer")
     }
 
     /** Only explicit, same-recording choices create preKeys; positions and selectors remain native. */
@@ -72,10 +72,13 @@ internal object LearnedRuleFactory {
         it.length in 3..200 && it.isNotBlank() && !it.all(Char::isDigit) && !it.contains("0_resource_name")
     }
 
-    fun create(candidate: LearnCandidate): Rule {
+    fun create(candidate: LearnCandidate, requireActivity: Boolean = true): Rule {
         require(candidate.pkg.isNotBlank() && candidate.batch > 0 && candidate.step > 0) { "缺少主动录制证据" }
-        val activity = candidate.activity?.takeIf { com.sheepskip.app.SkipService.learningPageAllowed(candidate.pkg, it, "com.sheepskip.app") }
-            ?: error("缺少可确认的页面身份，请重新录制")
+        val activity = candidate.activity
+        require(activity == null || com.sheepskip.app.SkipService.learningPageAllowed(candidate.pkg, activity, "com.sheepskip.app")) {
+            "页面信息无效，请重新采集"
+        }
+        if (requireActivity && activity == null) error("缺少可确认的页面身份，请重新录制")
         fun field(name: String, value: String?) = value?.takeIf { it.isNotBlank() && it.length <= 200 }
             ?.let { "[$name=${JsonPrimitive(it)}]" }
         fun automaticLabel(name: String, value: String?): String? {
@@ -97,14 +100,18 @@ internal object LearnedRuleFactory {
         val id = qualifiedVid ?: if (resourceId == null) stableVid(candidate.vid) else null
         val exactId = resourceId?.takeIf { id == null }
         val region = candidate.region
+        val structure = candidate.strategy == LearnStrategy.STRUCTURE
+        require(!structure || region != null) { "结构规则缺少目标和图片关联" }
         if (region != null) {
-            require(candidate.strategy == LearnStrategy.REGION) { "区域规则不能移除页面标识或选点" }
+            require(candidate.strategy == LearnStrategy.REGION || structure) { "区域规则不能移除页面标识或选点" }
             require(region.activity == activity && region.selector.isNotEmpty() && region.evidence.isNotEmpty()) {
                 "请补选页面或弹窗独有的标识，不能只凭坐标点击"
             }
             require(candidate.maximum == 1) { "区域规则每次只允许执行一次" }
-            require(candidate.actionKind == ActionKind.CLICK_CENTER || candidate.actionKind == ActionKind.BACK) {
-                "区域请使用坐标点击或返回，不要点击整个容器"
+            require(if (structure) region.x == null && region.y == null &&
+                candidate.actionKind in setOf(ActionKind.CLICK, ActionKind.CLICK_NODE, ActionKind.CLICK_CENTER, ActionKind.BACK)
+                else candidate.actionKind == ActionKind.CLICK_CENTER || candidate.actionKind == ActionKind.BACK) {
+                "结构点击不能携带偏移；区域请使用坐标点击或返回"
             }
         }
         val selector = region?.selector ?: when (candidate.strategy) {
@@ -118,7 +125,8 @@ internal object LearnedRuleFactory {
                 "只录到了位置。请重录，尽量点按钮上的文字或图标。"
                 else "请选择下方的匹配方式，仅凭位置不能保存规则。")
             else -> error("请改用精确文案或控件 ID 匹配")
-        } + field("name", candidate.className).orEmpty() + "[visibleToUser=true]" + candidate.targetQualifier
+        } + (if (structure) "" else field("name", candidate.className).orEmpty()) +
+            "[visibleToUser=true]" + candidate.targetQualifier
         require(candidate.actionKind in setOf(ActionKind.CLICK, ActionKind.CLICK_NODE, ActionKind.CLICK_CENTER,
             ActionKind.LONG_CLICK, ActionKind.LONG_CLICK_NODE, ActionKind.LONG_CLICK_CENTER,
             ActionKind.BACK, ActionKind.SWIPE_LEFT, ActionKind.SWIPE_ARG)) {
@@ -129,7 +137,7 @@ internal object LearnedRuleFactory {
         val swipe = swipeCoordinates(candidate.swipeDirection)
         return Rule(
             id = "learned:${candidate.pkg}:${candidate.time}", source = RuleSource.LEARNED,
-            pkg = candidate.pkg, appName = candidate.appName, activityIds = listOf(activity),
+            pkg = candidate.pkg, appName = candidate.appName, activityIds = activity?.let { listOf(it) },
             category = when (type) {
                 SkipType.SPLASH -> RuleCategory.SPLASH
                 SkipType.LOCAL_AD, SkipType.SEGMENT_AD, SkipType.FEATURE, SkipType.OTHER -> RuleCategory.INAPP
@@ -140,7 +148,7 @@ internal object LearnedRuleFactory {
             // Keep a chosen offset even when switching to Back and later editing back to tap.
             position = region?.position(),
             matchRoot = if (region != null) true else null,
-            learnedRegion = region != null,
+            learnedRegion = region != null && !structure,
             resetMatch = if (region != null) "app" else "activity",
             learnedTap = candidate.tap.checked(),
             nativeActionMaximum = candidate.maximum.takeIf { it > 0 }, nativeActionCdMs = 1000,

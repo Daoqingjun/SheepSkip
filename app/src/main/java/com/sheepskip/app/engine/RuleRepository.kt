@@ -67,7 +67,7 @@ internal data class RuleInventory(
             fun layer(rules: Sequence<Rule>): Int {
                 val seen = HashSet<LogicalRuleId>()
                 for (rule in rules) {
-                    if (!rule.valid || !seen.add(rule.logicalId())) continue
+                    if (!rule.valid || rule.isHiddenSubscriptionGroup || !seen.add(rule.logicalId())) continue
                     val pkg = rule.pkg
                     if (pkg.isEmpty()) global++ else apps[pkg] = (apps[pkg] ?: 0) + 1
                 }
@@ -434,7 +434,9 @@ class RuleRepository(private val context: Context) {
         } == true }
         for ((i, rule) in gkdGlobal.withIndex()) {
             val sub = byId[rule.nativeSubscriptionId] ?: continue
-            val excluded = sub.globalGroupAppGroupNameDisableMap[rule.groupKey].orEmpty()
+            val group = sub.globalGroups.firstOrNull { it.key == rule.groupKey } ?: continue
+            val defaults = GlobalSplashPolicy.localDefaultSubscription(sub, group, rule.nativeSourceKey ?: "main")
+            val excluded = defaults.globalGroupAppGroupNameDisableMap[rule.groupKey].orEmpty()
             gkdGlobal[i] = rule.withGlobalExclusions(excluded)
         }
         val coverage = mainCoverage()
@@ -1020,15 +1022,18 @@ class RuleRepository(private val context: Context) {
         }
         for ((pkg, rules) in gkdByApp) for (r in rules) add(pkg, r)
         for ((pkg, rules) in lttByApp) for (r in rules) add(pkg, r)
-        for ((pkg, rules) in auxByApp) for (r in rules) if (!r.isHiddenBiliMiddleAd) add(pkg, r)
+        for ((pkg, rules) in auxByApp) for (r in rules) if (!r.isHiddenSubscriptionGroup) add(pkg, r)
         return out
     }
 
     companion object {
-        private const val SHORT_DRAMA_PROMPT = "[text=\"上滑继续观看短剧\" || text=\"上滑继续观看剧集\" || desc=\"上滑继续观看短剧\" || desc=\"上滑继续观看剧集\"][visibleToUser=true]"
-        private const val SHORT_DRAMA_DESCRIPTION = "显示[上滑继续观看短剧/剧集]的文字或描述时上滑跳过；不按固定间隔自动上滑。"
+        private const val SHORT_DRAMA_PROMPT = "[text=\"上滑继续观看短剧\" || text=\"上滑继续观看剧集\" || text=\"上滑继续看短剧\" || desc=\"上滑继续观看短剧\" || desc=\"上滑继续观看剧集\" || desc=\"上滑继续看短剧\"][visibleToUser=true]"
+        private val SHORT_DRAMA_LEGACY_PROMPTS = setOf(
+            "[text=\"上滑继续观看短剧\"][visibleToUser=true]",
+            "[text=\"上滑继续观看短剧\" || text=\"上滑继续观看剧集\" || desc=\"上滑继续观看短剧\" || desc=\"上滑继续观看剧集\"][visibleToUser=true]",
+        )
 
-        /** Patch only known 667 Hongguo definitions in memory; retain IDs, guards and source files. */
+        /** Patch only the known 667 Hongguo prompt in memory; keep guards, upstream text and the five-second branch. */
         internal fun shortDramaSubscription(raw: RawSubscription): RawSubscription {
             if (raw.id != 667L) return raw
             var changed = false
@@ -1036,18 +1041,15 @@ class RuleRepository(private val context: Context) {
                 if (app.id != "com.phoenix.read") return@map app
                 val groups = app.groups.map { group ->
                     if (group.key != 1 || group.name != "功能类-[上滑]继续看短剧") return@map group
-                    val rules = group.rules.filterNot { rule ->
-                        rule.key == 2 && rule.swipeArg != null &&
-                            rule.matches == listOf("[text=\"选集\" || text^=\"合集\"][visibleToUser=false]")
-                    }.map { rule ->
+                    val rules = group.rules.map { rule ->
                         if (rule.key == 1 && rule.swipeArg != null &&
                             (rule.action == null || rule.action == "swipe") &&
-                            rule.matches == listOf("[text=\"上滑继续观看短剧\"][visibleToUser=true]"))
+                            rule.matches?.singleOrNull() in SHORT_DRAMA_LEGACY_PROMPTS)
                             rule.copy(matches = listOf(SHORT_DRAMA_PROMPT)) else rule
                     }
-                    if (rules.size == group.rules.size && rules.indices.all { rules[it] === group.rules[it] }) group else {
+                    if (rules.indices.all { rules[it] === group.rules[it] }) group else {
                         changed = true
-                        group.copy(rules = rules, desc = SHORT_DRAMA_DESCRIPTION)
+                        group.copy(rules = rules)
                     }
                 }
                 if (groups.indices.all { groups[it] === app.groups[it] }) app else app.copy(groups = groups)

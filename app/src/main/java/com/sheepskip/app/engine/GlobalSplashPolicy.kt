@@ -46,7 +46,7 @@ internal object NetdiskSplashTarget {
     }
 }
 
-/** 道聚城开屏只接受明确的跳过叶节点或直接包裹它的小控件，不回退坐标点击。 */
+/** 道聚城开屏只接受明确的跳过叶节点或直接包裹它的跳过控件，不回退坐标点击。 */
 internal object SplashNodeClickPolicy {
     // 2026-12-10：用户撤销天猫、迅雷及彩云的额外误触限制，全部走原生动作。
     const val DJCITY = "com.tencent.djcity"
@@ -66,7 +66,7 @@ internal object SplashNodeClickPolicy {
             before.windowId == windowId && before.id == fresh.id && before.bounds == fresh.bounds &&
             screenWidth > 0 && screenHeight > 0 && fresh.bounds.area > 0 &&
             GlobalSplashPolicy.Box(0, 0, screenWidth, screenHeight).contains(fresh.bounds) &&
-            fresh.bounds.area <= screenWidth.toLong() * screenHeight / 20 && fresh.childCount == 0 &&
+            fresh.childCount == 0 &&
             fresh.visible && fresh.enabled && fresh.clickable && !fresh.editable && !fresh.scrollable &&
             fresh.supportsClick && XunleiSplashClick.hasSkipLabel(before.text, before.desc) &&
             XunleiSplashClick.hasSkipLabel(fresh.text, fresh.desc)
@@ -85,7 +85,7 @@ internal object SplashNodeClickPolicy {
             pkg, windowId, screenWidth, screenHeight)
     }
 
-    /** 跳过文字不可点时，只接受直接父级的纯跳过/倒计时小胶囊。 */
+    /** 跳过文字不可点时，只接受直接父级的纯跳过/倒计时结构。 */
     fun acceptsCapsule(beforeLeaf: Target, freshLeaf: Target, before: Target, fresh: Target,
         beforeChildren: List<Target>, children: List<Target>, pkg: String, windowId: Int,
         screenWidth: Int, screenHeight: Int): Boolean {
@@ -97,8 +97,7 @@ internal object SplashNodeClickPolicy {
             before.pkg != pkg || before.windowId != windowId || fresh.pkg != pkg || fresh.windowId != windowId ||
             !fresh.visible || !fresh.enabled || !fresh.clickable || !fresh.supportsClick || fresh.editable || fresh.scrollable ||
             !GlobalSplashPolicy.Box(0, 0, screenWidth, screenHeight).contains(fresh.bounds) ||
-            !fresh.bounds.contains(freshLeaf.bounds) || fresh.bounds.width >= screenWidth / 3 ||
-            fresh.bounds.height >= screenHeight / 12 || fresh.bounds.area > screenWidth.toLong() * screenHeight / 40) return false
+            !fresh.bounds.contains(freshLeaf.bounds)) return false
         if (children.none { it == freshLeaf }) return false
         // 道聚城的倒计时与跳过文字之间有一根可能被标为不可见的竖线。只认这一个位置，且前后结构一致。
         fun hasDivider(parent: Target, items: List<Target>, leaf: Target): Boolean {
@@ -176,6 +175,22 @@ internal object GlobalSplashPolicy {
         return result.toList()
     }
 
+    /** 宿主默认仅解除主 667 已知组对酷狗普通版的同名专属组让位，不伪造 !app 用户授权。 */
+    fun localDefaultSubscription(subscription: li.gkd.app.subscription.RawSubscription,
+        group: li.gkd.app.subscription.RawSubscription.RawGlobalGroup,
+        sourceKey: String): li.gkd.app.subscription.RawSubscription {
+        val pkg = "com.kugou.android"
+        if (sourceKey != "main" || subscription.id != 667L || group.key != 0 ||
+            group.name != "开屏广告-全局" || group.disableIfAppGroupMatch != "开屏广告" ||
+            subscription.originalGlobalExclusions != null ||
+            subscription.globalGroupAppGroupMatches[group.key]?.containsKey(pkg) != true ||
+            li.gkd.app.rule.RuleScopePolicy.globalAppDisabled(group, pkg)) return subscription
+        val excluded = subscription.globalGroupAppGroupNameDisableMap
+        if (pkg !in excluded[group.key].orEmpty()) return subscription
+        // 原组、规则、逐包 enable/activity/version 及其它组排除完全复用；派生对象只交给本组解析。
+        return subscription.copy(originalGlobalExclusions = excluded + (group.key to (excluded.getValue(group.key) - pkg)))
+    }
+
     /** 仅补订阅未声明的系统应用默认范围，不覆盖逐包排除或同名专属组让位。 */
     fun defaultSystemAppAllowed(group: li.gkd.app.subscription.RawSubscription.RawGlobalGroup,
         pkg: String, hasLauncherEntry: Boolean, excludedByAppGroup: Set<String>): Boolean =
@@ -188,7 +203,7 @@ internal object GlobalSplashPolicy {
         if (normalized.isEmpty()) return null
         val pattern = "(?isu).*(?:" + normalized.joinToString("|") { Regex.escape(it) } + ").*"
         val literal = kotlinx.serialization.json.JsonPrimitive(pattern).toString()
-        return "[childCount=0][visibleToUser=true][width<500 && height<300][text~=$literal || desc~=$literal]"
+        return "[childCount=0][visibleToUser=true][text~=$literal || desc~=$literal]"
     }
 
     enum class Evidence { TEXT, VIEW_ID, UNLABELED }
@@ -220,8 +235,6 @@ internal object GlobalSplashPolicy {
     fun broadGeometryRejection(screenWidth: Int, screenHeight: Int, target: Box?): String? {
         if (screenWidth <= 0 || screenHeight <= 0 || target == null || target.area == 0L) return "unknown_bounds"
         if (!Box(0, 0, screenWidth, screenHeight).contains(target)) return "outside_screen"
-        if ((target.width < 20 && target.height < 20) || target.width.toLong() * 2 >= screenWidth ||
-            target.height >= 325) return "button_size"
         // 用整数比例避免边界浮点舍入；中心坐标保留半像素。
         val cx2 = target.left.toLong() + target.right
         val cy2 = target.top.toLong() + target.bottom

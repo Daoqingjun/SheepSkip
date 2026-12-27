@@ -6,8 +6,6 @@ import com.sheepskip.app.data.RunLog
 import com.sheepskip.app.data.Settings
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * 应用版本检查（2026-11-22，按 2.0 设计文档「联网仅用于订阅与 APK 更新」）。
@@ -108,23 +106,47 @@ object UpdateChecker {
         if (!u.startsWith("https://") && !u.startsWith("http://")) {
             return Result(false, false, "更新源必须是 http(s) 链接")
         }
+        val network = networkKey(context)
+        return firstSuccessful(routes.ordered("manifest", network, manifestSources(u))) { source ->
+            checkSource(context, settings, source.url, syncSubscriptionUrl).also { result ->
+                if (result.ok) routes.succeeded("manifest", network, source.url)
+                else routes.failed("manifest", network, source.url)
+            }
+        }
+    }
+
+    internal fun firstSuccessful(sources: List<DownloadSource>, fetch: (DownloadSource) -> Result): Result {
+        var last = Result(false, false, "没有可用的更新线路")
+        for (source in sources) {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            last = fetch(source)
+            if (last.ok) return last
+        }
+        return last.copy(message = "所有更新线路均失败：${last.message}")
+    }
+
+    private val routes = UpdateRouteMemory()
+    private fun networkKey(context: Context): String? = runCatching {
+        (context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
+            .activeNetwork?.toString()
+    }.getOrNull()
+
+    private const val GITHUB_MANIFEST = "https://raw.githubusercontent.com/Daoqingjun/SheepSkip/main/update/sheepskip_update.json"
+    internal fun manifestSources(url: String): List<DownloadSource> {
+        if (url != DEFAULT_UPDATE_URL && url != GITHUB_MANIFEST &&
+            url !in listOf("https://gh-proxy.com/$GITHUB_MANIFEST", "https://ghfast.top/$GITHUB_MANIFEST"))
+            return listOf(DownloadSource("自定义更新源", url))
+        return (listOf(DownloadSource("当前更新源", url),
+            DownloadSource("官方更新源", DEFAULT_UPDATE_URL),
+            DownloadSource("GitHub 加速", "https://gh-proxy.com/$GITHUB_MANIFEST"),
+            DownloadSource("备用加速", "https://ghfast.top/$GITHUB_MANIFEST"),
+            DownloadSource("GitHub 直连", GITHUB_MANIFEST))).distinctBy { it.url }
+    }
+
+    private fun checkSource(context: Context, settings: Settings, u: String, syncSubscriptionUrl: Boolean): Result {
         val localCode = localVersionCode(context)
-        var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(u).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 12_000
-                readTimeout = 20_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "SheepSkip/2.0 (Android)")
-                // 防止代理/网关缓存：每次都要拿到最新的版本号
-                setRequestProperty("Cache-Control", "no-cache")
-                setRequestProperty("Accept", "application/json, text/plain, */*")
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                return Result(false, false, "服务器返回 HTTP $code")
-            }
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            val text = UpdateNetwork.manifest(u)
             if (text.isBlank()) {
                 return Result(false, false, "更新源返回为空")
             }
@@ -163,6 +185,9 @@ object UpdateChecker {
                 RunLog.i("UPDATE 已是最新 本机 $localCode 远端 $remoteCode")
                 Result(true, false, "已是最新版本", remoteName, remoteCode)
             }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw e
         } catch (e: Exception) {
             RunLog.i("UPDATE 检查失败 ${e.javaClass.simpleName}: ${e.message}")
             /*
@@ -186,8 +211,6 @@ object UpdateChecker {
                 else -> "检查失败"
             }
             Result(false, false, friendly)
-        } finally {
-            try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 
@@ -208,7 +231,7 @@ object UpdateChecker {
         } ?: original.takeIf {
             // Only the official attachment naming contract is mapped; custom sources remain untouched.
             it == "https://www.daoqing.fun:2053/upload/sheepskip-${info.versionName}.apk" &&
-                info.versionName.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]{6}\\.[0-9]+"))
+                info.versionName.matches(Regex("""[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?"""))
         }?.let {
             "https://github.com/Daoqingjun/SheepSkip/releases/download/v${info.versionName}/SheepSkip-${info.versionName}.apk"
         }
@@ -256,37 +279,41 @@ object UpdateChecker {
         val safe = info.versionName.replace(Regex("[^0-9A-Za-z._-]"), "_")
         val dst = File(dir, "sheepskip-$safe.apk")
         val partial = File(dir, "sheepskip-$safe.apk.part")
-        val sources = downloadSources(info)
+        val network = networkKey(context)
+        val sources = routes.ordered("apk", network, downloadSources(info))
         check(sources.isNotEmpty()) { "更新源没有有效下载地址" }
         if (dst.isFile && runCatching { validateDownloadedApk(context, dst, info) }.isSuccess) {
             progress(DownloadProgress(dst.length(), dst.length(), "本地已下载", true)); return dst
         }
         for (source in sources) {
-            var conn: HttpURLConnection? = null
             try {
-                progress(DownloadProgress(0, info.sizeBytes, "连接${source.label}"))
-                conn = (URL(source.url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 8_000; readTimeout = 12_000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "SheepSkip/2.5 (Android)")
-                    setRequestProperty("Accept-Encoding", "identity")
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                progress(DownloadProgress(0, info.sizeBytes, "连接${source.label}（10秒超时自动切换）"))
+                UpdateNetwork.open(source.url).use { response ->
+                    if (response.code != 200) throw IOException("HTTP ${response.code}")
+                    val body = response.body ?: throw IOException("下载内容为空")
+                    val length = body.contentLength()
+                    if (info.sizeBytes > 0 && length > 0 && length != info.sizeBytes)
+                        throw IOException("下载内容大小不符")
+                    val total = info.sizeBytes.takeIf { it > 0 } ?: length
+                    body.byteStream().use { input -> partial.outputStream().use { out ->
+                        copyDownload(input, out, total, source.label, progress)
+                    } }
                 }
-                if (conn.responseCode != 200) throw IOException("HTTP ${conn.responseCode}")
-                val length = conn.contentLengthLong
-                if (info.sizeBytes > 0 && length > 0 && length != info.sizeBytes)
-                    throw IOException("下载内容大小不符")
-                val total = info.sizeBytes.takeIf { it > 0 } ?: length
-                conn.inputStream.use { input -> partial.outputStream().use { out ->
-                    copyDownload(input, out, total, source.label, progress)
-                } }
                 validateDownloadedApk(context, partial, info)
                 android.system.Os.rename(partial.absolutePath, dst.absolutePath)
+                routes.succeeded("apk", network, source.url)
                 progress(DownloadProgress(dst.length(), dst.length(), source.label, true))
                 return dst
+            } catch (error: InterruptedException) {
+                partial.delete()
+                Thread.currentThread().interrupt()
+                throw error
             } catch (error: Exception) {
                 partial.delete()
+                routes.failed("apk", network, source.url)
                 RunLog.w("UPDATE source failed ${source.label}: ${error.javaClass.simpleName}")
-            } finally { conn?.disconnect() }
+            }
         }
         throw IOException("所有下载线路均失败，请稍后重试或切换网络")
     }

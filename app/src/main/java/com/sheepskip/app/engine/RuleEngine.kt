@@ -80,6 +80,38 @@ internal data class RecordingWindow(val id: Int, val application: Boolean, val f
 
 internal class RecordingUnavailable(val reason: String, message: String) : IllegalStateException(message)
 
+/** Process-only admission; stale asynchronous starts cannot release a newer manual session. */
+internal class ManualActionAdmission(private val changed: (Boolean) -> Unit = {}) {
+    private var starting: Any? = null
+    private var active = false
+    private var closed = false
+    @Volatile var paused = false
+        private set
+
+    @Synchronized fun beginStart(): Any {
+        check(!closed) { "Manual admission is closed" }
+        return Any().also { starting = it; reconcile() }
+    }
+    @Synchronized fun isStarting(ticket: Any): Boolean = !closed && starting === ticket
+    @Synchronized fun endStart(ticket: Any) {
+        if (closed || starting !== ticket) return
+        starting = null
+        reconcile()
+    }
+    @Synchronized fun update(readState: () -> Boolean) {
+        if (closed) return
+        active = readState() // Read current sources under this monitor, never publish a stale caller snapshot.
+        reconcile()
+    }
+    @Synchronized fun close() { closed = true; starting = null; active = false; reconcile() }
+    private fun reconcile() {
+        val next = starting != null || active
+        if (paused == next) return
+        paused = next // Close the action gate before invalidating work or notifying another owner.
+        changed(next)
+    }
+}
+
 internal data class RecordingTarget(val pkg: String, val windowId: Int, val pageReady: Boolean) {
     fun requireReady(previous: RecordingTarget? = null): String {
         if (previous != null && (previous.windowId != windowId || previous.pkg != pkg))
@@ -121,11 +153,39 @@ class RuleEngine(
     private val engineThread = android.os.HandlerThread("sheep-engine").apply { start() }
     private val handler = Handler(engineThread.looper)
     private val gestureCallbackHandler = Handler(Looper.getMainLooper())
+    private val manualAdmission = ManualActionAdmission { onManualAdmissionChanged(it) }
+    internal val manualActionsPaused: Boolean get() = manualAdmission.paused || settings.captureEnabled ||
+        (service as? com.sheepskip.app.SkipService)?.directMarkActive == true
+    internal fun beginManualRecordingStart(): Any = manualAdmission.beginStart()
+    internal fun manualRecordingStartCurrent(ticket: Any): Boolean = manualAdmission.isStarting(ticket)
+    internal fun endManualRecordingStart(ticket: Any) = manualAdmission.endStart(ticket)
+    internal fun refreshManualAdmission() = manualAdmission.update {
+        !disposed && (waitingForApp != null || settings.captureEnabled ||
+            (service as? com.sheepskip.app.SkipService)?.directMarkActive == true)
+    }
+
+    private fun onManualAdmissionChanged(on: Boolean) {
+        nativeIngress.invalidate()
+        if (on) {
+            manualActionOwner = this
+            if (!disposed && gkdHostDelegate.isInitialized()) gkdHost.pause()
+        } else if (manualActionOwner === this) manualActionOwner = null
+        if (!disposed) com.sheepskip.app.priv.AutomationRuntime.onManualAdmissionChanged()
+        post {
+            cancelRuleWork()
+            pendingAction = null
+            stopSplashScan()
+            if (!on && !disposed && !manualActionsPaused && !paymentSuspended && !settings.silentMode && screenWorkAllowed()) {
+                if (GkdExecutionHost.READY_FOR_DEVICE) gkdHost.resume()
+                else requestScan(true, null, true)
+            }
+        }
+    }
+
     private val gkdHostDelegate = lazy {
         GkdExecutionHost(service, settings, repo,
             allowed = { !disposed && !com.sheepskip.app.priv.AutomationRuntime.selected &&
-                !paymentSuspended && !settings.silentMode && screenWorkAllowed() &&
-                (service as? com.sheepskip.app.SkipService)?.directMarkActive != true },
+                !paymentSuspended && !settings.silentMode && screenWorkAllowed() && !manualActionsPaused },
             // Native GKD filters IME event metadata; never drop the selected IME's settings app wholesale.
             selectedInputMethod = { imePackages.selectedAppId },
             operationAllowed = ::manualEventsAllowed,
@@ -148,9 +208,7 @@ class RuleEngine(
                         node.text?.toString(), node.contentDescription?.toString(), node.viewIdResourceName) == null
                 })
                 */
-                permitted && !(waitingForApp != null && recordable(owner)) &&
-                    !(settings.captureEnabled && settings.capturePkg == owner) &&
-                    (service as? com.sheepskip.app.SkipService)?.directMarkActive != true
+                permitted && !manualActionsPaused
             },
             completed = completed@{ rule, top, result, route, recordSession ->
                 // Native `none` acknowledges recognition for prerequisites, not a physical skip.
@@ -213,12 +271,14 @@ class RuleEngine(
                                 learning.observe(owned.event.windowId, owned.key.appId, activity, owned.event.eventTime,
                                     launcher = isLauncher(owned.key.appId))
                             }
-                        } else if (!paymentSuspended) gkdHost.event(owned.event, activity)
+                        } else if (!paymentSuspended && !manualActionsPaused) gkdHost.event(owned.event, activity)
                     }
                 }
             }
         },
-        onFailure = { RunLog.w("GKD ingress failed: ${it.javaClass.simpleName}") })
+        onFailure = { RunLog.w("GKD ingress failed: ${it.javaClass.simpleName}") },
+        contentScope = { GkdServiceEventScope(it.event.windowId,
+            if (android.os.Build.VERSION.SDK_INT >= 33) it.event.displayId else android.view.Display.DEFAULT_DISPLAY) })
 
     /** Invalidate pending actions even if there is no further accessibility event during learning. */
     internal fun pauseForSnapshot() {
@@ -241,6 +301,9 @@ class RuleEngine(
         if (!GkdExecutionHost.READY_FOR_DEVICE || !manualEventsAllowed()) return
         val learning = (service as? com.sheepskip.app.SkipService)?.snapshotWindow
         if (learning != null && event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && learning == null &&
+            !manualActionsPaused && gkdHostDelegate.isInitialized() &&
+            !gkdHost.acceptsContentEvent(event.packageName?.toString(), event.windowId)) return
         nativeIngress.offer(accept = ::manualEventsAllowed) {
             val batch = if (finishingBatch != 0L) 0L else settings.captureSince
             NativeServiceEvent(AccessibilityEvent.obtain(event), activity, batch, learning)
@@ -427,10 +490,13 @@ class RuleEngine(
     }
 
     fun dispose() {
+        disposed = true
+        manualAdmission.close()
         waitingForApp = null
         if (settings.captureEnabled) stopCapture("服务断连")
+        // Notify the other owner only after the shared recording fields have been cleared.
+        com.sheepskip.app.priv.AutomationRuntime.onManualAdmissionChanged()
         synchronized(gkdHostDelegate) {
-            disposed = true
             if (gkdHostDelegate.isInitialized()) gkdHostDelegate.value.close()
         }
         nativeIngress.close()
@@ -614,7 +680,7 @@ class RuleEngine(
     }
 
     /** Reject an in-flight query spanning off/on, even if the final state is on again. */
-    private fun screenActionCurrent(): Boolean = screenWorkAllowed() &&
+    private fun screenActionCurrent(): Boolean = screenWorkAllowed() && !manualActionsPaused &&
         (!drainingScan || screenTransitions.isCurrent(scanScreenRevision))
     /** 上次问系统「屏幕亮着吗」的时刻 */
     private var lastPowerCheck = 0L
@@ -1039,6 +1105,8 @@ class RuleEngine(
     private val fallbackWindowMs: Long get() = minOf(splashWindowMs, FALLBACK_WINDOW_MS)
 
     companion object {
+        @Volatile private var manualActionOwner: RuleEngine? = null
+        internal val manualActionsPausedInProcess: Boolean get() = manualActionOwner?.manualActionsPaused == true
         private const val CAIYUN_PACKAGE = "com.nowcasting.activity"
         private const val CAIYUN_SKIP_RULE = "brand_caiyun_splash_skip_text"
         // 原先还有一条 CAIYUN_READY_LABEL 正则（要求文案是「跳过|1-4」）。
@@ -3332,8 +3400,8 @@ class RuleEngine(
          *
          * 固化时读到的 text 是当次那一秒的样子，写成 `[text="跳过 05"]` 之后，
          * 下次倒计时走到 3 就不命中 —— 实测百度网盘 / 百度贴吧学到的就是这种规则，
-         * 等于白学一次。凡是「跳过」打头的，一律降成前缀匹配 + 小尺寸约束
-         * （与订阅里那批开屏规则的写法一致），倒计时位数怎么变都能命中。
+         * 等于白学一次。凡是「跳过」打头的，使用前缀匹配和短文案约束，
+         * 不固化当次按钮像素尺寸，倒计时位数变化仍可匹配。
          */
         val textSelector = text?.let { raw ->
             val t = raw.trim()
@@ -3341,7 +3409,7 @@ class RuleEngine(
                 t.startsWith(it, ignoreCase = true)
             }
             if (prefix != null && t.length > prefix.length) {
-                "[text^=\"$prefix\"][text.length<10][width<500][height<300]"
+                "[text^=\"$prefix\"][text.length<10]"
             } else {
                 "[text=\"${esc(t)}\"]"
             }
@@ -3531,6 +3599,10 @@ class RuleEngine(
 
     // 常规路径直接复用原生引擎的确认；窗口切换时悬浮控制器另有一次合并复核。
     @Volatile internal var waitingForApp: ((String) -> Unit)? = null
+        set(value) {
+            field = value
+            refreshManualAdmission()
+        }
     private fun confirmedCaptureWindow(pkg: String, windowId: Int) {
         val waiting = waitingForApp ?: return
         val activity = gkdHost.captureActivity(pkg, windowId) ?: return
@@ -3566,20 +3638,13 @@ class RuleEngine(
                     com.sheepskip.app.SkipService.learningPageAllowed(pkg,it,service.packageName)
                 } else null
         if (activity == null && RunLog.isEnabled()) RunLog.event("snapshot.page", "pkg" to pkg,
-            "windowId" to windowId, "reason" to learning.rejection)
-        // A focused app may supply controls without an Activity. This fallback never
-        // supplies an executable page identity, including on financial pages.
-        if (activity == null &&
-            learning.rejection in setOf("missing_activity", "previous_window_expired", "window_changed", "previous_window_mismatch") &&
-            focused(windowId)) return null
-        return checkNotNull(activity) {
-            when (learning.rejection) {
-                "focus_unconfirmed" -> "目标窗口未获得焦点，请收起通知栏后再点快照"
-                "window_changed", "previous_window_mismatch" -> "窗口已切换，请等当前页面稳定后再点快照"
-                "activity_namespace" -> "无法确认页面身份，未采集"
-                "previous_window_expired" -> "页面信息已过期，未采集"
-                else -> "系统未提供可确认的页面信息，未采集"
-            }
+            "windowId" to windowId, "reason" to (learning.rejection ?: "unrecognized_activity"))
+        // A user-requested snapshot is owned by its live app/window root, not a page name.
+        // Keep a confirmed Activity when available; never guess one or let an unrecognized
+        // class prevent capturing controls from the focused application window.
+        check(focused(windowId)) { "目标窗口未获得焦点，请收起通知栏后再点快照" }
+        return activity?.takeIf {
+            com.sheepskip.app.SkipService.learningPageAllowed(pkg,it,service.packageName)
         }
     }
 
@@ -3631,6 +3696,8 @@ class RuleEngine(
         settings.captureCount = 0
         captureStartUptime = android.os.SystemClock.uptimeMillis()
         settings.captureEnabled = true
+        refreshManualAdmission()
+        (service as? com.sheepskip.app.SkipService)?.refreshLearningDelivery()
         handler.postDelayed(captureTimeout, CAPTURE_TIMEOUT_MS)
         RunLog.i("CAPTURE start pkg=$pkg")
         RunLog.event("recording.started", "pkg" to pkg, "session" to settings.captureSince)
@@ -3645,6 +3712,13 @@ class RuleEngine(
         if (finishingBatch == id) return true
         finishingBatch = id
         return handler.post {
+            val pending = synchronized(this) {
+                if (disposed || finishingBatch != id || settings.captureSince != id || !settings.captureEnabled) return@post
+                // Detach only this session's bounded prefix before stop/start may acquire the session lock.
+                nativeIngress.takePending()
+            }
+            // Finite ingress drains may yield behind this callback. Never hold the session lock for source reads.
+            pending.run()
             synchronized(this) {
                 if (!disposed && finishingBatch == id && settings.captureSince == id && settings.captureEnabled)
                     stopCapture("用户停止")
@@ -3666,6 +3740,8 @@ class RuleEngine(
         settings.captureEnabled = false
         settings.captureSince = 0L
         settings.capturePkg = ""
+        refreshManualAdmission()
+        (service as? com.sheepskip.app.SkipService)?.refreshLearningDelivery()
         (service as? com.sheepskip.app.SkipService)?.learning?.ended(id, reason)
     }
 

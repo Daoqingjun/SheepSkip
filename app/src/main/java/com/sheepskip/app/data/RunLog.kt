@@ -80,6 +80,10 @@ object RunLog {
         if (enabled) synchronized(lock) { structured.countWork(work) }
     }
 
+    internal fun nativeCache(reason: NativeCacheReason, vararg fields: Pair<String, Any?>) {
+        if (enabled) synchronized(lock) { structured.nativeCache(reason, fields) }
+    }
+
     internal fun endRejectionSession() {
         if (enabled) synchronized(lock) { structured.endRejectionSession() }
     }

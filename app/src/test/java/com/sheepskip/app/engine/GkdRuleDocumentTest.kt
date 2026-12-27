@@ -6,6 +6,47 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GkdRuleDocumentTest {
+    @Test fun unscopedCustomRulesRequireUiConsentNotMissBasedSleep() {
+        val rule=GkdRuleDocument.quickPopupRule("com.tencent.mm","WeChat","关闭","不显示该聊天",123L)
+        val edit=GkdRuleDocument.customEdit(rule)
+        assertTrue(edit.needsScopeConfirmation())
+        assertThrows(IllegalArgumentException::class.java) { edit.requireScopeAcknowledged() }
+        edit.copy(scopeAcknowledged=true).requireScopeAcknowledged()
+        edit.copy(activityIds="com.tencent.mm.ui.LauncherUI").requireScopeAcknowledged()
+        edit.copy(matchTime="10000").requireScopeAcknowledged()
+        assertTrue(edit.copy(matchTime="0",actionMaximum="1",actionCd="30000").needsScopeConfirmation())
+        val root=GkdRuleDocument.fromModels(listOf(rule))
+        // UI consent is never a runtime switch or silent rule migration.
+        assertEquals(root,GkdRuleDocument.changeCustom(root,rule,edit.copy(scopeAcknowledged=true)))
+        assertFalse(GkdRuleDocument.changeCustom(root,rule,edit.copy(scopeAcknowledged=true)).toString().contains("scopeAcknowledged"))
+    }
+
+    @Test fun quickPopupExplicitPageScopeSurvivesRoundTrip() {
+        val page="com.tencent.mm.ui.LauncherUI"
+        val rule=GkdRuleDocument.quickPopupRule("com.tencent.mm","WeChat","关闭","不显示该聊天",124L,
+            activityIds=listOf(page))
+        val saved=GkdRuleDocument.load(GkdRuleDocument.fromModels(listOf(rule))).models.single()
+        assertEquals(listOf(page),saved.activityIds)
+        assertFalse(GkdRuleDocument.customEdit(saved).needsScopeConfirmation())
+        assertEquals("[text*=\"不显示该聊天\"]",saved.matchSelector)
+        val input=GkdNativeLoader.load(GkdRuleDocument.fromModels(listOf(rule)).toString())
+        val graph=GkdExecutionCatalog(listOf(input.subscription),input.byApp.values.flatten(),
+            li.gkd.app.rule.RuleRuntime(now={10000L}),{null},{_,_->true})
+        assertTrue(graph.hasMatchDemand("com.tencent.mm",page))
+        assertFalse(graph.hasMatchDemand("com.tencent.mm","com.tencent.mm.plugin.brandservice.ui.timeline.preload.ui.TmplWebViewMMUI"))
+    }
+
+    @Test fun customCreationAndEditExposeScopeConsentBeforePersistence() {
+        val popup=File("src/main/java/com/sheepskip/app/ui/pages/AppDetailPage.kt").readText()
+        assertTrue(popup.contains("pages.isNotEmpty() || broadScopeConfirmed"))
+        assertTrue(popup.contains("createdAt, useBack, pages"))
+        val fields=File("src/main/java/com/sheepskip/app/ui/pages/CustomRulesPage.kt").readText()
+        assertTrue(fields.contains("requested?.requireScopeAcknowledged()"))
+        assertTrue(fields.contains("edit.needsScopeConfirmation()"))
+        val manual=File("src/main/java/com/sheepskip/app/ui/pages/RulesPage.kt").readText()
+        assertTrue(manual.contains("fields.requireScopeAcknowledged()"))
+    }
+
     @Test fun quickPopupUsesButtonTextAndPreservesTitleAndNativeSemantics() {
         val rule = GkdRuleDocument.quickPopupRule("app.test", "App", "  关闭提示  ", "我知道了", 1234L)
         assertEquals("user:app.test:1234", rule.id)

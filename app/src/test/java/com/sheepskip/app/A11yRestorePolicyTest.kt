@@ -53,18 +53,20 @@ class A11yRestorePolicyTest {
         assertEquals(listOf("reader/.Service", companion), A11yRestorePolicy.withoutOwn(entries, pkg))
     }
 
-    @Test fun onlyListedInternalVariantsAreUnhidden() {
+    @Test fun companionStaysVisibleWhilePrivilegedVariantRequiresAnEnabledEntry() {
         val pkg = "com.sheepskip.app"
         val standard = "$pkg/${A11yRestorePolicy.STANDARD_SERVICE}"
         val privileged = "$pkg/${A11yRestorePolicy.PRIVILEGED_SERVICE}"
         val companion = "$pkg/${A11yRestorePolicy.COMPANION_SERVICE}"
         val other = "reader/.Service"
-        // Normal devices: only the standard entry is listed, so both internal variants stay hidden.
+        // Component visibility is not accessibility authorization: the companion remains discoverable.
         assertFalse(A11yRestorePolicy.internalComponentNeeded(listOf(standard, other), pkg, A11yRestorePolicy.PRIVILEGED_SERVICE))
-        assertFalse(A11yRestorePolicy.internalComponentNeeded(listOf(standard, other), pkg, A11yRestorePolicy.COMPANION_SERVICE))
+        assertTrue(A11yRestorePolicy.internalComponentNeeded(listOf(standard, other), pkg, A11yRestorePolicy.COMPANION_SERVICE))
+        assertTrue(A11yRestorePolicy.internalComponentNeeded(emptyList(), pkg, A11yRestorePolicy.COMPANION_SERVICE))
+        assertTrue(A11yRestorePolicy.internalComponentNeeded(listOf(other), pkg, A11yRestorePolicy.COMPANION_SERVICE))
         // An existing privileged/automation selection stays functional after upgrade.
         assertTrue(A11yRestorePolicy.internalComponentNeeded(listOf(standard, other, privileged), pkg, A11yRestorePolicy.PRIVILEGED_SERVICE))
-        assertFalse(A11yRestorePolicy.internalComponentNeeded(listOf(standard, other, privileged), pkg, A11yRestorePolicy.COMPANION_SERVICE))
+        assertTrue(A11yRestorePolicy.internalComponentNeeded(listOf(standard, other, privileged), pkg, A11yRestorePolicy.COMPANION_SERVICE))
         assertTrue(A11yRestorePolicy.internalComponentNeeded(listOf(standard, other, companion), pkg, A11yRestorePolicy.COMPANION_SERVICE))
         assertFalse(A11yRestorePolicy.internalComponentNeeded(listOf(standard, other, companion), pkg, A11yRestorePolicy.PRIVILEGED_SERVICE))
         // Only this package's exact component names count.

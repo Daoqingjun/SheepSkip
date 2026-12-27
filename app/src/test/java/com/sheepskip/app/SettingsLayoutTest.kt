@@ -181,6 +181,28 @@ class SettingsLayoutTest {
         assertTrue(source.indexOf("// 白名单优先") < source.indexOf("if (manualRules.isNotEmpty())"))
     }
 
+    @Test fun quickPopupFieldsShareStylesAndActivityHintDoesNotPromiseAutomaticFill() {
+        val source = File("src/main/java/com/sheepskip/app/ui/pages/AppDetailPage.kt").readText()
+        val dialog = source.substringAfter("if (showAddDialog) {").substringBefore("onConfirm = {")
+        val fields = dialog.substringAfter("val fieldColors =").substringBefore("if (activityInput.isBlank())")
+        assertEquals(3, Regex("shape = fieldShape").findAll(fields).count())
+        assertEquals(3, Regex("textStyle = fieldTextStyle").findAll(fields).count())
+        assertTrue(dialog.contains("Column(Modifier.fillMaxWidth().heightIn(max = 380.dp)"))
+        assertTrue(dialog.contains("建议用快照学习获取 ActivityId。"))
+        assertFalse(dialog.contains("自动带入页面"))
+    }
+
+    @Test fun quickPopupOptionsAlignControlsAndHaveSingleScopeToggleOwner() {
+        val source = File("src/main/java/com/sheepskip/app/ui/pages/AppDetailPage.kt").readText()
+        val options = source.substringAfter("if (activityInput.isBlank()) {")
+            .substringBefore("Text(\"第一项既是窗口文案/控件 ID")
+        assertEquals(2, Regex("modifier = Modifier.size\\(48.dp\\)").findAll(options).count())
+        assertEquals(2, Regex("modifier = Modifier.weight\\(1f\\)").findAll(options).count())
+        assertTrue(options.contains(".toggleable(value = scopeAcknowledged, enabled = !saving, role = Role.Checkbox)"))
+        assertTrue(options.contains("Checkbox(scopeAcknowledged, onCheckedChange = null"))
+        assertTrue(options.contains("RadioButton(selected = backClose, onClick = null"))
+    }
+
     @Test fun recordingEntryIsHiddenWhileExistingBatchCardsHaveConfirmedDeletion() {
         val root = File("src/main/java/com/sheepskip/app")
         val page = root.resolve("ui/pages/RulesPage.kt").readText()
@@ -570,7 +592,7 @@ class SettingsLayoutTest {
         assertTrue(hitTest.contains("outer.pid in ancestors(inner.id)"))
         assertFalse(hitTest.contains("sortedByDescending { it.attr.int(\"index\")"))
         assertFalse(modelSource.contains("structuralPath("))
-        assertTrue(loader.contains("MarkedRegion(marker.targetSelector,guard,checkNotNull(item.activity))"))
+        assertTrue(loader.contains("MarkedRegion(marker.targetSelector,guard,item.activity)"))
     }
 
     @Test fun snapshotListSharesSavedFilesDirectlyWithoutEditorButtonsOrExtraConsent() {
@@ -609,6 +631,48 @@ class SettingsLayoutTest {
         assertTrue(card.contains("Icons.Outlined.Share, \"分享快照\""))
         assertTrue(card.contains("Icons.Outlined.Delete, deleteLabel, Modifier.size(44.dp)"))
         assertTrue(card.contains(".clickable(enabled = enabled, onClick = onDelete).padding(11.dp)"))
+    }
+
+    @Test fun snapshotEditorHighlightsTheNextActionAndAlignsNodeCountWithPictureTitle() {
+        val editor = File("src/main/java/com/sheepskip/app/ui/pages/SavedLearningControls.kt").readText()
+            .substringAfter("private fun SnapshotEditor(").substringBefore("private fun ControlsCanvas(")
+        assertTrue(editor.contains("val canChooseMarker = isCurrent && picked != null && !saving && !selecting"))
+        assertTrue(editor.contains("picked?.second?.region?.evidence?.isBlank() == true"))
+        assertTrue(editor.contains("original?.contextSelectors?.isEmpty() == true && validation?.isFailure == true"))
+        assertTrue(editor.contains("val highlightMarker = canChooseMarker && restored == null && !anchor && missingMarker"))
+        val save = editor.substringAfter("val canSave =").substringBefore("val missingMarker =")
+        assertTrue(save.contains("!anchor && !saving && !selecting"))
+        assertTrue(save.contains("validation?.isSuccess == true"))
+        assertTrue(save.contains("restored == null || edit != original?.let(GkdRuleDocument::customEdit)"))
+        assertTrue(editor.contains("Button(enabled = canChooseMarker"))
+        assertTrue(editor.contains("Button(enabled = canSave"))
+        assertTrue(editor.contains("if (highlightMarker) androidx.compose.foundation.BorderStroke(2.dp, c.accentText) else null"))
+        assertTrue(editor.contains("if (canSave) androidx.compose.foundation.BorderStroke(2.dp, c.accentText) else null"))
+        val title = editor.substringAfter("Text(if (screenshot == null)")
+            .substringBefore("Spacer(Modifier.height(4.dp))")
+        assertTrue(title.contains("已保存画面"))
+        assertTrue(title.contains("Modifier.weight(1f)"))
+        assertTrue(title.contains("个节点"))
+        assertTrue(title.contains("maxLines = 1"))
+        assertFalse(editor.substringAfter("// 由宽度决定高度").contains("个节点"))
+    }
+
+    @Test fun snapshotReopenRestoresNativeFieldsAndDoesNotSaveAgainUntilEdited() {
+        val root = File("src/main/java/com/sheepskip/app")
+        val source = root.resolve("ui/pages/SavedLearningControls.kt").readText()
+        assertTrue(source.contains("SnapshotRuleRestore.restore(layer, store.nativeRuleSnapshot().models"))
+        assertTrue(source.contains("restored?.rule ?: run"))
+        assertTrue(source.contains("mutableStateOf(restored?.markerId)"))
+        assertTrue(source.contains("store.changeCustomRule(previous, GkdRuleDocument.customEdit(edited))"))
+        assertTrue(source.contains("edit != original?.let(GkdRuleDocument::customEdit)"))
+        assertTrue(source.contains("\"已保存\" else \"确认保存\""))
+        assertTrue(source.contains("val rulesByApp = learned.groupBy"))
+        val page = root.resolve("ui/pages/RulesPage.kt").readText()
+        assertTrue(page.contains("repo.localDocuments.collectAsState()"))
+        assertTrue(page.contains("localDocument?.models.orEmpty().filter { it.source == RuleSource.LEARNED }"))
+        val restore = root.resolve("engine/SnapshotRuleRestore.kt").readText()
+        assertTrue(restore.contains("frame.verify(targetId, rule)"))
+        assertFalse(restore.contains("saveSnapshot") || restore.contains("setRuleDisabled"))
     }
 
     @Test fun ruleCoverageEntryDoesNotClaimAutomaticLearning() {
@@ -996,6 +1060,62 @@ class SettingsLayoutTest {
         assertTrue(store.contains("if (legacy) runCatching { savePending(list) }"))
     }
 
+    @Test fun missingPageNameDoesNotDisableSnapshotPickingOrRegionEditing() {
+        val editor = File("src/main/java/com/sheepskip/app/ui/pages/SavedLearningControls.kt").readText()
+            .substringAfter("private fun SnapshotEditor(")
+        assertFalse(editor.contains("frame.tree.complete && frame.tree.activityId != null"))
+        assertFalse(editor.contains("系统未提供页面名") || editor.contains("暂不能生成规则"))
+        assertTrue(editor.contains("本次未能确认页面名，仍可选择控件或图片标识生成规则"))
+        val region = File("src/main/java/com/sheepskip/app/engine/GkdRuleDocument.kt").readText()
+            .substringAfter("if (current.learnedRegion)").substringBefore("val raw =")
+        assertFalse(region.contains("!before.activityIds.isNullOrBlank()"))
+        val engine = File("src/main/java/com/sheepskip/app/engine/RuleEngine.kt").readText()
+            .substringAfter("internal fun markedActivity(").substringBefore("private var captureScene")
+        assertFalse(engine.contains("learning.rejection in setOf("))
+    }
+
+    @Test fun snapshotImageGuardAndContentCancellationAreWiredToLiveHost() {
+        val root = File("src/main/java/com/sheepskip/app")
+        val host = root.resolve("engine/GkdExecutionHost.kt").readText()
+        val guard = host.substringAfter("if (model.position != null && model.source == RuleSource.LEARNED")
+            .substringBefore("val action = rule.parameters.action")
+        assertTrue(guard.contains("SnapshotTapPolicy.rejects(model"))
+        assertTrue(guard.contains("snapshot_image_surface") && guard.contains("ActionResult(\"none\", false)"))
+        val service = root.resolve("SkipService.kt").readText()
+        val invalidation = service.substringAfter("val textRefresh = t == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED")
+            .substringBefore("if (com.sheepskip.app.engine.GkdExecutionHost.READY_FOR_DEVICE")
+        assertTrue(invalidation.contains("snapshotWindow?.ignoresContentRefresh(event.windowId, evPkg)"))
+        assertTrue(invalidation.contains("snapshot.invalidated"))
+        val capture = service.substringAfter("fun targetAllowed(): Boolean").substringBefore("val tree =")
+        assertTrue(capture.contains("directMarkPageGeneration == generation"))
+        assertTrue(capture.contains("connectionGeneration == connection"))
+        assertTrue(capture.contains("snapshotWindow === learningWindow"))
+    }
+
+    @Test fun coordinateActionsUseTheSameNamesAsExecutionRecords() {
+        assertEquals("坐标点击", com.sheepskip.app.ui.pages.ruleActionLabel(com.sheepskip.app.engine.ActionKind.CLICK_CENTER))
+        assertEquals("坐标长按", com.sheepskip.app.ui.pages.ruleActionLabel(com.sheepskip.app.engine.ActionKind.LONG_CLICK_CENTER))
+        val summary = File("src/main/java/com/sheepskip/app/ui/pages/CustomRulesPage.kt").readText()
+            .substringAfter("val actionLabel = when (fields.action)").substringBefore("Text(\"动作：")
+        assertTrue(summary.contains("\"clickCenter\" -> \"坐标点击\""))
+        assertTrue(summary.contains("\"longClickCenter\" -> \"坐标长按\""))
+        assertFalse(summary.contains("中心点击") || summary.contains("中心长按"))
+    }
+
+    @Test fun coordinateChoiceRemainsAvailableAndExplainsLiveTargetPosition() {
+        val page = File("src/main/java/com/sheepskip/app/ui/pages/RulesPage.kt").readText()
+        val choices = page.substringAfter("internal fun RuleActionChoices(").substringBefore("internal fun LearnedTapFields(")
+        assertTrue(choices.contains("if (region) listOf(ActionKind.CLICK_CENTER, ActionKind.BACK)"))
+        assertTrue(choices.contains("else listOf(ActionKind.CLICK, ActionKind.CLICK_NODE, ActionKind.CLICK_CENTER"))
+        assertTrue(choices.contains("ChoiceChip(ruleActionLabel(action)"))
+        assertTrue(choices.contains("坐标点击 / 坐标长按：默认触摸匹配控件的当前中心；有相对选点时按选点位置执行，不是固定屏幕坐标。"))
+        val fields = File("src/main/java/com/sheepskip/app/ui/pages/CustomRulesPage.kt").readText()
+            .substringAfter("internal fun CustomRuleFields(")
+        assertTrue(fields.contains("ActionKind.CLICK_CENTER -> \"clickCenter\""))
+        val snapshot = File("src/main/java/com/sheepskip/app/ui/pages/SavedLearningControls.kt").readText()
+        assertTrue(snapshot.contains("CustomRuleFields(original, checkNotNull(edit), !saving)"))
+    }
+
     @Test fun launcherRetainsBackgroundArtWithoutChangingNotificationIcon() {
         val res = File("src/main/res")
         val legacy = javax.imageio.ImageIO.read(File(res, "drawable-nodpi/yangtiaotiao_icon_legacy.png"))
@@ -1009,7 +1129,7 @@ class SettingsLayoutTest {
         }
         assertTrue(File(res, "mipmap-anydpi/ic_launcher.xml").readText().contains("@drawable/yangtiaotiao_icon_legacy"))
         assertTrue(File(res, "mipmap-anydpi-v26/ic_launcher.xml").readText().contains("@drawable/yangtiaotiao_icon_foreground"))
-        assertTrue(File("src/main/java/com/sheepskip/app/KeepAliveService.kt").readText().contains(".setSmallIcon(R.drawable.ic_sheep)"))
+        assertTrue(File("src/main/java/com/sheepskip/app/KeepAliveService.kt").readText().contains(".setSmallIcon(R.drawable.ic_sheep_notification)"))
     }
 
     @Test fun statsNotificationCoalescesEventsWithoutPollingOrExtraPersistence() {

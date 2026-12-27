@@ -20,6 +20,12 @@ data class MatchSelectorPlan(
     val matchRoot: Boolean = false,
     val fastQuery: Boolean = false,
     val rootOnlySelectors: Boolean = false,
+    val rootExclusions: Boolean = false,
+    val exclusionTextCandidates: Boolean = false,
+    val batchTextExclusions: Boolean = false,
+    val selectorAdaptation: String? = null,
+    val sourceMatches: List<String> = emptyList(),
+    val precheckRootTextExclusions: Boolean = false,
 )
 
 @Serializable
@@ -355,6 +361,10 @@ fun <N : Any> recordRuleQuery(
     runId: Long,
     rootOnlySelectors: Boolean,
     redactAttribute: (Any, String) -> Boolean = { _, _ -> false },
+    rootExclusions: Boolean = false,
+    batchTextExclusions: Boolean = false,
+    selectorOverride: li.gkd.app.matching.query.RuleSelectorOverride? = null,
+    precheckRootTextExclusions: Boolean = false,
 ): N? {
     val identity = rule.matchIdentity()
     val observer =
@@ -374,13 +384,21 @@ fun <N : Any> recordRuleQuery(
         runId,
         identity,
         MatchSelectorPlan(
-            rule.matches.map { it.toString() },
+            (selectorOverride?.matches ?: rule.matches).map { it.toString() },
             rule.anyMatches.map { it.toString() },
-            rule.excludeMatches.map { it.toString() },
-            rule.excludeAllMatches.map { it.toString() },
+            li.gkd.app.matching.query.textExclusionQueries(rule.excludeMatches,
+                batchTextExclusions && !rootExclusions && !rule.matchOptions.fastQuery).map { it.toString() },
+            li.gkd.app.matching.query.textExclusionQueries(rule.excludeAllMatches,
+                batchTextExclusions && !rootExclusions && !rule.matchOptions.fastQuery).map { it.toString() },
             rule.matchRoot,
             rule.matchOptions.fastQuery,
             rootOnlySelectors,
+            rootExclusions,
+            exclusionTextCandidates = rootExclusions || (batchTextExclusions && !rule.matchOptions.fastQuery),
+            batchTextExclusions = batchTextExclusions && !rootExclusions && !rule.matchOptions.fastQuery,
+            selectorAdaptation = selectorOverride?.reason,
+            sourceMatches = if (selectorOverride != null) rule.matches.map { it.toString() } else emptyList(),
+            precheckRootTextExclusions = precheckRootTextExclusions && rootExclusions && !rule.matchOptions.fastQuery,
         ),
         redactAttribute,
     ) { recording ->
@@ -395,7 +413,32 @@ fun <N : Any> recordRuleQuery(
                 observer,
             )
         }
-        matchRuleSelectorsExplained(rule, node, { recording.root(root) }, query, observer)
+        matchRuleSelectorsExplained(
+            rule,
+            node,
+            { recording.root(root) },
+            query,
+            observer,
+            rootExclusions,
+            batchTextExclusions = batchTextExclusions,
+            selectorOverride = selectorOverride,
+            exclusionCandidateQuery = if (!precheckRootTextExclusions) null else { target, selector ->
+                li.gkd.app.matching.query.queryTextExclusionCandidate(target, selector, recording,
+                    rule.matchOptions, observer)
+            },
+            exclusionQuery = { target, selector ->
+                querySingleSelector(
+                    target,
+                    selector,
+                    { recording.root(root) },
+                    recording,
+                    rule.matchOptions,
+                    rootOnlySelectors,
+                    observer,
+                    existenceOnly = true,
+                )
+            },
+        )
     }
 }
 

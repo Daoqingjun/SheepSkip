@@ -300,6 +300,43 @@ class BuiltinFeatureRulesTest {
             NativeRuleSchedule.state(feature, 86_400_000, false).status)
     }
 
+    @Test fun hongguoMainAndBrandDefaultOffIsOnlyAnAdapterPolicy() {
+        val loaded = GkdNativeLoader.load(File("src/main/assets/gkd.json5").readText())
+        val before = li.gkd.app.subscription.SubscriptionJson.toJson5String(loaded.subscription)
+        for (pkg in listOf("com.phoenix.read", "com.kylin.read")) {
+            val app = loaded.subscription.apps.single { it.id == pkg }
+            val group = app.groups.single { it.key == 1 }
+            val rules = loaded.byApp.getValue(pkg).filter { it.groupKey == 1 }
+            assertEquals(if (pkg == "com.phoenix.read") 2 else 1, rules.size)
+            assertEquals(group.rules.map { it.swipeArg?.duration }, rules.map { it.swipeDurationMs })
+            assertTrue(rules.all { it.defaultEnabled == false })
+            assertNull("第三方定义不改写", group.enable)
+            for (enable in listOf<Boolean?>(null, true, false)) {
+                val updated = loaded.subscription.copy(version = 700, apps = listOf(app.copy(
+                    groups = listOf(group.copy(enable = enable)))))
+                assertEquals(rules.map { false }, GkdNativeLoader.adapt(updated, "gkd")
+                    .byApp.getValue(pkg).filter { it.groupKey == 1 }.map { it.defaultEnabled })
+                assertEquals(rules.map { enable }, GkdNativeLoader.adapt(updated, "aux:test")
+                    .byApp.getValue(pkg).filter { it.groupKey == 1 }.map { it.defaultEnabled })
+                assertEquals(rules.map { enable }, GkdNativeLoader.adapt(updated.copy(id = -2), "gkd")
+                    .byApp.getValue(pkg).filter { it.groupKey == 1 }.map { it.defaultEnabled })
+            }
+            val other = loaded.subscription.copy(apps = listOf(app.copy(groups = listOf(group.copy(key = 99, enable = true)))))
+            assertTrue(GkdNativeLoader.adapt(other, "gkd").byApp.getValue(pkg).all { it.defaultEnabled == true })
+            val renamed = loaded.subscription.copy(apps = listOf(app.copy(groups = listOf(
+                group.copy(name = "功能类-其它上滑用途", enable = true)))))
+            assertTrue(GkdNativeLoader.adapt(renamed, "gkd").byApp.getValue(pkg).all { it.defaultEnabled == true })
+        }
+        val originals = GkdNativeLoader.load(File("src/main/assets/rules_features.json5").readText())
+        val dingtalk = originals.byApp.getValue("com.alibaba.android.rimet").single()
+        assertEquals(true, dingtalk.defaultEnabled)
+        assertTrue(dingtalk.matchSelector.contains("查看原图"))
+        assertEquals(before, li.gkd.app.subscription.SubscriptionJson.toJson5String(loaded.subscription))
+        val brands = GkdNativeLoader.load(File("src/main/assets/rules_brand.json").readText())
+        assertEquals(false, brands.byApp.getValue("com.kylin.read").single().defaultEnabled)
+        assertNull(brands.subscription.apps.single { it.id == "com.kylin.read" }.groups.single().enable)
+    }
+
     @Test fun hongguoManjuSwipeUpRuleLoadsAsExecutableSwipe() {
         val loaded = GkdNativeLoader.load(File("src/main/assets/rules_brand.json").readText())
         val pkg = "com.kylin.read"

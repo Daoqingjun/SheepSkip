@@ -47,6 +47,55 @@ class RunEvidenceTest {
         assertEquals(1L, result.suppressed)
     }
 
+    @Test fun repeatedWidePageAttributesDoNotChurnTheDeduplicationWindow() {
+        var now = 1000L
+        RunEvidence.clock = { now }
+        repeat(300) { RunEvidence.record("com.tencent.mm",7,it,"attribute","text",null) }
+        now += 15
+        repeat(300) { RunEvidence.record("com.tencent.mm",7,it,"attribute","text",null) }
+        assertEquals(300,RunEvidence.snapshot().entries.size)
+        assertEquals(300L,RunEvidence.snapshot().suppressed)
+        RunEvidence.record("com.tencent.mm",7,0,"attribute","text","")
+        RunEvidence.record("com.tencent.mm",7,0,"attribute","text","广告")
+        assertEquals(listOf("","广告"),RunEvidence.snapshot().entries.takeLast(2).map { it.value })
+        now = 2015
+        RunEvidence.record("com.tencent.mm",7,0,"attribute","text","广告")
+        assertEquals(303,RunEvidence.snapshot().entries.size)
+    }
+
+    @Test fun widePageDeduplicationRetainsABoundedFifoAndNeverSuppressesOperations() {
+        RunEvidence.clock = { 1000L }
+        repeat(513) { RunEvidence.record("app",1,it,"attribute","text",null) }
+        RunEvidence.record("app",1,0,"attribute","text",null) // the oldest key has been evicted
+        assertEquals(514,RunEvidence.snapshot().entries.size)
+        repeat(2) { RunEvidence.record("app",1,0,"operation","text","tap") }
+        assertEquals(516,RunEvidence.snapshot().entries.size)
+        assertEquals(0L,RunEvidence.snapshot().suppressed)
+    }
+
+    @Test fun suppliedWechatEvidenceReplaysWithBoundedDeduplicationAndUnchangedValues() {
+        val base = java.io.File("../dist/backup")
+        for ((name,expected) in listOf("113028" to 1322,"113118" to 6121)) {
+            val file = base.resolve("wechat-diag-$name-20261225/节点与操作.jsonl")
+            org.junit.Assume.assumeTrue("Optional user log replay",file.isFile)
+            val rows = file.readLines().filter { it.isNotBlank() }.map {
+                kotlinx.serialization.json.Json.decodeFromString(RunEvidenceEntry.serializer(),it)
+            }
+            RunEvidence.setEnabled(false); RunEvidence.setEnabled(true)
+            var now = rows.first().elapsedMs
+            RunEvidence.clock = { now }
+            for (row in rows) {
+                now = row.elapsedMs
+                RunEvidence.record(row.pkg,row.windowId,row.node,row.kind,row.attribute,row.value,row.rule,row.source)
+            }
+            val result = RunEvidence.snapshot()
+            assertEquals(expected,result.entries.size)
+            assertEquals((rows.size-expected).toLong(),result.suppressed)
+            assertEquals(0L,result.dropped)
+            assertTrue(result.entries.all { saved -> rows.any { it.copy(timeMs=saved.timeMs) == saved } })
+        }
+    }
+
     @Test fun sensitiveOrDisabledContentIsExcludedAndLongStringsAreBounded() {
         RunEvidence.record("app", 1, 2, "attribute", "text", "password", sensitive = true)
         assertTrue(RunEvidence.snapshot().entries.isEmpty())

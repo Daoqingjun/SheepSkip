@@ -1,8 +1,11 @@
 package li.gkd.app.matching.query
 
+import android.os.Build
 import android.util.Log
 import android.util.LruCache
 import android.view.accessibility.AccessibilityNodeInfo
+import java.util.Collections
+import java.util.IdentityHashMap
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.CancellationException
 import li.gkd.app.META
@@ -56,6 +59,45 @@ private val AccessibilityNodeInfo?.notExpiredNode: AccessibilityNodeInfo?
         return this
     }
 
+/** Keeps successful reads and verified cache hits fresh only for this rule query; invalidation still clears the caches. */
+internal class QueryNodePins {
+    private var pinned: MutableSet<Any>? = null
+    private val previous = ArrayDeque<MutableSet<Any>?>()
+
+    fun enter(initial: Any?) {
+        previous.addLast(pinned)
+        pinned = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>()).also { set ->
+            if (initial != null) set.add(initial)
+        }
+    }
+
+    fun pin(node: Any?) {
+        if (node != null) pinned?.add(node)
+    }
+
+    fun contains(node: Any?): Boolean = node != null && pinned?.contains(node) == true
+
+    fun <T : Any> fresh(node: T?, unexpired: () -> T?): T? =
+        if (contains(node)) node else unexpired()?.also { pin(it) }
+
+    fun exit() {
+        check(previous.isNotEmpty())
+        pinned = previous.removeLast()
+    }
+}
+
+/** A platform cache hint only; traversal order, per-child waits and failure handling stay native. */
+internal object ArticleChildPrefetch {
+    fun enabled(sdk: Int, articleQuery: Boolean, childCount: Int): Boolean =
+        sdk >= 33 && articleQuery && childCount > 1
+}
+
+/** Relationship-table entries, not unique nodes or physical read/eviction counts. */
+data class NodeCacheSizes(val child: Int, val parent: Int, val index: Int)
+enum class NodeCacheClearKind { LOCAL_SOURCE, ROOT_SOURCE, NO_SOURCE, OLD_APP }
+data class NodeCacheClearObservation(val kind: NodeCacheClearKind,
+    val before: NodeCacheSizes, val after: NodeCacheSizes, val rebuilt: Boolean = false)
+
 class A11yQueryContext(
     private val getRoot: () -> AccessibilityNodeInfo?,
     private val interruptable: Boolean = true,
@@ -74,6 +116,11 @@ class A11yQueryContext(
     private var indexCache = LruCache<AccessibilityNodeInfo, Int>(MAX_CACHE_SIZE)
     private var parentCache = LruCache<AccessibilityNodeInfo, AccessibilityNodeInfo>(MAX_CACHE_SIZE)
     val rootCache = atomic<AccessibilityNodeInfo?>(null)
+    private val queryNodePins = QueryNodePins()
+    private var prefetchArticleChildren = false
+
+    private fun freshCached(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? =
+        queryNodePins.fresh(node) { node.notExpiredNode }
 
     private fun clearChildCache(
         node: AccessibilityNodeInfo,
@@ -87,7 +134,12 @@ class A11yQueryContext(
         }
     }
 
-    fun clearNodeCache(eventNode: AccessibilityNodeInfo? = null) {
+    private fun cacheSizes() = NodeCacheSizes(childCache.size(), parentCache.size(), indexCache.size())
+
+    fun clearNodeCache(eventNode: AccessibilityNodeInfo? = null,
+        onCleared: ((NodeCacheClearObservation) -> Unit)? = null,
+        oldApp: Boolean = false) {
+        val before = if (onCleared != null) cacheSizes() else null
         if (rootCache.value?.packageName != currentTopActivity.appId) {
             rootCache.value = null
         }
@@ -107,6 +159,8 @@ class A11yQueryContext(
                         "clear node cache ${eventNode.packageName}/${eventNode.className}",
                     )
                 }
+                if (onCleared != null && before != null) onCleared(NodeCacheClearObservation(
+                    NodeCacheClearKind.LOCAL_SOURCE, before, cacheSizes()))
                 return
             }
         }
@@ -116,6 +170,7 @@ class A11yQueryContext(
                 Log.d("cache", "clear cache -> $sizeList")
             }
         }
+        var rebuilt = false
         try {
             childCache.evictAll()
             parentCache.evictAll()
@@ -126,15 +181,21 @@ class A11yQueryContext(
             childCache = LruCache(MAX_CACHE_SIZE)
             indexCache = LruCache(MAX_CACHE_SIZE)
             parentCache = LruCache(MAX_CACHE_SIZE)
+            rebuilt = true
         }
+        // Outside the eviction catch: an observer failure must never rebuild the caches.
+        if (onCleared != null && before != null) onCleared(NodeCacheClearObservation(
+            if (oldApp) NodeCacheClearKind.OLD_APP else if (eventNode != null)
+                NodeCacheClearKind.ROOT_SOURCE else NodeCacheClearKind.NO_SOURCE,
+            before, cacheSizes(), rebuilt))
     }
 
     private var lastAppChangeTime = appChangeTime
 
-    fun clearOldAppNodeCache(): Boolean {
+    fun clearOldAppNodeCache(onCleared: ((NodeCacheClearObservation) -> Unit)? = null): Boolean {
         if (appChangeTime != lastAppChangeTime) {
             lastAppChangeTime = appChangeTime
-            clearNodeCache()
+            clearNodeCache(onCleared = onCleared, oldApp = true)
             return true
         }
         return false
@@ -174,8 +235,15 @@ class A11yQueryContext(
 
     private fun getA11Child(node: AccessibilityNodeInfo, index: Int): AccessibilityNodeInfo? {
         guardInterrupt()
-        return measure(NodeReadOperation.Child, { listOf(node, index) }) { node.getChild(index) }
-            ?.setGeneratedTime()
+        // Capture before submission: a platform read may finish after this query is cancelled.
+        val prefetchSiblings = prefetchArticleChildren && Build.VERSION.SDK_INT >= 33 &&
+            ArticleChildPrefetch.enabled(Build.VERSION.SDK_INT, prefetchArticleChildren, node.childCount)
+        return measure(NodeReadOperation.Child, { listOf(node, index) }) {
+            if (prefetchSiblings && Build.VERSION.SDK_INT >= 33)
+                node.getChild(index, AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_HYBRID or
+                    AccessibilityNodeInfo.FLAG_PREFETCH_SIBLINGS)
+            else node.getChild(index)
+        }?.setGeneratedTime()
     }
 
     private fun getA11Parent(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -269,10 +337,13 @@ class A11yQueryContext(
     }
 
     private fun getCacheRoot(node: AccessibilityNodeInfo? = null): AccessibilityNodeInfo? {
-        val cached = rootCache.value.notExpiredNode
+        val raw = rootCache.value
+        val cached = freshCached(raw)
         metrics?.cache(NodeCacheKind.Root, cached != null)
         if (cached == null) {
-            rootCache.value = getA11Root()
+            val fresh = getA11Root()
+            rootCache.value = fresh
+            queryNodePins.pin(fresh)
         }
         if (node == rootCache.value) return null
         return rootCache.value
@@ -282,7 +353,8 @@ class A11yQueryContext(
         if (getCacheRoot() == node) {
             return null
         }
-        val cached = parentCache[node].notExpiredNode
+        val raw = parentCache[node]
+        val cached = freshCached(raw)
         metrics?.cache(NodeCacheKind.Parent, cached != null)
         cached?.let {
             return it
@@ -290,8 +362,10 @@ class A11yQueryContext(
         return getA11Parent(node).apply {
             if (this != null) {
                 parentCache[node] = this
+                queryNodePins.pin(this)
             } else {
                 rootCache.value = node
+                queryNodePins.pin(node)
             }
         }
     }
@@ -306,7 +380,8 @@ class A11yQueryContext(
         if (index !in 0 until node.childCount) {
             return null
         }
-        val cached = childCache[node to index].notExpiredNode
+        val raw = childCache[node to index]
+        val cached = freshCached(raw)
         metrics?.cache(NodeCacheKind.Child, cached != null)
         return cached
             ?: (getA11Child(node, index)
@@ -315,6 +390,7 @@ class A11yQueryContext(
                     indexCache[child] = index
                     parentCache[child] = node
                     childCache[node to index] = child
+                    queryNodePins.pin(child)
                 }
     }
 
@@ -715,8 +791,17 @@ class A11yQueryContext(
         rule: ResolvedRule,
         node: AccessibilityNodeInfo,
         diagnostics: MatchDiagnostics,
+        rootExclusions: Boolean = false,
+        batchTextExclusions: Boolean = false,
+        pinQueryNodes: Boolean = false,
+        selectorOverride: RuleSelectorOverride? = null,
+        prefetchArticleChildren: Boolean = false,
+        precheckRootTextExclusions: Boolean = false,
     ): AccessibilityNodeInfo? {
         currentRule = rule
+        val previousPrefetch = this.prefetchArticleChildren
+        if (pinQueryNodes) queryNodePins.enter(rootCache.value)
+        this.prefetchArticleChildren = prefetchArticleChildren
         try {
             if (diagnostics.enabled) onNodeUsed?.invoke(node, MatchNodeRole.Source)
             val session = if (diagnostics.enabled) diagnostics.state.value else null
@@ -738,6 +823,10 @@ class A11yQueryContext(
                         (name == "text" || name == "desc") && target is AccessibilityNodeInfo &&
                             (target.isPassword || target.isEditable)
                     },
+                    rootExclusions = rootExclusions,
+                    batchTextExclusions = batchTextExclusions,
+                    selectorOverride = selectorOverride,
+                    precheckRootTextExclusions = precheckRootTextExclusions,
                 )
             }
             if (
@@ -769,6 +858,24 @@ class A11yQueryContext(
                         )
                     },
                     observer,
+                    rootExclusions = rootExclusions,
+                    batchTextExclusions = batchTextExclusions,
+                    selectorOverride = selectorOverride,
+                    exclusionCandidateQuery = if (!precheckRootTextExclusions) null else { target, selector ->
+                        queryTextExclusionCandidate(target, selector, adapter, rule.matchOptions, observer)
+                    },
+                    exclusionQuery = { target, selector ->
+                        querySingleSelector(
+                            target,
+                            selector,
+                            ::requireQueryRoot,
+                            adapter,
+                            rule.matchOptions,
+                            rootOnlySelectors = true,
+                            observer,
+                            existenceOnly = true,
+                        )
+                    },
                 )
             }
             return matchRuleSelectors(
@@ -776,8 +883,27 @@ class A11yQueryContext(
                 node,
                 ::requireQueryRoot,
                 { target, selector -> querySelfOrSelector(target, selector, rule.matchOptions) },
+                rootExclusions = rootExclusions,
+                batchTextExclusions = batchTextExclusions,
+                selectorOverride = selectorOverride,
+                exclusionCandidateQuery = if (!precheckRootTextExclusions) null else { target, selector ->
+                    queryTextExclusionCandidate(target, selector, adapter, rule.matchOptions)
+                },
+                exclusionQuery = { target, selector ->
+                    querySingleSelector(
+                        target,
+                        selector,
+                        ::requireQueryRoot,
+                        adapter,
+                        rule.matchOptions,
+                        rootOnlySelectors = true,
+                        existenceOnly = true,
+                    )
+                },
             )
         } finally {
+            this.prefetchArticleChildren = previousPrefetch
+            if (pinQueryNodes) queryNodePins.exit()
             currentRule = null
         }
     }

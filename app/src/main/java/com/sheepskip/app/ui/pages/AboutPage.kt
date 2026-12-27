@@ -5,10 +5,16 @@ import android.content.Intent
 import android.os.Build
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
@@ -21,7 +27,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -47,7 +57,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sheepskip.app.A11yRestore
-import com.sheepskip.app.AccessibilityShortcut
 import com.sheepskip.app.R
 import com.sheepskip.app.data.FluidCloudNotification
 import com.sheepskip.app.data.FluidCloudPolicy
@@ -774,15 +783,6 @@ fun AboutPage(
                     if (downloadMsg.isNotEmpty()) {
                         Spacer(Modifier.height(LsSpace.groupAfter))
                         Text(downloadMsg, fontSize = 12.5.sp, color = c.accentText)
-                        if (updateState == UpdateUiState.DOWNLOADING) {
-                            Spacer(Modifier.height(LsSpace.groupAfter))
-                            val percent = downloadProgress?.percent
-                            if (percent != null) LinearProgressIndicator(
-                                progress = { percent / 100f }, modifier = Modifier.fillMaxWidth(),
-                                color = c.accentText, trackColor = c.accentSoft)
-                            else LinearProgressIndicator(modifier = Modifier.fillMaxWidth(),
-                                color = c.accentText, trackColor = c.accentSoft)
-                        }
                     }
                     if (info.url.isEmpty()) {
                         Spacer(Modifier.height(10.dp))
@@ -794,7 +794,9 @@ fun AboutPage(
                 }
             },
             confirmButton = {
-                TextButton(
+                if (updateState == UpdateUiState.DOWNLOADING) {
+                    UpdateDownloadProgress(downloadProgress?.percent)
+                } else TextButton(
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                     onClick = {
                         if (updateState != UpdateUiState.DOWNLOADING) {
@@ -838,7 +840,7 @@ fun AboutPage(
                             }
                         }
                     }
-                ) { Text(if (updateState == UpdateUiState.DOWNLOADING) "下载中…" else "去下载") }
+                ) { Text("去下载") }
             },
             dismissButton = {
                 TextButton(
@@ -849,6 +851,45 @@ fun AboutPage(
         )
     }
 
+}
+
+/** The existing dialog supplies the pill background/border; draw only its live progress. */
+@Composable
+private fun UpdateDownloadProgress(percent: Int?) {
+    val c = ls
+    val boundedPercent = percent?.coerceIn(0, 100)
+    val fraction = boundedPercent?.div(100f)
+    val fill = c.accentText.copy(alpha = 0.22f)
+    Box(
+        Modifier.fillMaxSize().clip(RoundedCornerShape(50)).semantics {
+            progressBarRangeInfo = fraction?.let { ProgressBarRangeInfo(it, 0f..1f) }
+                ?: ProgressBarRangeInfo.Indeterminate
+        },
+        contentAlignment = Alignment.Center
+    ) {
+        if (fraction != null) {
+            Canvas(Modifier.matchParentSize()) {
+                drawRect(fill, size = Size(size.width * fraction, size.height))
+            }
+        } else {
+            // Animate only while the visible dialog has no reliable total size.
+            val transition = rememberInfiniteTransition(label = "downloadUnknownTotal")
+            val phase by transition.animateFloat(
+                initialValue = -0.35f, targetValue = 1f,
+                animationSpec = infiniteRepeatable(tween(1200, easing = LinearEasing)),
+                label = "downloadLoadingFill"
+            )
+            Canvas(Modifier.matchParentSize()) {
+                val start = (phase * size.width).coerceAtLeast(0f)
+                val end = ((phase + 0.35f) * size.width).coerceAtMost(size.width)
+                drawRect(fill, topLeft = Offset(start, 0f), size = Size((end - start).coerceAtLeast(0f), size.height))
+            }
+        }
+        Text(
+            boundedPercent?.let { "下载中 $it%" } ?: "下载中…",
+            color = c.accentText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold
+        )
+    }
 }
 
 internal enum class OpenSourceLicense(val title: String, val assetPath: String) {
@@ -948,8 +989,7 @@ private enum class UpdateUiState { IDLE, CHECKING, HAS_UPDATE, DOWNLOADING }
 private data class KeepAliveStatus(
     val authorized: Boolean,
     val batteryWhitelisted: Boolean,
-    val backgroundRestricted: Boolean?,
-    val shortcut: AccessibilityShortcut.Status
+    val backgroundRestricted: Boolean?
 )
 
 private enum class KeepAlivePrompt { AUTOMATION, HIDE_RECENTS }
@@ -998,9 +1038,7 @@ private fun KeepAliveSettings(
         }
         listOf(
             android.provider.Settings.Secure.ACCESSIBILITY_ENABLED,
-            android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-            "accessibility_shortcut_enabled",
-            "accessibility_shortcut_target_service"
+            android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         ).forEach { key ->
             runCatching {
                 resolver.registerContentObserver(android.provider.Settings.Secure.getUriFor(key), false, secureObserver)
@@ -1019,8 +1057,7 @@ private fun KeepAliveSettings(
                 isBatteryWhitelisted(app),
                 if (Build.VERSION.SDK_INT >= 28) runCatching {
                     app.getSystemService(ActivityManager::class.java)?.isBackgroundRestricted
-                }.getOrNull() else null,
-                AccessibilityShortcut.status(app)
+                }.getOrNull() else null
             )
         }
     }

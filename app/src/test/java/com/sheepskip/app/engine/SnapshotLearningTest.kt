@@ -246,6 +246,31 @@ class SnapshotLearningTest {
         assertTrue(SnapshotLearning.imageMarkers(rootOnly,1,1080,2376).isEmpty())
     }
 
+    @Test fun snapshotShareUsesReadableAppNameAndTimestampWithoutOverwritingEarlierShares() {
+        val frame = LearningSnapshot(tree,1080,2376,2000)
+        val dir = temp.newFolder("readable-share")
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss",java.util.Locale.CHINA)
+            .format(java.util.Date(frame.savedAt))
+        val first = SnapshotShareFiles.write(dir,frame,versionName="test",versionCode=1,appName="小猿智能设备")
+        val original = first.readBytes()
+        val second = SnapshotShareFiles.write(dir,frame,versionName="test",versionCode=1,appName="小猿智能设备")
+        assertEquals("羊跳跳_快照_小猿智能设备_$stamp.zip",first.name)
+        assertEquals("羊跳跳_快照_小猿智能设备_${stamp}_2.zip",second.name)
+        assertArrayEquals(original,first.readBytes())
+        java.util.zip.ZipFile(second).use { zip ->
+            val exported = zip.getInputStream(zip.getEntry("snapshot.json")).reader().use {
+                Json.decodeFromString(LearningSnapshot.serializer(),it.readText())
+            }
+            assertEquals(frame,exported)
+        }
+        val bad = SnapshotShareFiles.write(dir,frame,versionName="test",versionCode=1,
+            appName="../不安全/名称:\n")
+        assertEquals(dir.resolve("snapshot-shares").canonicalFile,bad.parentFile.canonicalFile)
+        assertFalse(bad.name.contains('/') || bad.name.contains(':') || bad.name.contains('\n'))
+        assertTrue(SnapshotShareFiles.displayName(frame," " ).contains(frame.tree.appId))
+        assertTrue(SnapshotShareFiles.displayName(frame,"长".repeat(200)).length < 100)
+    }
+
     @Test fun snapshotSharePreservesWindowsAndSelectionButOmitsPixelsByDefault() {
         val page = imagePopup()
         val png = java.io.ByteArrayOutputStream().also { out ->
@@ -415,11 +440,174 @@ class SnapshotLearningTest {
         return page.nodes.mapNotNull { selector.match(it,adapter)?.id }.toSet()
     }
 
+    private fun resized(page: AiSnapshot, width: Int, height: Int, left: Int = 0, top: Int = 0): AiSnapshot {
+        val root = page.nodes.first().attr
+        return page.copy(nodes=page.nodes.map { node ->
+            fun edge(key: String, origin: String, size: String, extent: Int, start: Int) =
+                start + ((node.attr.int(key).toLong()-root.int(origin))*extent/root.int(size)).toInt()
+            val x1 = edge("left","left","width",width,left)
+            val x2 = edge("right","left","width",width,left)
+            val y1 = edge("top","top","height",height,top)
+            val y2 = edge("bottom","top","height",height,top)
+            node.copy(attr=JsonObject(node.attr + buildJsonObject {
+                put("left",x1); put("right",x2); put("top",y1); put("bottom",y2)
+                put("width",x2-x1); put("height",y2-y1)
+            }))
+        })
+    }
+
+    private fun posterPopup(buttonClass: String = "android.widget.ImageView", inset: Boolean = false): AiSnapshot {
+        fun part(id: Int, pid: Int, index: Int, name: String, x: Int, y: Int, w: Int, h: Int,
+            count: Int = 0, clickable: Boolean = false) = node(id,x,y,w,h,clickable=clickable).copy(pid=pid,
+                attr=JsonObject(node(id,x,y,w,h,clickable=clickable).attr + buildJsonObject {
+                    put("index",index); put("childCount",count); put("name",name)
+                    put("depth",when (id) { 0 -> 0; 1 -> 1; else -> 2 })
+                }))
+        return AiSnapshot("app.demo","app.demo.Home",listOf(
+            part(0,-1,0,"android.widget.FrameLayout",0,0,900,1600,count=1),
+            part(1,0,0,"android.view.ViewGroup",if (inset) 20 else 0,if (inset) 100 else 0,
+                if (inset) 860 else 900,if (inset) 1400 else 1600,count=2,clickable=true),
+            part(2,1,0,"android.widget.ImageView",150,300,600,600),
+            part(3,1,1,buttonClass,400,1000,80,80,clickable=true)))
+    }
+
+    @Test fun posterImageButtonKeepsItsOwnClassAndNativeActionAcrossSaveAndRestore() {
+        val page = posterPopup("android.widget.ImageButton")
+        val frame = LearningSnapshot(page,900,1600,7000)
+        val (target,item) = frame.select(440,1040,7001)
+        assertEquals(3,target)
+        assertEquals(LearnStrategy.STRUCTURE,item.strategy)
+        assertEquals(SkipType.FULL_AD.key,item.skipType)
+        assertEquals(ActionKind.CLICK,item.actionKind)
+        val rule = load(LearnedRuleFactory.fromSnapshot(item,frame.savedAt)).models.single()
+        assertEquals(setOf(3),selectorTargets(page,rule.matchSelector))
+        assertEquals(setOf(2),selectorTargets(page,rule.contextSelectors.single()))
+        assertFalse(rule.learnedRegion)
+        assertNull(rule.position)
+        for (action in listOf(ActionKind.CLICK,ActionKind.CLICK_NODE,ActionKind.CLICK_CENTER,ActionKind.BACK)) {
+            val changed = item.copy(actionKind=action)
+            frame.verify(target,changed)
+            assertEquals(action,LearnedRuleFactory.fromSnapshot(changed,frame.savedAt).actionKind)
+        }
+        val selectedMarker = frame.withImageMarker(target,item,2)
+        assertEquals(ActionKind.CLICK,selectedMarker.actionKind)
+        val saved = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(),rule)
+        val restored = SnapshotRuleRestore.restore(frame,GkdRuleDocument.load(saved.document).models,false).single()
+        assertEquals(3,restored.targetId)
+        assertEquals(2,restored.markerId)
+        frame.verify(target,restored.rule)
+        assertThrows(IllegalArgumentException::class.java) { frame.verify(target,rule.copy(contextSelectors=emptyList())) }
+        assertThrows(IllegalArgumentException::class.java) {
+            LearnedRuleFactory.fromSnapshot(item.copy(region=checkNotNull(item.region).copy(x=50000,y=50000)),7000)
+        }
+        val noPoster = page.copy(nodes=page.nodes.map { n -> if (n.id == 2)
+            n.copy(attr=JsonObject(n.attr+("visibleToUser" to JsonPrimitive(false)))) else n })
+        assertTrue(selectorTargets(noPoster,rule.matchSelector).isEmpty())
+        assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.verify(noPoster,target,rule) }
+    }
+
+    @Test fun imageStructureDiagnosticsDistinguishLocalMotifFromNativeUniqueEvidence() {
+        val page = posterPopup(inset=true)
+        fun details(tree: AiSnapshot, id: Int) = SnapshotLearning.imageStructureDiagnostics(tree,900,1600)
+            .getValue("candidates").jsonArray.map { it.jsonObject }.single { it.getValue("targetId").jsonPrimitive.int == id }
+        val valid = details(page,3)
+        assertEquals(JsonPrimitive(true),valid["motifRecognized"])
+        assertEquals(JsonPrimitive(true),valid["nativeUnique"])
+        assertEquals(JsonPrimitive(true),valid["recognized"])
+        val doubled = page.copy(nodes=page.nodes.map { n -> if (n.id == 0)
+            n.copy(attr=JsonObject(n.attr+("childCount" to JsonPrimitive(2)))) else n } +
+            page.nodes.filter { it.id != 0 }.map { n -> n.copy(id=n.id+10,pid=if (n.pid == 0) 0 else n.pid+10,
+                attr=if (n.id == 1) JsonObject(n.attr+("index" to JsonPrimitive(1))) else n.attr) })
+        doubled.validate()
+        val ambiguous = details(doubled,3)
+        assertEquals(JsonPrimitive(true),ambiguous["motifRecognized"])
+        assertEquals(JsonPrimitive(false),ambiguous["nativeUnique"])
+        assertEquals(JsonPrimitive(false),ambiguous["recognized"])
+        assertTrue(ambiguous.getValue("issue").jsonPrimitive.content.isNotBlank())
+        val malformed = page.copy(nodes=page.nodes.map { n -> if (n.id == 2)
+            n.copy(attr=JsonObject(n.attr+("clickable" to JsonPrimitive(true)))) else n })
+        assertEquals(JsonPrimitive(false),details(malformed,3)["recognized"])
+        assertEquals(JsonPrimitive(false),details(malformed,3)["motifRecognized"])
+    }
+
+    @Test fun carouselPosterKeepsItsCardGeometryAndRejectsReplacementWithSmallOrShiftedImages() {
+        val file = java.io.File("D:/Downloads/羊跳跳_快照_及时司机_20261225_230626.zip")
+        org.junit.Assume.assumeTrue("optional untouched user capture",file.isFile)
+        val frame = java.util.zip.ZipFile(file).use { zip ->
+            Json.decodeFromString(LearningSnapshot.serializer(),zip.getInputStream(zip.getEntry("snapshot.json"))
+                .bufferedReader().use { it.readText() }) }
+        val (target,item) = frame.select(539,1705,frame.savedAt+1)
+        assertEquals(360,target)
+        assertEquals(LearnStrategy.STRUCTURE,item.strategy)
+        assertEquals(SkipType.FULL_AD.key,item.skipType)
+        assertEquals(ActionKind.CLICK,item.actionKind)
+        val generated = LearnedRuleFactory.fromSnapshot(item,frame.savedAt,false,frame.selectedWindow)
+        val saved = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(),load(generated).models.single())
+        val rule = saved.rule
+        frame.verify(target,rule)
+        assertEquals(setOf(360),selectorTargets(frame.tree,rule.matchSelector))
+        assertEquals(setOf(343),selectorTargets(frame.tree,rule.contextSelectors.single()))
+        assertFalse(rule.matchSelector.contains("LPACI"))
+        assertFalse(rule.matchSelector.contains("enabled="))
+        assertEquals(343,SnapshotRuleRestore.restore(frame,listOf(rule),false).single().markerId)
+        for ((small,shift) in listOf(true to false,false to true)) {
+            val changed = frame.tree.copy(nodes=frame.tree.nodes.map { n -> if (n.id !in setOf(342,343)) n else {
+                val left = n.attr.int("left")+if (shift) 10 else 0
+                val top = n.attr.int("top")+if (shift) 10 else 0
+                val width = if (small) 100 else n.attr.int("width")
+                val height = if (small) 100 else n.attr.int("height")
+                n.copy(attr=JsonObject(n.attr+buildJsonObject {
+                    put("left",left); put("top",top); put("width",width); put("height",height)
+                    put("right",left+width); put("bottom",top+height)
+                }))
+            } })
+            assertTrue("replacement image must remain bound to the full card: small=$small shift=$shift",
+                selectorTargets(changed,rule.matchSelector).isEmpty())
+            assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.verify(changed,target,rule) }
+        }
+        val editable = GkdRuleDocument.customEdit(rule).copy(action="swipe",actionMaximum="",swipeDirection="left")
+        val edited = GkdRuleDocument.load(GkdRuleDocument.changeCustom(saved.document,rule,editable)).models.single()
+        frame.verify(target,edited)
+        assertEquals(ActionKind.SWIPE_ARG,edited.actionKind)
+        assertNull(edited.nativeActionMaximum)
+        println("carousel capture replayed: selected=360 marker=343, native save/restore and explicit edits verified")
+    }
+
+    @Test fun savedSnapshotAdmissionRejectsUnavailableTargetWithoutExtendingNativeSelectorProperties() {
+        val page = capturedImagePopups().first()
+        val rule = popupRule(page)
+        for ((key,value) in listOf("enabled" to false,"visibleToUser" to false,"editable" to true)) {
+            val changed = page.copy(nodes=page.nodes.map { n -> if (n.id == 25)
+                n.copy(attr=JsonObject(n.attr+(key to JsonPrimitive(value)))) else n })
+            assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.verify(changed,25,rule) }
+        }
+        for (visible in listOf(false,true)) for (enabled in listOf(false,true)) for (editable in listOf(false,true)) {
+            assertEquals(visible && enabled && !editable,SnapshotTapPolicy.permitsTarget(rule,visible,enabled,editable))
+            assertTrue("third-party native subscriptions keep their original semantics",
+                SnapshotTapPolicy.permitsTarget(rule.copy(source=RuleSource.GKD),visible,enabled,editable))
+            assertTrue("non-snapshot recordings are not silently changed",
+                SnapshotTapPolicy.permitsTarget(rule.copy(id="learned:app.demo:recording:1"),visible,enabled,editable))
+        }
+        val host = java.io.File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
+        val safety = host.substringAfter("fun safeTarget(): Boolean {").substringBefore("if (!safeTarget()")
+        assertTrue(safety.contains("SnapshotTapPolicy.permitsTarget(model,node.isVisibleToUser,node.isEnabled,node.isEditable)"))
+        assertTrue(host.substringAfter("return withContext(GkdActionGuard {").substringBefore("} + actionContext")
+            .contains("safeTarget()"))
+    }
+
     private fun popupRule(page: AiSnapshot): Rule {
         val frame = LearningSnapshot(page,1440,3168,2000)
         val (id,item) = frame.select(720,2292,2001)
         assertEquals(25,id)
-        assertThrows(IllegalArgumentException::class.java) { frame.verify(id,item) }
+        assertEquals(LearnStrategy.STRUCTURE,item.strategy)
+        assertEquals(SkipType.FULL_AD.key,item.skipType)
+        val automatic = LearnedRuleFactory.fromSnapshot(item,frame.savedAt)
+        frame.verify(id,item)
+        assertFalse(automatic.learnedRegion)
+        assertNull(automatic.position)
+        assertEquals(setOf(25),selectorTargets(page,automatic.matchSelector))
+        assertEquals(setOf(24),selectorTargets(page,automatic.contextSelectors.single()))
+        assertThrows(IllegalArgumentException::class.java) { frame.verify(id,automatic.copy(contextSelectors=emptyList())) }
         val marker = SnapshotLearning.imageMarkers(page,id,1440,3168).single()
         assertEquals(24,marker.nodeId)
         assertEquals(setOf(24),selectorTargets(page,checkNotNull(marker.selector)))
@@ -447,6 +635,294 @@ class SnapshotLearningTest {
             assertEquals(setOf(25),selectorTargets(page,checkNotNull(restored.matchSelector)))
         }
         println("112-node replay inputs checked: ${pages.size}; target=25; marker=24")
+    }
+
+    @Test fun anonymous112NodeModalUsesParentEdgesAfterWindowTranslationResizeAndLayoutPreservingRotation() {
+        val page = capturedImagePopups().first()
+        val rule = load(popupRule(page)).models.single()
+        assertFalse(rule.matchSelector.contains("[left=0]") || rule.matchSelector.contains("[top=0]"))
+        assertTrue(rule.matchSelector.contains("[left=parent.left]"))
+        for (changed in listOf(resized(page,720,1584,37,81),resized(page,2880,6336),
+                resized(page,3168,1440),resized(page,3168,1440,63,109))) {
+            assertEquals(setOf(25),selectorTargets(changed,rule.matchSelector))
+            assertEquals(setOf(24),selectorTargets(changed,rule.contextSelectors.single()))
+            SnapshotLearning.verify(changed,25,rule)
+            val marker = SnapshotLearning.imageMarkers(changed,25,
+                changed.nodes.first().attr.int("width"),changed.nodes.first().attr.int("height")).single()
+            assertEquals(24,marker.nodeId)
+            assertNotNull(marker.selector)
+            assertEquals(setOf(24),selectorTargets(changed,checkNotNull(marker.selector)))
+        }
+        // A scrim/card/close-shaped subtree still needs its real window-filling parent relation.
+        val detachedPanel = page.copy(nodes=page.nodes.map { if (it.id == 19)
+            it.copy(attr=JsonObject(it.attr + ("left" to JsonPrimitive(1)))) else it })
+        assertTrue(selectorTargets(detachedPanel,rule.matchSelector).isEmpty())
+        assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.verify(detachedPanel,25,rule) }
+    }
+
+    @Test fun savedSnapshotRestoresExactRuleTargetAndPosterWithoutRegenerating() {
+        val page = capturedImagePopups().first()
+        val frame = LearningSnapshot(page,1440,3168,2000)
+        val saved = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(), load(popupRule(page)).models.single(), now=3000)
+        val reopened = GkdRuleDocument.load(Json.parseToJsonElement(saved.document.toString()).jsonObject).models
+        val restored = SnapshotRuleRestore.restore(frame,reopened,false).single()
+        assertEquals(25,restored.targetId)
+        assertEquals(24,restored.markerId)
+        assertEquals(saved.rule.id,restored.rule.id)
+        assertEquals(saved.rule.nativeRuleJson,restored.rule.nativeRuleJson)
+        frame.verify(restored.targetId,restored.rule)
+        val fields = GkdRuleDocument.customEdit(restored.rule).copy(note="我的弹窗", action="back", delay="123")
+        val edited = GkdRuleDocument.changeCustom(saved.document,restored.rule,fields)
+        val again = SnapshotRuleRestore.restore(frame,GkdRuleDocument.load(edited).models,false).single()
+        assertEquals(saved.rule.id,again.rule.id)
+        assertEquals("我的弹窗",again.rule.note)
+        assertEquals(ActionKind.BACK,again.rule.actionKind)
+        assertEquals("123",GkdRuleDocument.customEdit(again.rule).delay)
+        assertTrue(SnapshotRuleRestore.restore(frame,emptyList(),false).isEmpty())
+        assertTrue(SnapshotRuleRestore.restore(frame.copy(savedAt=2001),reopened,false).isEmpty())
+        assertTrue(SnapshotRuleRestore.restore(frame.copy(tree=page.copy(complete=false)),reopened,false).isEmpty())
+        val removed = GkdRuleDocument.changeCustom(saved.document,saved.rule,null)
+        assertTrue(SnapshotRuleRestore.restore(frame,GkdRuleDocument.load(removed).models,false).isEmpty())
+        assertThrows(GkdRuleDocument.CustomRuleConflict::class.java) {
+            GkdRuleDocument.changeCustom(edited,restored.rule,fields)
+        }
+    }
+
+    @Test fun coordinateClickSurvivesBackSwitchSaveAndSnapshotRestore() {
+        val page = tree.copy(nodes=listOf(ad,node(1,880,75,160,90,text="关闭")))
+        val frame = LearningSnapshot(page,1080,2376,5000)
+        val (_, candidate) = frame.select(980,115,5001)
+        val original = load(LearnedRuleFactory.fromSnapshot(candidate,frame.savedAt)).models.single()
+        var document = GkdRuleDocument.fromModels(listOf(original))
+        var current = GkdRuleDocument.load(document).models.single()
+        val target = current.matchSelector
+        val conditions = current.contextSelectors
+        val pages = current.activityIds
+        val position = current.position
+        for (action in listOf("clickCenter", "back", "clickCenter")) {
+            val edit = GkdRuleDocument.customEdit(current).copy(action=action)
+            document = GkdRuleDocument.changeCustom(document,current,edit)
+            current = GkdRuleDocument.load(document).models.single()
+            assertEquals(target,current.matchSelector)
+            assertEquals(conditions,current.contextSelectors)
+            assertEquals(pages,current.activityIds)
+            assertEquals(position,current.position)
+            frame.verify(1,current)
+        }
+        val saved = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(),current,now=6000)
+        val restored = SnapshotRuleRestore.restore(frame,GkdRuleDocument.load(saved.document).models,false).single()
+        assertEquals(ActionKind.CLICK_CENTER,restored.rule.actionKind)
+        assertEquals("clickCenter",GkdRuleDocument.customEdit(restored.rule).action)
+        assertEquals(1,restored.targetId)
+        assertEquals(target,restored.rule.matchSelector)
+        assertEquals(pages,restored.rule.activityIds)
+        assertEquals(position,restored.rule.position)
+    }
+
+    @Test fun missingPageNameStillSavesStableControlAndRestoresWithoutInventingActivity() {
+        val page = tree.copy(activityId=null,nodes=listOf(ad,node(1,880,75,160,90,"dialog_close",clickable=true)))
+        val frame = LearningSnapshot(page,1080,2376,7000)
+        val (id,item) = frame.select(980,115,7100)
+        assertEquals(1,id)
+        assertNull(item.activity)
+        val rule = load(LearnedRuleFactory.fromSnapshot(item,frame.savedAt)).models.single()
+        assertTrue(rule.activityIds.isNullOrEmpty())
+        assertTrue(rule.matchSelector.contains("dialog_close"))
+        assertFalse(rule.matchSelector.contains("[left="))
+        frame.verify(id,rule)
+        val saved = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(),rule,now=7200)
+        val restored = SnapshotRuleRestore.restore(frame,GkdRuleDocument.load(saved.document).models,false).single()
+        assertEquals(id,restored.targetId)
+        assertNull(restored.candidate.activity)
+        assertTrue(restored.rule.activityIds.isNullOrEmpty())
+        val edited = GkdRuleDocument.changeCustom(saved.document,restored.rule,
+            GkdRuleDocument.customEdit(restored.rule).copy(action="back"))
+        frame.verify(id,GkdRuleDocument.load(edited).models.single())
+        assertThrows(IllegalArgumentException::class.java) { frame.verify(id,rule.copy(pkg="other.app")) }
+        assertThrows(IllegalArgumentException::class.java) { frame.verify(id,rule.copy(activityIds=listOf("app.demo.GuessedActivity"))) }
+        assertThrows(IllegalArgumentException::class.java) { frame.verify(id,rule.copy(matchSelector="[visibleToUser=true]",nativeRuleJson=null,nativeGroupJson=null)) }
+        assertThrows(IllegalStateException::class.java) { LearnedRuleFactory.create(item) } // natural recording remains separate
+    }
+
+    @Test fun missingPageNameUsesPosterStructureAndRelativePointInsteadOfBareScreenCoordinate() {
+        val page = imagePopup().copy(activityId=null)
+        val frame = LearningSnapshot(page,1080,2376,8000)
+        val (id,item) = frame.select(480,1670,8100)
+        val marker = SnapshotLearning.imageMarkers(page,id,1080,2376).single { it.selector != null }
+        val marked = frame.withImageMarker(id,item,marker.nodeId)
+        val rule = load(LearnedRuleFactory.fromSnapshot(marked,frame.savedAt)).models.single()
+        frame.verify(id,rule)
+        assertTrue(rule.activityIds.isNullOrEmpty())
+        assertTrue(rule.contextSelectors.isNotEmpty())
+        var document = GkdRuleDocument.fromModels(listOf(rule))
+        var current = rule
+        for (action in listOf("back","clickCenter")) {
+            document = GkdRuleDocument.changeCustom(document,current,GkdRuleDocument.customEdit(current).copy(action=action))
+            current = GkdRuleDocument.load(document).models.single()
+            frame.verify(id,current)
+        }
+        assertThrows(IllegalArgumentException::class.java) { frame.verify(id,current.copy(contextSelectors=emptyList())) }
+        val rootOnly = LearningSnapshot(tree.copy(activityId=null,nodes=listOf(node(0,0,0,1080,2376),blank)),1080,2376,9000)
+        val (bareId,bare) = rootOnly.select(980,115,9100)
+        assertThrows(IllegalArgumentException::class.java) { rootOnly.verify(bareId,bare) }
+    }
+
+    @Test fun missingPageNameRelativePointSurvivesSaveRestoreAndTargetMovement() {
+        val page = tree.copy(activityId=null,nodes=listOf(ad,node(1,880,75,160,90,"dialog_close")))
+        val frame = LearningSnapshot(page,1080,2376,11000)
+        val candidate = draft(page,force=true)
+        assertNotNull(candidate.region?.x)
+        assertNull(candidate.region?.activity)
+        val encoded = Json.encodeToString(MarkedRegion.serializer(),candidate.region!!)
+        assertEquals(candidate.region,Json.decodeFromString(MarkedRegion.serializer(),encoded))
+        val old = candidate.region.copy(activity="app.demo.Home")
+        assertEquals(old,Json.decodeFromString(MarkedRegion.serializer(),Json.encodeToString(MarkedRegion.serializer(),old)))
+        val rule = load(LearnedRuleFactory.fromSnapshot(candidate,frame.savedAt)).models.single()
+        frame.verify(1,rule)
+        assertEquals("width * ${candidate.region.x} / 100000",rule.position?.left)
+        assertEquals("height * ${candidate.region.y} / 100000",rule.position?.top)
+        assertFalse(rule.matchSelector.contains("[left="))
+        val moved = page.copy(nodes=listOf(ad,node(1,400,1000,120,100,"dialog_close")))
+        SnapshotLearning.verify(moved,1,rule)
+        val saved = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(),rule,now=12000)
+        val restored = SnapshotRuleRestore.restore(frame,GkdRuleDocument.load(saved.document).models,false).single()
+        val changed = GkdRuleDocument.changeCustom(saved.document,restored.rule,
+            GkdRuleDocument.customEdit(restored.rule).copy(note="图片关闭",delay="123",action="back"))
+        val back = GkdRuleDocument.load(changed).models.single()
+        frame.verify(1,back)
+        assertEquals(rule.position,back.position)
+        val again = GkdRuleDocument.load(GkdRuleDocument.changeCustom(changed,back,
+            GkdRuleDocument.customEdit(back).copy(action="clickCenter"))).models.single()
+        frame.verify(1,again)
+        assertEquals(rule.position,again.position)
+        assertThrows(IllegalArgumentException::class.java) {
+            frame.verify(1,again.copy(contextSelectors=emptyList(),nativeRuleJson=null,nativeGroupJson=null))
+        }
+    }
+
+    @Test fun missingPageNameAnonymousImageModalKeepsMarkerAndTargetStructureAfterRestore() {
+        val page = capturedImagePopups().first().copy(activityId=null)
+        val frame = LearningSnapshot(page,1440,3168,13000)
+        val target = page.nodes.single { it.id == 25 }
+        val (id,item) = frame.select((target.attr.int("left")+target.attr.int("right"))/2,
+            (target.attr.int("top")+target.attr.int("bottom"))/2,13001)
+        val marked = frame.withImageMarker(id,item,24)
+        assertNull(marked.region?.activity)
+        val rule = load(LearnedRuleFactory.fromSnapshot(marked,frame.savedAt)).models.single()
+        frame.verify(25,rule)
+        val saved = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(),rule,now=13002)
+        val restored = SnapshotRuleRestore.restore(frame,GkdRuleDocument.load(saved.document).models,false).single()
+        assertEquals(25,restored.targetId)
+        assertEquals(24,restored.markerId)
+        assertTrue(restored.rule.activityIds.isNullOrEmpty())
+        val edited = GkdRuleDocument.changeCustom(saved.document,restored.rule,
+            GkdRuleDocument.customEdit(restored.rule).copy(note="无页面图片弹窗",delay="200"))
+        val updated = GkdRuleDocument.load(edited).models.single()
+        frame.verify(25,updated)
+        val broken = page.copy(nodes=page.nodes.map { if (it.id == 24)
+            it.copy(attr=JsonObject(it.attr + ("name" to JsonPrimitive("android.view.View")))) else it })
+        assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.verify(broken,25,updated) }
+    }
+
+    @Test fun missingPageNameRuleRunsThroughNativeCatalogWithoutChangingPageScopeSemantics() = kotlinx.coroutines.runBlocking {
+        val page = tree.copy(activityId=null,nodes=listOf(ad,node(1,880,75,160,90,"dialog_close",clickable=true)))
+        val frame = LearningSnapshot(page,1080,2376,15000)
+        val (target,candidate) = frame.select(980,115,15001)
+        val rule = load(LearnedRuleFactory.fromSnapshot(candidate,frame.savedAt)).models.single()
+        val saved = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(),rule,now=15002)
+        val loaded = GkdRuleDocument.load(saved.document)
+        fun catalog(enabled: Boolean) = GkdExecutionCatalog(emptyList(),emptyList(),
+            li.gkd.app.rule.RuleRuntime(now={ 20000L }).apply { onAppChanged(20000L) },
+            { null },{ _,_ -> enabled },nativeDocuments=listOf(loaded))
+        val graph = catalog(true)
+        fun at(activity: String?) = li.gkd.app.matching.ForegroundRuleSnapshot(
+            li.gkd.app.rule.TopActivity(page.appId,activity),false,graph.summary(page.appId))
+        assertEquals(1,at(null).currentRules.size)
+        assertEquals(1,at("app.demo.AnotherActivity").currentRules.size)
+        val snapshot = at(null)
+        snapshot.currentRules.forEach { it.resetState(20000L) } // the Android host resets eligible rules on app/page entry
+        assertEquals(li.gkd.app.rule.RuleStatus.Ready,snapshot.currentRules.single().status)
+        val actions = arrayListOf<Int>()
+        val nodes = object : li.gkd.app.matching.query.RuleQueryNodes<com.sheepskip.app.ai.AiSnapshotNode> {
+            override suspend fun root() = page.nodes.first()
+            override fun appId(node: com.sheepskip.app.ai.AiSnapshotNode) = page.appId
+            override suspend fun refresh(node: com.sheepskip.app.ai.AiSnapshotNode) = node
+            override suspend fun match(rule: li.gkd.app.rule.ResolvedRule, node: com.sheepskip.app.ai.AiSnapshotNode): com.sheepskip.app.ai.AiSnapshotNode? {
+                val document = GkdRuleDocument.fromModels(listOf(graph.identities.getValue(rule)))
+                val hit = com.sheepskip.app.ai.reviewAiCandidate(page,setOf(target),document.toString(),true).single()
+                return page.nodes.singleOrNull { it.id == hit.target }
+            }
+            override suspend fun perform(rule: li.gkd.app.rule.ResolvedRule, node: com.sheepskip.app.ai.AiSnapshotNode): li.gkd.app.model.ActionResult {
+                actions.add(node.id)
+                return li.gkd.app.model.ActionResult("clickNode",true)
+            }
+        }
+        queryGkdWithSupplements(
+            li.gkd.app.matching.MatchWork(1,li.gkd.app.matching.input.MatchTimingPolicy(),li.gkd.app.matching.diagnostics.MatchDiagnostics()) { true },
+            graph.tier(snapshot,false),graph.tier(snapshot,true),nodes,null,
+            { true },{ _,_,_ -> },{},{ r,_,_ -> r.trigger() })
+        assertEquals(listOf(target),actions)
+        val disabled = catalog(false)
+        assertTrue(li.gkd.app.matching.ForegroundRuleSnapshot(li.gkd.app.rule.TopActivity(page.appId),
+            false,disabled.summary(page.appId)).currentRules.isEmpty())
+        assertFalse(snapshot.currentRules.single().matchActivity("another.app",null))
+    }
+
+    @Test fun realMissingPageSnapshotsSaveIdentifiedCloseButNeverInventDisabledCountdownAction() {
+        val paths = listOf(
+            "snapshot-cn.caocaokeji.dcdriver-1798170259304-5edff09a-f5d8-43ff-818e-49416a3639c2.zip" to 18,
+            "snapshot-com.mf22eaaad8.pe45a96a52.ac0be335ea20261220.rt45-1798170529298-c8503c43-480a-44ce-9840-c307e6b553e4.zip" to 10)
+        for ((name,target) in paths) {
+            val file = java.io.File("D:/Downloads",name)
+            org.junit.Assume.assumeTrue("Optional local user snapshot",file.isFile)
+            java.util.zip.ZipFile(file).use { zip ->
+                val frame = zip.getInputStream(zip.getEntry("snapshot.json")).reader().use {
+                    Json.decodeFromString(LearningSnapshot.serializer(),it.readText())
+                }
+                frame.validate()
+                assertNull(frame.tree.activityId)
+                val node = frame.tree.nodes.single { it.id == target }
+                if (node.attr["enabled"] == JsonPrimitive(false)) {
+                    assertNotEquals(target,SnapshotLearning.pick(frame.tree,
+                        (node.attr.int("left")+node.attr.int("right"))/2,
+                        (node.attr.int("top")+node.attr.int("bottom"))/2,frame.width,frame.height,false)?.id)
+                    assertThrows(IllegalArgumentException::class.java) {
+                        frame.select((node.attr.int("left")+node.attr.int("right"))/2,
+                            (node.attr.int("top")+node.attr.int("bottom"))/2,frame.savedAt+1)
+                    }
+                    return@use // the raw countdown is disabled; never invent a close button or alter the supplied tree
+                }
+                val (id,item) = frame.select((node.attr.int("left")+node.attr.int("right"))/2,
+                    (node.attr.int("top")+node.attr.int("bottom"))/2,frame.savedAt+1)
+                assertEquals(target,id)
+                val rule = load(LearnedRuleFactory.fromSnapshot(item,frame.savedAt,windowId=frame.selectedWindow)).models.single()
+                frame.verify(id,rule)
+                assertTrue(rule.activityIds.isNullOrEmpty())
+                assertTrue(rule.matchSelector.contains(node.attr["vid"]!!.jsonPrimitive.content))
+                val saved = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(),rule,now=frame.savedAt+2)
+                val restored = SnapshotRuleRestore.restore(frame,GkdRuleDocument.load(saved.document).models,false).single()
+                assertEquals(id,restored.targetId)
+                assertTrue(restored.rule.activityIds.isNullOrEmpty())
+            }
+        }
+    }
+
+    @Test fun savedSnapshotRestoresAliasesAndSeparatesWindowsAndMultipleTargets() {
+        val root = ad.copy(attr=JsonObject(ad.attr + ("childCount" to JsonPrimitive(2))))
+        val page = tree.copy(nodes=listOf(root,node(1,880,75,160,90,text="关闭"),node(2,100,500,200,100,text="取消")))
+        val frame = LearningSnapshot(page,1080,2376,5000)
+        fun rule(at: Long, x: Int, y: Int, window: Int? = null) =
+            load(LearnedRuleFactory.fromSnapshot(frame.select(x,y,at+1).second,at,windowId=window)).models.single()
+        val first = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(),rule(5000,980,115),now=100)
+        val other = GkdRuleDocument.saveSnapshot(first.document,rule(5000,150,550),now=200)
+        assertEquals(listOf(2,1),SnapshotRuleRestore.restore(frame,GkdRuleDocument.load(other.document).models,false).map { it.targetId })
+        val window = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(),rule(5000,980,115,7))
+        assertTrue(SnapshotRuleRestore.restore(frame,listOf(window.rule),false).isEmpty())
+        assertEquals(1,SnapshotRuleRestore.restore(frame.copy(selectedWindow=7),listOf(window.rule),false).single().targetId)
+        val replaced = GkdRuleDocument.saveSnapshot(first.document,rule(6000,980,115),
+            GkdRuleDocument.SnapshotSaveMode.REPLACE,listOf(first.rule))
+        assertEquals(first.rule.id,SnapshotRuleRestore.restore(frame.copy(savedAt=6000),listOf(replaced.rule),false).single().rule.id)
+        assertEquals(first.rule.id,SnapshotRuleRestore.restore(frame,listOf(replaced.rule),false).single().rule.id)
     }
 
     @Test fun shared111NodeSnapshotReplaysSelectionMarkerEditingAndPersistence() {
@@ -479,10 +955,14 @@ class SnapshotLearningTest {
             assertFalse(com.sheepskip.app.ai.AiSnapshotAdapter(frame.tree).incomplete)
             val (id,item) = frame.select(720,2292,frame.savedAt+1)
             assertEquals(25,id)
-            val initial = runCatching { frame.verify(id,item) }
-            assertTrue(initial.isFailure)
-            assertTrue(initial.exceptionOrNull()?.message.orEmpty().contains("标识"))
-            println("111 replay[$index] selected=$id initial=${initial.exceptionOrNull()?.message}")
+            assertEquals(LearnStrategy.STRUCTURE,item.strategy)
+            assertEquals(SkipType.FULL_AD.key,item.skipType)
+            frame.verify(id,item)
+            val automatic = LearnedRuleFactory.fromSnapshot(item,frame.savedAt)
+            assertEquals(setOf(25),selectorTargets(frame.tree,automatic.matchSelector))
+            assertEquals(setOf(24),selectorTargets(frame.tree,automatic.contextSelectors.single()))
+            assertThrows(IllegalArgumentException::class.java) { frame.verify(id,automatic.copy(contextSelectors=emptyList())) }
+            println("111 replay[$index] selected=$id automatic_structure=valid marker=24")
             val marker = SnapshotLearning.imageMarkers(frame.tree,id,frame.width,frame.height).single()
             assertEquals(24,marker.nodeId)
             assertNotNull(marker.issue,marker.selector)
@@ -498,6 +978,10 @@ class SnapshotLearningTest {
             assertEquals(frame,archive.load(frame.savedAt))
             val saved = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(),changed)
             frame.verify(id,saved.rule)
+            val restoredEditor = SnapshotRuleRestore.restore(frame,listOf(saved.rule),false).single()
+            assertEquals(id,restoredEditor.targetId)
+            assertEquals(24,restoredEditor.markerId)
+            assertEquals(GkdRuleDocument.customEdit(saved.rule),GkdRuleDocument.customEdit(restoredEditor.rule))
             assertEquals(setOf(25),selectorTargets(frame.tree,checkNotNull(saved.rule.matchSelector)))
             assertEquals(setOf(24),selectorTargets(frame.tree,saved.rule.contextSelectors.single()))
             println("111 replay[$index] marker=24 native_save=valid action=${saved.rule.actionKind}")
@@ -761,7 +1245,9 @@ class SnapshotLearningTest {
         archive.save(frame)
         archive.attachScreenshot(frame,png)
         assertArrayEquals(png,archive.load(1000)!!.screenshotBytes())
-        assertThrows(IllegalStateException::class.java) { archive.load(1000)!!.select(980,115,2000) }
+        val selected = archive.load(1000)!!.select(980,115,2000)
+        assertNull(selected.second.activity)
+        archive.load(1000)!!.verify(selected.first,selected.second) // the captured ad container supplies an independent marker
     }
 
     @Test fun recordingHistoryRemainsIndependentOfDraftRemovalAndRules() {
@@ -808,7 +1294,9 @@ class SnapshotLearningTest {
         }
         val unknown = LearningSnapshot(tree.copy(appId = bank, activityId = null),1080,2376,2000)
         unknown.validate()
-        assertThrows(IllegalStateException::class.java) { unknown.select(980,115,2100) }
+        val selected = unknown.select(980,115,2100)
+        assertNull(selected.second.activity)
+        unknown.verify(selected.first,selected.second)
     }
 
     @Test fun financialSnapshotDoesNotRequirePromotionOrCouponKeywords() {
@@ -1112,6 +1600,35 @@ class SnapshotLearningTest {
         assertEquals(original, LearningSnapshotStore(temp.root).load())
     }
 
+    @Test fun unrelatedWindowContentCannotCancelAnExplicitSnapshotRead() {
+        val session = SnapshotWindow(true) { 1000L }
+        session.reading(8,tree.appId)
+        assertTrue(session.ignoresContentRefresh(8,tree.appId))
+        assertTrue(session.ignoresContentRefresh(99,"com.android.systemui"))
+        assertTrue(session.ignoresContentRefresh(99,"com.other.notification"))
+        assertFalse(session.ignoresContentRefresh(9,tree.appId))
+        assertFalse(session.ignoresContentRefresh(8,"other.app"))
+        assertFalse(session.ignoresContentRefresh(-1,"other.app"))
+        assertFalse(session.ignoresContentRefresh(99,null))
+        session.endRead()
+        assertFalse(session.ignoresContentRefresh(8,tree.appId))
+        assertFalse(session.ignoresContentRefresh(99,"com.android.systemui"))
+    }
+
+    @Test fun legacySnapshotImageOffsetsAreGuardedWithoutTouchingNativeSubscriptions() {
+        val rule = Rule("learned:app.demo:snapshot:1000",RuleSource.LEARNED,RuleCategory.SPLASH,
+            "app.demo","[vid=\"ivImage\"]",actionKind=ActionKind.CLICK_CENTER,
+            position=RulePosition(left="width * 84250 / 100000",top="height * 7303 / 100000"))
+        val screen = GlobalSplashPolicy.Box(0,0,1200,2670)
+        assertTrue(SnapshotTapPolicy.rejects(rule,"android.widget.ImageView",screen,1200,2670))
+        assertFalse(SnapshotTapPolicy.rejects(rule.copy(source=RuleSource.GKD),"android.widget.ImageView",screen,1200,2670))
+        assertFalse(SnapshotTapPolicy.rejects(rule.copy(source=RuleSource.USER),"android.widget.ImageView",screen,1200,2670))
+        assertFalse(SnapshotTapPolicy.rejects(rule.copy(position=null),"android.widget.ImageView",screen,1200,2670))
+        assertFalse(SnapshotTapPolicy.rejects(rule.copy(actionKind=ActionKind.BACK),"android.widget.ImageView",screen,1200,2670))
+        assertFalse(SnapshotTapPolicy.rejects(rule,"android.widget.ImageView",GlobalSplashPolicy.Box(950,100,1050,200),1200,2670))
+        assertFalse(SnapshotTapPolicy.rejects(rule,"android.view.View",screen,1200,2670))
+    }
+
     @Test fun onlyTextRefreshInTheCapturedWindowCanContinue() {
         val window = SnapshotWindow { 1000L }
         window.reading(8, tree.appId)
@@ -1130,7 +1647,9 @@ class SnapshotLearningTest {
         assertEquals(LearnStrategy.REGION,item.strategy)
         assertEquals(SkipType.SPLASH.key,item.skipType)
         val rule = LearnedRuleFactory.create(item)
-        assertTrue(rule.matchSelector.contains("[width=160]"))
+        assertFalse(Regex("\\[(?:left|top|right|bottom|width|height)=-?\\d+]").containsMatchIn(rule.matchSelector))
+        assertTrue(rule.matchSelector.contains("left.minus(parent.left)=parent.width.div(27).times(22)"))
+        assertEquals(setOf(1),selectorTargets(tree,rule.matchSelector))
         assertNull(rule.position)
         val doc = load(rule)
         val raw = doc.subscription.apps.single().groups.single().rules.single()
@@ -1278,10 +1797,12 @@ class SnapshotLearningTest {
         assertThrows(IllegalArgumentException::class.java) { frame.verify(id,changed.copy(matchSelector="[visibleToUser=true]")) }
     }
 
-    @Test fun unknownOrdinaryPageStoresOnlySafeControlsAndCannotCreateActions() {
+    @Test fun unknownOrdinaryPageStillRequiresIdentifiableTargetAndSafeControls() {
         val frame = LearningSnapshot(tree.copy(activityId=null),1080,2376,3500)
         frame.validate()
-        assertThrows(IllegalStateException::class.java) { frame.select(980,115,3600) }
+        val selected = frame.select(980,115,3600)
+        assertNull(selected.second.activity)
+        frame.verify(selected.first,selected.second)
         frame.copy(tree=frame.tree.copy(complete=false)).validate()
         val labelled = frame.tree.copy(nodes=listOf(ad, node(1,880,75,160,90,text="短信验证码")))
         frame.copy(tree=labelled).validate()
@@ -1799,11 +2320,89 @@ class SnapshotLearningTest {
         val rule = selected(page)
         assertTrue(rule.learnedRegion)
         assertTrue(rule.matchSelector.contains("[parent.vid=\"banner_controls\"]"))
-        assertTrue(rule.matchSelector.contains("[left=880]"))
+        assertFalse(Regex("\\[(?:left|top|right|bottom|width|height)=-?\\d+]").containsMatchIn(rule.matchSelector))
+        assertTrue(rule.matchSelector.contains("left.minus(parent.left)=parent.width.div(27).times(8)"))
+        assertEquals(setOf(2),selectorTargets(page,rule.matchSelector))
         SnapshotLearning.verify(page,2,rule)
         for (other in listOf(4,6)) assertThrows(IllegalArgumentException::class.java) {
             SnapshotLearning.verify(page,other,rule)
         }
+        for (changed in listOf(resized(page,2160,4752),resized(page,1080,2376,71,113))) {
+            assertEquals(setOf(2),selectorTargets(changed,rule.matchSelector))
+            SnapshotLearning.verify(changed,2,rule)
+        }
+        val brokenParent = page.copy(nodes=page.nodes.map { if (it.id == 1)
+            it.copy(attr=JsonObject(it.attr + ("vid" to JsonPrimitive("other_controls")))) else it })
+        assertTrue(selectorTargets(brokenParent,rule.matchSelector).isEmpty())
+        assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.verify(brokenParent,2,rule) }
+        val wrongLabel = page.copy(nodes=page.nodes.map { if (it.id == 2)
+            it.copy(attr=JsonObject(it.attr + ("text" to JsonPrimitive("立即体验")))) else it })
+        assertTrue(selectorTargets(wrongLabel,rule.matchSelector).isEmpty())
+        assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.verify(wrongLabel,2,rule) }
+    }
+
+    @Test fun anonymousRegionNativeRatiosSurviveArchiveResizeMovementAndLayoutPreservingRotation() {
+        // Fractions do not round: all four edges use reduced native rem/div/times arithmetic.
+        val page = tree.copy(activityId=null,nodes=listOf(
+            node(0,0,0,1200,2400,"ad_container").branch(-1,0,1,0),
+            node(1,900,200,100,100).branch(0,0,0,1)))
+        val frame = LearningSnapshot(page,1200,2400,17000)
+        val store = LearningSnapshotStore(temp.root)
+        store.save(frame)
+        val original = checkNotNull(store.load(17000))
+        val id = original.select(975,225,17001).first
+        val candidate = SnapshotLearning.draft(original.tree,975,225,1200,2400,true,17001)
+        assertEquals(1,id)
+        val rule = load(LearnedRuleFactory.fromSnapshot(candidate,frame.savedAt)).models.single()
+        original.verify(id,rule)
+        assertFalse(Regex("\\[(?:left|top|right|bottom|width|height)=-?\\d+]").containsMatchIn(rule.matchSelector))
+        assertTrue(rule.matchSelector.contains("left.minus(parent.left)=parent.width.div(4).times(3)"))
+        assertEquals("width * 75000 / 100000",rule.position?.left)
+        assertEquals("height * 25000 / 100000",rule.position?.top)
+        assertEquals(setOf(id),selectorTargets(page,rule.matchSelector))
+        val saved = GkdRuleDocument.saveSnapshot(GkdRuleDocument.empty(),rule,now=17002)
+        val restored = SnapshotRuleRestore.restore(original,GkdRuleDocument.load(saved.document).models,false).single()
+        assertEquals(id,restored.targetId)
+        assertEquals(rule.matchSelector,restored.rule.matchSelector)
+        assertEquals(rule.position,restored.rule.position)
+        for (changed in listOf(resized(page,600,1200),resized(page,2400,4800,73,91),
+                resized(page,2400,1200),resized(page,2400,1200,101,203))) {
+            assertEquals(setOf(id),selectorTargets(changed,restored.rule.matchSelector))
+            SnapshotLearning.verify(changed,id,restored.rule)
+        }
+        fun changed(id: Int, fields: JsonObject) = page.copy(nodes=page.nodes.map {
+            if (it.id == id) it.copy(attr=JsonObject(it.attr + fields)) else it
+        })
+        val invalid = listOf(
+            changed(0,buildJsonObject { put("vid","home_feed") }),
+            changed(0,buildJsonObject { put("name","android.widget.FrameLayout") }),
+            changed(1,buildJsonObject { put("left",901); put("right",1001) }),
+            changed(1,buildJsonObject { put("bottom",301); put("height",101) }),
+            changed(0,buildJsonObject { put("width",0) }),
+            resized(page,1201,2400), // non-divisible parent dimensions must not silently round the ratio
+            changed(1,buildJsonObject { put("left",1201); put("right",1301) }),
+            page.copy(nodes=listOf(page.nodes.first().branch(-1,0,2,0),page.nodes.last(),
+                node(2,0,1000,100,100).branch(0,1,0,1))))
+        for (broken in invalid) {
+            assertTrue(selectorTargets(broken,restored.rule.matchSelector).isEmpty())
+            assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.verify(broken,id,restored.rule) }
+        }
+        assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.verify(page.copy(complete=false),id,rule) }
+        assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.verify(page,id,rule.copy(contextSelectors=emptyList())) }
+    }
+
+    @Test fun unanchoredRegionsRejectAnonymousRootsAndInvalidParentBounds() {
+        val anonymousRoot = tree.copy(nodes=listOf(node(0,0,0,1080,2376)))
+        assertThrows(IllegalArgumentException::class.java) { draft(anonymousRoot,force=true) }
+        val invalidParent = tree.copy(nodes=listOf(ad.copy(attr=JsonObject(ad.attr + ("width" to JsonPrimitive(0)))),blank))
+        assertThrows(IllegalArgumentException::class.java) { draft(invalidParent) }
+        val outsideParent = tree.copy(nodes=listOf(ad.branch(-1,0,1,0),
+            node(1,800,50,200,160).branch(0,0,1,1),node(2,950,75,80,80).branch(1,0,0,2)))
+        assertThrows(IllegalArgumentException::class.java) { draft(outsideParent) }
+        val rootRule = LearnedRuleFactory.create(draft(tree.copy(nodes=listOf(ad,node(1,120,680,300,70,text="广告")))))
+        assertTrue(rootRule.matchSelector.contains("[vid=\"ad_container\"]"))
+        assertTrue(rootRule.matchSelector.contains("[parent=null]"))
+        assertFalse(Regex("\\[(?:left|top|right|bottom|width|height)=-?\\d+]").containsMatchIn(rootRule.matchSelector))
     }
 
     @Test fun manualAnchorReplaysTheSameDisambiguatedTargetBeforeSaving() {
@@ -1921,6 +2520,61 @@ class SnapshotLearningTest {
         val wrong = GkdRuleDocument.load(GkdRuleDocument.changeCustom(doc.document, original,
             edit.copy(targets="[text=\"广告\"][visibleToUser=true]"))).models.single()
         assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.verify(page,1,wrong) }
+    }
+
+    @Test fun disabledVisibleBadgeDoesNotFallThroughToAnAdvertisingImage() {
+        val poster = node(1,0,0,1080,2376,"ivImage",clickable=true).let { it.copy(attr=JsonObject(it.attr +
+            ("name" to JsonPrimitive("android.widget.ImageView")))) }.branch(0,0,0,1)
+        val disabled = node(2,875,130,180,108,"tvCounter","剩余04s").let {
+            it.copy(attr=JsonObject(it.attr + ("enabled" to JsonPrimitive(false)))) }.branch(0,1,0,1)
+        val root = node(0,0,0,1080,2376,"splash_container").branch(-1,0,2,0)
+        val page = tree.copy(nodes=listOf(root,poster,disabled))
+        assertNull(SnapshotLearning.pick(page,980,180,1080,2376,false))
+        assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.draft(page,980,180,1080,2376,false,5000) }
+        val close = node(3,950,140,60,60,"ivClose",clickable=true).branch(0,2,0,1)
+        val labelled = page.copy(nodes=listOf(root.copy(attr=JsonObject(root.attr + ("childCount" to JsonPrimitive(3)))),poster,
+            disabled.copy(attr=JsonObject(disabled.attr + mapOf("left" to JsonPrimitive(600),"right" to JsonPrimitive(780)))),close))
+        assertEquals(3,SnapshotLearning.pick(labelled,980,170,1080,2376,false)?.id)
+    }
+
+    @Test fun fullScreenAdvertisingImageCannotAutomaticallyBecomeAnOffsetCloseTarget() {
+        val root = node(0,0,0,1080,2376,"splash_container")
+        val poster = node(1,0,0,1080,2376,"ivImage",clickable=true).let { it.copy(attr=JsonObject(it.attr +
+            ("name" to JsonPrimitive("android.widget.ImageView")))) }
+        val page = tree.copy(nodes=listOf(root,poster))
+        assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.draft(page,980,180,1080,2376,false,5000) }
+        assertThrows(IllegalArgumentException::class.java) { SnapshotLearning.draft(page,980,180,1080,2376,true,5000) }
+    }
+
+    @Test fun suppliedMisclickLogImageTargetIsBlockedButIndependentCloseRemainsAvailable() {
+        val file = java.io.File("D:/Downloads/羊跳跳_诊断日志_20261225_131304.zip")
+        org.junit.Assume.assumeTrue("Optional local diagnostic",file.isFile)
+        java.util.zip.ZipFile(file).use { zip ->
+            val d = zip.getInputStream(zip.getEntry("gkd/diagnostic.json")).reader().use {
+                Json.parseToJsonElement(it.readText()).jsonObject
+            }
+            val definition = d.getValue("ruleDefinitions").jsonObject.values.map { it.jsonObject }
+                .single { it["definition"]?.jsonObject?.get("position")?.jsonObject?.get("left")?.jsonPrimitive?.content == "width * 84250 / 100000" }
+            val raw = definition.getValue("definition").jsonObject
+            val native = GkdRuleDocument.load(buildJsonObject {
+                put("id",-2); put("name","log replay"); put("version",1)
+                put("apps",buildJsonArray { add(buildJsonObject {
+                    put("id","com.mf22eaaad8.pe45a96a52.ac0be335ea20261220.rt45")
+                    put("groups",buildJsonArray { add(buildJsonObject {
+                        put("key",0); put("name","log replay"); put("rules",buildJsonArray { add(raw) })
+                    }) })
+                }) })
+            }).models.single().copy(source=RuleSource.LEARNED,id="learned:log:snapshot:1798171243947")
+            val targets = d.getValue("keyEvents").jsonArray.map { it.jsonObject }.mapNotNull { e ->
+                (e["actionTarget"] as? JsonObject)?.takeIf { it["viewId"]?.jsonPrimitive?.content?.endsWith("/ivImage") == true }
+            }
+            assertEquals(2,targets.size)
+            for (target in targets) assertTrue(SnapshotTapPolicy.rejects(native,"android.widget.ImageView",
+                GlobalSplashPolicy.Box(target.getValue("left").jsonPrimitive.int,target.getValue("top").jsonPrimitive.int,
+                    target.getValue("right").jsonPrimitive.int,target.getValue("bottom").jsonPrimitive.int),1200,2670))
+            assertFalse(SnapshotTapPolicy.rejects(native.copy(position=null),"android.widget.ImageView",
+                GlobalSplashPolicy.Box(561,2238,639,2316),1200,2670))
+        }
     }
 
     @Test fun pictureSelectionAllowsLargeSurfaceButRequiresAnIndependentMarker() {

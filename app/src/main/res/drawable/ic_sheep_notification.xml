@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Status-bar alpha mask only. Visible bounds: (2, 2)-(22, 22) in a 24dp viewport. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M5,17 C3.3,17 2,15.7 2,14 C2,12.8 2.7,11.7 3.8,11.2 C3.3,10.6 3,9.8 3,9 C3,7 4.6,5.5 6.5,5.5 C6.7,3.5 8.2,2 10.2,2 C11.7,2 13,2.9 13.6,4.2 C15.4,3.4 17.6,4.4 18,6.4 C19.8,6.3 21.5,7.6 21.9,9.4 C22,9.8 22,10.2 22,10.6 C22,12.9 20.3,14.5 18,14.5 C17.8,16 17,17.2 15.8,18 L16.4,20.6 C16.6,21.3 16.1,22 15.4,22 L14.7,22 C14.2,22 13.8,21.7 13.7,21.2 L13,19 C11.6,19.5 10.1,19.5 8.8,19 L8.2,21.2 C8.1,21.7 7.7,22 7.2,22 L6.5,22 C5.8,22 5.3,21.3 5.5,20.6 L6.2,18 C5.7,17.8 5.3,17.4 5,17 Z M19.5,9.5 C19.5,8.9 19.1,8.5 18.5,8.5 C17.9,8.5 17.5,8.9 17.5,9.5 C17.5,10.1 17.9,10.5 18.5,10.5 C19.1,10.5 19.5,10.1 19.5,9.5 Z" />
+</vector>

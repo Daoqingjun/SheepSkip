@@ -21,6 +21,31 @@ internal data class GkdActiveAppWindow(
     }
 }
 
+/** Detached window metadata only: no root or node reads are needed to reject background noise. */
+internal data class GkdObservedWindow(
+    val id: Int, val application: Boolean, val active: Boolean, val focused: Boolean,
+    val layer: Int, val bounds: GlobalSplashPolicy.Box, val primaryDisplay: Boolean = true,
+) {
+    companion object {
+        fun preservesForeground(currentId: Int, changedId: Int, windows: List<GkdObservedWindow>,
+            removedOnly: Boolean = false): Boolean {
+            if (currentId < 0 || changedId < 0 || currentId == changedId) return false
+            val primary = windows.filter { it.primaryDisplay }
+            if (primary.any { it.id < 0 } || primary.map { it.id }.distinct().size != primary.size) return false
+            if (primary.none { it.id == changedId } && !removedOnly) return false
+            val current = primary.filter { it.active || it.focused }.singleOrNull()
+                ?.takeIf { it.id == currentId && it.application && it.active && it.focused && it.bounds.area > 0L }
+                ?: return false
+            // A possibly interactive higher layer is not harmless merely because it lacks focus.
+            return primary.none { other -> other.id != currentId && other.layer >= current.layer &&
+                (other.bounds.area == 0L || other.bounds.intersects(current.bounds)) }
+        }
+    }
+}
+
+internal data class GkdWindowSignal(val windowId: Int, val pkg: String?, val activity: String?,
+    val sourceTime: Long, val state: Boolean, val removedOnly: Boolean = false)
+
 /** AndroidMatchHost's page/window admission boundary. Callers serialize through the host lock. */
 internal class GkdExecutionInput(
     initial: ForegroundIdentity = ForegroundIdentity("com.android.systemui"),
@@ -39,6 +64,41 @@ internal class GkdExecutionInput(
     var confirmationBoundary: Any = Any()
         private set
 
+    class WindowObservation internal constructor(val page: Any, val state: Any, val signal: GkdWindowSignal?)
+    private var windowObservation: WindowObservation? = null
+    val windowObservationPending: Boolean get() = windowObservation != null
+    var rootEvidence: Any = Any()
+        private set
+
+    /** Close action admission without cancelling a query or discarding its page-owned cache. */
+    fun beginWindowObservation(signal: GkdWindowSignal? = null): WindowObservation {
+        check(windowObservation == null)
+        rootEvidence = Any() // A pre-observation root cannot become fresh merely because the proof succeeds.
+        return WindowObservation(page, latestState, signal).also { windowObservation = it }
+    }
+
+    fun isWindowObservationCurrent(value: WindowObservation): Boolean =
+        windowObservation === value && page === value.page && latestState === value.state
+
+    fun isRootEvidenceCurrent(expectedPage: Any, expectedEvidence: Any): Boolean =
+        page === expectedPage && rootEvidence === expectedEvidence && !windowObservationPending
+
+    fun finishWindowObservation(value: WindowObservation): Boolean {
+        if (!isWindowObservationCurrent(value)) return false
+        windowObservation = null
+        return true
+    }
+
+    /** A conflicting signal cannot silently erase the state event whose confirmation was deferred. */
+    fun rejectWindowObservation(policy: MatchTimingPolicy): Boolean {
+        val observation = windowObservation ?: return false
+        windowEvidenceChanged()
+        observation.signal?.takeIf { it.state }?.let { signal ->
+            signal.pkg?.let { windowState(signal.windowId, it, signal.activity, signal.sourceTime, policy) }
+        }
+        return true
+    }
+
     fun windowEvidenceChanged() {
         confirmationBoundary = Any()
         invalidatePage()
@@ -50,6 +110,7 @@ internal class GkdExecutionInput(
     fun takeAppReentry(): Boolean = appReentered.also { appReentered = false }
 
     fun invalidatePage() {
+        windowObservation = null
         page = Any()
         invalidate()
     }
@@ -111,8 +172,10 @@ internal class GkdExecutionInput(
     private val snapshotWindowTimes = mutableMapOf<Int,Long>()
 
     /** Only actual active-window metadata can confirm a blocked SystemUI with no readable root. */
-    fun acceptBlockedSystemUi(expectedPage: Any, windowId: Int, policy: MatchTimingPolicy): Boolean {
-        if (page !== expectedPage || windowId < 0 || windows.knownAppId(windowId) != "com.android.systemui") return false
+    fun acceptBlockedSystemUi(expectedPage: Any, windowId: Int, policy: MatchTimingPolicy,
+        expectedEvidence: Any = rootEvidence): Boolean {
+        if (!isRootEvidenceCurrent(expectedPage, expectedEvidence) || windowId < 0 ||
+            windows.knownAppId(windowId) != "com.android.systemui") return false
         if (foreground.pending?.appId?.let { it != "com.android.systemui" } == true) return false
         val identity = windows.knownIdentity(windowId, "com.android.systemui") ?: return false
         if (windows.observeState(windowId, identity)) invalidatePage()
@@ -147,8 +210,9 @@ internal class GkdExecutionInput(
 
     fun acceptRoot(expectedPage: Any, windowId: Int, appId: String,
         policy: MatchTimingPolicy, rememberForSnapshot: Boolean = false,
-        activeWindowId: Int? = null, launcherAppId: String? = null): Boolean {
-        if (page !== expectedPage) return false
+        activeWindowId: Int? = null, launcherAppId: String? = null,
+        expectedEvidence: Any = rootEvidence): Boolean {
+        if (!isRootEvidenceCurrent(expectedPage, expectedEvidence)) return false
         if (windows.observeRoot(windowId, appId, foreground.confirmed)) invalidatePage()
         val identity = windows.identity ?: return false
         // AndroidMatchHost confirms a blocked SystemUI active window through ActiveWindow

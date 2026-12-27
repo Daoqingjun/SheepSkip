@@ -133,9 +133,15 @@ internal fun RulesPage(
     var snapshotGateMessage by remember { mutableStateOf<String?>(null) }
     var deletingBatch by remember { mutableStateOf<List<LearnCandidate>?>(null) }
     var deletingDraftBusy by remember { mutableStateOf(false) }
+    val localDocument by repo.localDocuments.collectAsState()
     val savedSnapshotItems = if (learningPage) SavedLearningControls(settings,
         !marking && !recording, onOpenSnapshot, checkNotNull(snapshotList),
-        if (localRuleError == null) learned else emptyList()) else null
+        if (localRuleError == null) localDocument?.models.orEmpty().filter { it.source == RuleSource.LEARNED }
+        else emptyList(), inactiveEditReason = when {
+            marking && recording -> "请先关闭快照学习并停止录制后再编辑"
+            marking -> "请先关闭快照学习后再编辑"
+            else -> "请先停止录制后再编辑"
+        }) else null
     androidx.activity.compose.BackHandler(enabled = learningPage) { onBack() }
     var installedApps by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
 
@@ -189,6 +195,7 @@ internal fun RulesPage(
         importLauncher.launch(
             Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
+                // TXT/JSON5 may carry provider-specific MIME types; validate the content after selection.
                 type = "*/*"
             }
         )
@@ -370,7 +377,7 @@ internal fun RulesPage(
                     LSHorizontalDivider()
                     SettingRow(
                         title = "导入规则与恢复备份",
-                        subtitle = "支持导入 GKD、李跳跳规则库，或恢复羊跳跳备份",
+                        subtitle = "支持 JSON / JSON5 / TXT；按内容识别 GKD、李跳跳规则或羊跳跳备份",
                         trailing = {
                             OutlinePill("导入", small = true, onClick = { launchImport() })
                         }
@@ -649,8 +656,12 @@ internal fun RulesPage(
         var acceptPartial by remember(importText) { mutableStateOf(false) }
         LaunchedEffect(importText) {
             try {
+                val knownPackages = withContext(Dispatchers.IO) {
+                    context.packageManager.getInstalledApplications(0).mapTo(hashSetOf()) { it.packageName } +
+                        RuleBackup.knownPackages(repo.nativeSnapshot())
+                }
                 parsed = withContext(Dispatchers.Default) {
-                    backup.parseBackup(importText, installedApps.mapTo(hashSetOf()) { it.first } + repo.gkdByApp.keys)
+                    backup.parseBackup(importText, knownPackages)
                 }
             } catch (e: Exception) {
                 parseErr = e.message ?: "文件格式不正确"
@@ -785,6 +796,7 @@ internal fun RecordingDraftPage(cand: LearnCandidate, settings: Settings, store:
                                     check(!settings.captureEnabled && !settings.silentMode && !settings.isWhitelisted(cand.pkg)) {
                                         "请先退出录制、静默或白名单"
                                     }
+                                    checkNotNull(edit).requireScopeAcknowledged()
                                     val latest = store.requirePending(cand)
                                     check(latest == cand) { "草稿已变化，请重新打开" }
                                     val base = checkNotNull(original)
@@ -1081,6 +1093,7 @@ internal fun AddRulePage(pkg: String, appName: String, settings: Settings, store
                         scope.launch {
                             try {
                                 withContext(Dispatchers.IO) {
+                                    fields.requireScopeAcknowledged()
                                     val document = GkdRuleDocument.changeCustom(GkdRuleDocument.fromModels(listOf(original)), original, fields)
                                     val rule = GkdRuleDocument.load(document).models.single()
                                     store.upsertUserRule(rule, confirmed = true)
@@ -1111,10 +1124,10 @@ internal fun AddRulePage(pkg: String, appName: String, settings: Settings, store
 internal fun ruleActionLabel(kind: ActionKind): String = when (kind) {
     ActionKind.CLICK -> "点击"
     ActionKind.CLICK_NODE -> "节点点击"
-    ActionKind.CLICK_CENTER -> "中心点击"
+    ActionKind.CLICK_CENTER -> "坐标点击"
     ActionKind.LONG_CLICK -> "长按"
     ActionKind.LONG_CLICK_NODE -> "节点长按"
-    ActionKind.LONG_CLICK_CENTER -> "中心长按"
+    ActionKind.LONG_CLICK_CENTER -> "坐标长按"
     ActionKind.BACK -> "返回"
     ActionKind.SWIPE_LEFT, ActionKind.SWIPE_ARG -> "滑动"
     else -> "未支持"
@@ -1130,6 +1143,10 @@ internal fun RuleActionChoices(kind: ActionKind, direction: String, onKind: (Act
         Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             row.forEach { action -> ChoiceChip(ruleActionLabel(action), kind == action, { onKind(action) }, Modifier.weight(1f)) }
         }
+    }
+    if (kind == ActionKind.CLICK_CENTER || kind == ActionKind.LONG_CLICK_CENTER) {
+        Text("坐标点击 / 坐标长按：默认触摸匹配控件的当前中心；有相对选点时按选点位置执行，不是固定屏幕坐标。",
+            color = ls.textSecondary, fontSize = 12.sp)
     }
     if (kind == ActionKind.SWIPE_ARG || kind == ActionKind.SWIPE_LEFT) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {

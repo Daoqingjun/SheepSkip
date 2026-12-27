@@ -15,6 +15,38 @@ class ScreenTransitionStateTest {
         fun drain() { while (queue.isNotEmpty()) queue.removeFirst().run() }
     }
 
+    @Test fun nativeSubscriptionsKeepDynamicContentButDoNotSubscribeIdleClicksOrTouches() {
+        val mask = NativeEventSubscription.mask(interactive=true,paymentQuiet=false,manualRead=false,clicks=false)
+        assertEquals(32 or 4194304 or 2048,mask)
+        assertEquals(0,mask and 1)
+        assertEquals(0,mask and 1048576)
+        assertEquals(mask or 1,NativeEventSubscription.mask(true,false,false,true))
+    }
+
+    @Test fun manualReadIsNotAnImplicitClickSubscriptionAndPaymentStillHasSafetyEvidence() {
+        val windows = 32 or 4194304
+        assertEquals(windows,NativeEventSubscription.mask(true,true,false,false))
+        assertEquals(windows,NativeEventSubscription.mask(true,true,false,true))
+        assertEquals(windows or 2048,NativeEventSubscription.mask(true,true,true,false))
+        assertEquals(windows or 2048 or 1,NativeEventSubscription.mask(true,true,true,true))
+    }
+
+    @Test fun sleepingDominatesAllNativeManualAndDiagnosticDemands() {
+        for (quiet in listOf(false,true)) for (manual in listOf(false,true)) for (clicks in listOf(false,true))
+            assertEquals(0,NativeEventSubscription.mask(false,quiet,manual,clicks))
+    }
+
+    @Test fun stoppingCaptureOrDiagnosticsRemovesClicksWithoutDroppingContentOrChangingPageState() {
+        val ordinary = NativeEventSubscription.mask(true,false,false,false)
+        val recording = NativeEventSubscription.mask(true,false,true,true)
+        val snapshotOnly = NativeEventSubscription.mask(true,false,true,false)
+        assertEquals(1,ordinary xor recording)
+        assertEquals(ordinary,snapshotOnly)
+        assertEquals(ordinary,NativeEventSubscription.mask(true,false,false,false))
+        assertFalse(File("src/main/java/com/sheepskip/app/engine/ScreenTransitionState.kt").readText()
+            .substringAfter("internal object NativeEventSubscription").contains("packageNames"))
+    }
+
     @Test fun startsPausedUntilServiceHasAppliedMask() {
         val f = Fixture()
         assertFalse(f.state.interactive)

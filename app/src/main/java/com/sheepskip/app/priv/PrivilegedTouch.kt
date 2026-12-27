@@ -32,13 +32,16 @@ internal object PrivilegedTouch {
         initialized = true
         scope.launch {
             AutomationConnection.enableHiddenApiAccess()
-            BinderPrivilege.serverState.collect { server -> refresh(server) }
+            BinderPrivilege.serverState.collect { server ->
+                refresh(server)
+                PrivilegeService.rootServerChanged(context.applicationContext, server)
+            }
         }
     }
 
     @Synchronized private fun refresh(server: PrivilegeServerInfo?) {
         ready = null
-        if (server != null && enabled) runCatching {
+        if (server != null && enabled && app?.let { PrivilegeService.setupTicket(it) } != null) runCatching {
             if (BinderPrivilege.checkServerPermission("android.permission.INJECT_EVENTS") == PackageManager.PERMISSION_GRANTED) {
                 val input = PrivilegeInput(PrivilegedSystemServices.require(Context.INPUT_SERVICE))
                 if (enabled && runCatching { BinderPrivilege.getServerInfo() }.getOrNull()?.lifecycleBinder === server.lifecycleBinder)
@@ -49,20 +52,26 @@ internal object PrivilegedTouch {
     }
 
     /** Lifecycle/channel event only. No input, permission popup, polling or root discovery. */
-    fun prepare(context: Context, channel: Privilege.Channel) {
+    fun prepare(context: Context, channel: Privilege.Channel, expectedTicket: Long? = null) {
         if (Build.VERSION.SDK_INT < 26 || channel == Privilege.Channel.NONE) return
         initialize(context)
-        enabled = true
-        val ticket = generation
+        val privilegeTicket = expectedTicket ?: PrivilegeService.setupTicket(context) ?: return
+        val ticket = synchronized(this) {
+            if (!PrivilegeService.isCurrent(privilegeTicket)) return
+            enabled = true
+            generation
+        }
         scope.launch {
             startLock.withLock {
-                if (!enabled || ticket != generation || available) return@withLock
+                if (!enabled || ticket != generation || !PrivilegeService.isCurrent(privilegeTicket) || available) return@withLock
                 runCatching {
                     AutomationConnection.enableHiddenApiAccess()
                     BinderPrivilege.connectReadyServer()
                     if (runCatching { BinderPrivilege.getServerInfo() }.getOrNull() == null) {
+                        // Only the explicit Root start requests su; background input never does.
+                        if (channel == Privilege.Channel.ROOT) return@withLock
                         repeat(2) {
-                            if (!enabled || ticket != generation) return@withLock
+                            if (!enabled || ticket != generation || !PrivilegeService.isCurrent(privilegeTicket)) return@withLock
                             val result = Privilege.exec(context, channel, BinderPrivilege.nativeStarterCommand, 15_000L)
                             RunLog.event("privileged_input.start", "attempt" to it + 1,
                                 "commandOk" to result.ok, "exitCode" to result.exitCode)
@@ -71,7 +80,7 @@ internal object PrivilegedTouch {
                             val server = withTimeoutOrNull(8_000L) {
                                 BinderPrivilege.serverState.first { it?.lifecycleBinder?.isBinderAlive == true }
                             }
-                            if (!enabled || ticket != generation) return@withLock
+                            if (!enabled || ticket != generation || !PrivilegeService.isCurrent(privilegeTicket)) return@withLock
                             refresh(server)
                             if (available) return@withLock
                         }

@@ -46,7 +46,7 @@ object PrivilegedGuardMain {
         }
         val user = uid / 100000
         fun repair() {
-            // While the owner lives it arbitrates user/volume-key intent and all writes.
+            // While the owner lives it arbitrates user intent and all writes.
             if (!desired.get() || ownerConnected.get()) return
             // Never bypass the owner's persistent budget or its newer mode/stop intent.
             if (!allowRestart()) return

@@ -1,5 +1,6 @@
 package com.sheepskip.app.engine
 
+import kotlinx.coroutines.async
 import li.gkd.app.matching.input.ForegroundIdentity
 import li.gkd.app.matching.input.MatchEventKey
 import li.gkd.app.matching.input.MatchEventKind
@@ -11,6 +12,231 @@ import org.junit.Test
 /** Tests the admission object used by GkdExecutionHost, not a second simulated state machine. */
 class GkdExecutionInputTest {
     private val policy = MatchTimingPolicy()
+
+    @Test fun windowObservationKeepsQueryOwnershipWhileClosingActionAdmission() {
+        var invalidations = 0
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Article"), { 10000L }) { invalidations++ }
+        input.windowState(10, "app", "app.Article", 100, policy)
+        val page = input.page
+        val state = input.latestState
+        val boundary = input.confirmationBoundary
+        val before = invalidations
+        val observation = input.beginWindowObservation()
+        assertTrue(input.windowObservationPending)
+        assertSame(page, input.page)
+        assertSame(state, input.latestState)
+        assertSame(boundary, input.confirmationBoundary)
+        assertEquals(before, invalidations)
+        assertTrue(input.finishWindowObservation(observation))
+        assertFalse(input.windowObservationPending)
+        assertSame(page, input.page)
+        assertSame(state, input.latestState)
+        assertEquals(before, invalidations)
+    }
+
+    @Test fun metadataProofRequiresUniqueActiveFocusedAppAndNoIntersectingHigherLayer() {
+        val target = GkdObservedWindow(10, true, true, true, 4, GlobalSplashPolicy.Box(300, 200, 900, 1100))
+        val background = GkdObservedWindow(20, true, false, false, 1, target.bounds)
+        fun safe(vararg windows: GkdObservedWindow) = GkdObservedWindow.preservesForeground(10, 20, windows.toList())
+        assertTrue(safe(target, background))
+        assertFalse("an unknown missing window is not evidence of removal", safe(target))
+        assertTrue("only explicit removal allows absence",
+            GkdObservedWindow.preservesForeground(10, 20, listOf(target), removedOnly = true))
+        assertTrue(safe(target, background.copy(layer = 5, bounds = GlobalSplashPolicy.Box(0, 0, 200, 100))))
+        assertFalse("a missing primary-display changed window must not be inferred from another display",
+            safe(target, background.copy(active = true, focused = true, primaryDisplay = false)))
+        assertFalse(safe())
+        assertFalse(safe(target.copy(application = false)))
+        assertFalse(safe(target.copy(active = false)))
+        assertFalse(safe(target.copy(focused = false)))
+        assertFalse(safe(target, background.copy(active = true)))
+        assertFalse(safe(target, background.copy(focused = true)))
+        assertFalse(safe(target, background.copy(layer = 5)))
+        assertFalse("equal layers do not prove harmless ordering", safe(target, background.copy(layer = 4)))
+        assertFalse(safe(target, background.copy(layer = 5, bounds = GlobalSplashPolicy.Box(0, 0, 0, 0))))
+        assertFalse(safe(target, target))
+        assertFalse(safe(target, background.copy(id = -1)))
+        assertFalse(GkdObservedWindow.preservesForeground(10, 10, listOf(target)))
+        assertFalse(GkdObservedWindow.preservesForeground(10, -1, listOf(target)))
+    }
+
+    @Test fun windowEvidenceUsesActualGeometryNotFixedDimensionsOrPackageNames() {
+        for ((width, height) in listOf(320 to 480, 480 to 320, 1200 to 2400, 2800 to 1800)) {
+            val box = GlobalSplashPolicy.Box(173, 229, 173 + width, 229 + height)
+            val target = GkdObservedWindow(10, true, true, true, 2, box)
+            val background = GkdObservedWindow(20, true, false, false, 1, box)
+            assertTrue(GkdObservedWindow.preservesForeground(10, 20, listOf(target, background)))
+            val overlay = GkdObservedWindow(20, false, false, false, 3, box)
+            assertFalse("unfocused overlays still need confirmation",
+                GkdObservedWindow.preservesForeground(10, 20, listOf(target, overlay)))
+        }
+    }
+
+    @Test fun inFlightRootCannotReplaceWindowOrReleaseObservationGate() {
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Article"), { 10000L }) {}
+        input.windowState(10, "app", "app.Article", 100, policy)
+        val oldPage = input.page
+        val observation = input.beginWindowObservation()
+        assertFalse("a pre-signal root must not establish a new same-app window",
+            input.acceptRoot(oldPage, 11, "app", policy))
+        assertSame(oldPage, input.page)
+        assertTrue(input.windowObservationPending)
+        assertTrue(input.isCurrentWindow(10, "app"))
+        assertFalse(input.isCurrentWindow(11, "app"))
+        assertFalse("even a same-window root is not proof that the observation finished",
+            input.acceptRoot(oldPage, 10, "app", policy))
+        assertTrue(input.windowObservationPending)
+        assertTrue(input.finishWindowObservation(observation))
+        assertTrue(input.acceptRoot(oldPage, 10, "app", policy))
+    }
+
+    @Test fun blockedSystemRootCannotReplaceWindowDuringObservation() {
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Article"), { 10000L }) {}
+        input.windowState(10, "app", "app.Article", 100, policy)
+        input.windowState(20, "com.android.systemui", null, 200, policy)
+        input.windowState(10, "app", "app.Article", 300, policy)
+        val page = input.page
+        val observation = input.beginWindowObservation()
+        assertFalse(input.acceptBlockedSystemUi(page, 20, policy))
+        assertSame(page, input.page)
+        assertTrue(input.isCurrentWindow(10, "app"))
+        assertTrue(input.windowObservationPending)
+        assertTrue(input.finishWindowObservation(observation))
+    }
+
+    @Test fun preObservationRootStaysStaleAfterHarmlessProofWithoutCancellingTheQueryPage() {
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Article"), { 10000L }) {}
+        input.windowState(10, "app", "app.Article", 100, policy)
+        input.windowState(20, "com.android.systemui", null, 200, policy)
+        input.windowState(10, "app", "app.Article", 300, policy)
+        val page = input.page
+        val preSignalEvidence = input.rootEvidence
+        val observation = input.beginWindowObservation()
+        assertFalse(input.isRootEvidenceCurrent(page, preSignalEvidence))
+        assertTrue(input.finishWindowObservation(observation))
+        assertSame("harmless proof preserves the running query", page, input.page)
+        assertFalse(input.isRootEvidenceCurrent(page, preSignalEvidence))
+        assertFalse(input.acceptRoot(page, 11, "app", policy, expectedEvidence = preSignalEvidence))
+        assertFalse(input.acceptBlockedSystemUi(page, 20, policy, expectedEvidence = preSignalEvidence))
+        assertTrue(input.isCurrentWindow(10, "app"))
+        assertTrue(input.isRootEvidenceCurrent(page, input.rootEvidence))
+        assertTrue(input.acceptRoot(page, 10, "app", policy, expectedEvidence = input.rootEvidence))
+    }
+
+    @Test fun rejectedObservationReplaysFirstWindowStateBeforeTheNextSignalWithoutGuessingActivity() {
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Article"), { 10000L }) {}
+        input.windowState(10, "app", "app.Article", 100, policy)
+        val oldPage = input.page
+        val first = GkdWindowSignal(20, "launcher", null, 200, state = true)
+        val observation = input.beginWindowObservation(first)
+        assertTrue(input.rejectWindowObservation(policy))
+        assertFalse(input.windowObservationPending)
+        assertNotSame(oldPage, input.page)
+        assertTrue(input.isCurrentWindow(20, "launcher"))
+        assertEquals("launcher", input.knownWindowApp(20))
+        assertNull("do not invent a launcher Activity", input.snapshotActivity("launcher", 20))
+        assertTrue(input.isStale(199))
+        assertFalse(input.finishWindowObservation(observation))
+        input.windowState(10, "app", "app.Article", 300, policy)
+        assertTrue(input.acceptRoot(input.page, 10, "app", policy))
+        assertFalse("null Activity retains the existing native reentry boundary", input.takeAppReentry())
+    }
+
+    @Test fun missingChangedWindowIsOnlyAllowedForExplicitRemoval() {
+        val target = GkdObservedWindow(10, true, true, true, 4, GlobalSplashPolicy.Box(0, 0, 900, 1200))
+        for (signal in listOf(
+            GkdWindowSignal(20, "other", null, 200, state = true),
+            GkdWindowSignal(20, null, null, 200, state = false),
+            GkdWindowSignal(20, null, null, 200, state = false, removedOnly = true))) {
+            assertEquals(signal.toString(), signal.removedOnly,
+                GkdObservedWindow.preservesForeground(10, signal.windowId, listOf(target), signal.removedOnly))
+        }
+    }
+
+    @Test fun lateWindowProofCannotReleaseANewerObservationOrPausedPage() {
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Home"), { 10000L }) {}
+        input.windowState(10, "app", "app.Home", 100, policy)
+        val oldPage = input.page
+        val old = input.beginWindowObservation()
+        input.windowEvidenceChanged()
+        assertNotSame(oldPage, input.page)
+        val fresh = input.beginWindowObservation()
+        assertFalse(input.finishWindowObservation(old))
+        assertTrue(input.windowObservationPending)
+        assertTrue(input.isWindowObservationCurrent(fresh))
+        input.pause(retainWindows = true)
+        assertFalse(input.finishWindowObservation(fresh))
+        assertFalse(input.windowObservationPending)
+    }
+
+    @Test fun realActivityTransitionDuringWindowObservationStillInvalidatesOldActionsAndPreservesReentry() {
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Article"), { 10000L }) {}
+        input.windowState(10, "app", "app.Article", 100, policy)
+        val page = input.page
+        val observation = input.beginWindowObservation()
+        input.windowState(20, "launcher", "launcher.Home", 200, policy)
+        input.windowState(10, "app", "app.Article", 300, policy)
+        assertNotSame(page, input.page)
+        assertFalse(input.finishWindowObservation(observation))
+        assertFalse(input.acceptSource(page, observation.state, 100, 10, "app", policy))
+        assertTrue(input.acceptSource(input.page, input.latestState, 300, 10, "app", policy))
+        assertTrue(input.takeAppReentry())
+        assertFalse(input.takeAppReentry())
+    }
+
+    @Test fun unresolvedWindowEvidenceCannotDispatchUntilTheOriginalPageIsReconfirmed() = kotlinx.coroutines.runBlocking {
+        val input = GkdExecutionInput(ForegroundIdentity("app", "app.Article"), { 10000L }) {}
+        input.windowState(10, "app", "app.Article", 100, policy)
+        val page = input.page
+        val ticket = input.beginWindowObservation()
+        val finished = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var actions = 0
+        val pending = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            finished.await()
+            if (input.page === page && !input.windowObservationPending) actions++
+        }
+        assertEquals(0, actions)
+        input.finishWindowObservation(ticket)
+        finished.complete(Unit)
+        pending.await()
+        assertEquals(1, actions)
+        val second = input.beginWindowObservation()
+        input.windowEvidenceChanged()
+        assertFalse(input.finishWindowObservation(second))
+        assertNotSame(page, input.page)
+    }
+
+    @Test fun productionWindowObservationIsBoundedMetadataOnlyAndAllActionGuardsCheckIt() {
+        val host = java.io.File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
+        val observation = host.substringAfter("private fun observeWindowSignal(").substringBefore("/** Called on the engine reception")
+        assertTrue(observation.contains("windowObservationJob?.isCompleted == false"))
+        assertTrue(observation.contains("signal.state && signal.activity != null"))
+        assertTrue(observation.contains("reader.read(coordinator.policy.value.rootWaitMillis, name = \"WindowEvidence\""))
+        assertTrue(observation.contains("before == after"))
+        assertTrue(observation.contains("input.beginWindowObservation(signal)"))
+        assertTrue(observation.contains("input.rejectWindowObservation(coordinator.policy.value)"))
+        val notAllowed = observation.substringAfter("if (closed || !allowed()) {").substringBefore("if (harmless)")
+        assertTrue(notAllowed.contains("rejectWindowObservation"))
+        assertFalse(notAllowed.contains("requestRoot("))
+        assertFalse(notAllowed.contains("confirmForeground("))
+        val events = host.substringAfter("fun event(event:").substringBefore("private val operationSlot")
+        assertTrue(events.contains("event.windowChanges == AccessibilityEvent.WINDOWS_CHANGE_REMOVED"))
+        val rootRead = host.substringAfter("private fun requestRoot(").substringBefore("private fun queryRootNode(")
+        assertTrue(rootRead.contains("rootRequestEvidence === rootEvidence"))
+        assertTrue(rootRead.contains("expectedEvidence = rootEvidence"))
+        val query = host.substringAfter("private suspend fun query(").substringBefore("override suspend fun perform(")
+        assertTrue(query.contains("input.isRootEvidenceCurrent(start.page, rootEvidence)"))
+        assertFalse(observation.contains("while ("))
+        val metadata = host.substringAfter("private fun readWindowMetadata()").substringBefore("private fun observeWindowSignal(")
+        assertFalse(metadata.contains(".root"))
+        assertFalse(metadata.contains("getChild"))
+        assertTrue(metadata.contains("windows.forEach { it.recycle() }"))
+        val perform = host.substringAfter("override suspend fun perform(").substringBefore("// Article follow-up")
+        assertTrue(perform.indexOf("observation?.join()") < perform.indexOf("val current = synchronized(lock)"))
+        assertTrue(perform.contains("!input.windowObservationPending"))
+        val guard = host.substringAfter("return withContext(GkdActionGuard {").substringBefore("} + actionContext")
+        assertTrue(guard.contains("!input.windowObservationPending"))
+    }
 
     @Test fun recordingAcceptsOnlySingleClickEventsInOrder() {
         // Touch start / scroll / end, click, window, long press, selection, click,

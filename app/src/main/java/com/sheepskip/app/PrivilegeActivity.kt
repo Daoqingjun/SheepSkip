@@ -21,7 +21,12 @@ class PrivilegeActivity : ComponentActivity() {
         applyWindowBackground(settings)
         setContent {
             SheepSkipTheme(themeMode = settings.themeMode) {
-                PrivilegePage(onBack = { finish() })
+                PrivilegePage(
+                    onBack = { finish() },
+                    manualPairing = intent.getBooleanExtra(
+                        com.sheepskip.app.priv.AdbPairService.EXTRA_MANUAL_PAIRING, false
+                    )
+                )
             }
         }
     }

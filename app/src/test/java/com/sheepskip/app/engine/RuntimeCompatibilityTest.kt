@@ -84,6 +84,22 @@ class RuntimeCompatibilityTest {
         assertFalse(page("$pkg.ui.widget.MMEditText"))
     }
 
+    @Test fun automationAndAccessibilityShareUndeclaredMiniProgramPageClassification() {
+        val pkg = "com.tencent.mm"
+        for (name in listOf("AppBrandPluginUI", "AppBrandUI", "AppBrandUI1")) {
+            val cls = "$pkg.plugin.appbrand.ui.$name"
+            assertTrue(com.sheepskip.app.WindowPageClass.isPage(pkg,cls,declared=false))
+        }
+        assertFalse(com.sheepskip.app.WindowPageClass.isPage(pkg,"$pkg.ui.widget.dialog.f4",declared=false))
+        assertFalse(com.sheepskip.app.WindowPageClass.isPage(pkg,"android.widget.TextView",declared=false))
+        val automation = java.io.File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+            .substringAfter("private fun isActivity(").substringBefore("fun prepare()")
+        assertTrue(automation.contains("WindowPageClass.isPage(pkg, cls, declared)"))
+        val service = java.io.File("src/main/java/com/sheepskip/app/SkipService.kt").readText()
+            .substringAfter("private fun verifiedActivity(").substringBefore("private fun isDeclaredActivity(")
+        assertTrue(service.contains("WindowPageClass.isPage(pkg, cls,"))
+    }
+
     @Test fun sharedReferencesUseTheActualStateOfTheScopedTarget() {
         val rules = GkdNativeLoader.load(raw).byApp.getValue("test.app")
         val (first, alternative, next, other) = rules

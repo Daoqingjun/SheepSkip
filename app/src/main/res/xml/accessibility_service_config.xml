@@ -5,14 +5,13 @@
     typeViewScrolled / typeViewLongClicked 已经去掉:
       它们唯一的用途是标记「用户正在操作手机」, 而滑动是信息流里频率最高的事件 ——
       用户滑一屏能产生几十条, 每条都要跨进程投递到我们这里, 只为记一个时间戳。
-      TYPE_TOUCH_INTERACTION_START 覆盖同样的意图, 而且一次触摸只有一条。
+      旧执行链曾用 TYPE_TOUCH_INTERACTION_START 标记操作；当前原生匹配不依赖该信号。
 
-    typeWindowContentChanged 也已经去掉, 改由服务在「开屏窗口内」动态加上:
-      内容变化事件在信息流里是最密集的一类 (每秒十几到几十条)。开屏广告需要它
-      (很多广告是延时渲染出来的), 但用户正常刷应用时它完全是噪声 ——
-      实测它就是后台耗电的主要来源之一。SkipService.updateEventMask() 会按时段开关。
+    原生规则保留 typeWindowContentChanged：同页延迟广告、信息流与多步菜单依赖它。
+      仅按当前规则需求在入口过滤，不按文章停留时间或应用类别猜测退订。
 
-    typeViewClicked 保留: 自动学习的唯一入口, 频率等于用户点击次数, 很低。
+    点击仅在连续录制或日志记录需要时由服务追加；原生模式不常订触摸。
+      XML 与运行时基础掩码一致，重绑后仍由服务按息屏/支付/手动需求对账。
 -->
 <!--
     canPerformGestures 是坐标点击 (dispatchGesture) 的前提。
@@ -50,13 +49,12 @@
     真要改，必须先解决「自己界面的节点树」问题，否则别动这一行。
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged|typeViewClicked|typeTouchInteractionStart"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged|typeWindowContentChanged"
     android:accessibilityFeedbackType="feedbackAllMask"
     android:accessibilityFlags="flagDefault|flagIncludeNotImportantViews|flagReportViewIds|flagRetrieveInteractiveWindows"
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
     android:canPerformGestures="true"
-    android:canRequestFilterKeyEvents="true"
     android:isAccessibilityTool="true"
     android:description="@string/accessibility_desc"
     android:notificationTimeout="0"

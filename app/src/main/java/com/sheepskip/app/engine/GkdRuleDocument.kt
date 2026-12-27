@@ -278,8 +278,19 @@ internal object GkdRuleDocument {
         val swipeDuration: String? = null,
         val resetMatch: String? = null,
         val learnedTap: LearnedTap? = null,
-        val contextMatches: String? = null
-    )
+        val contextMatches: String? = null,
+        // UI-only consent, deliberately not written to the native rule document.
+        val scopeAcknowledged: Boolean = false
+    ) {
+        fun needsScopeConfirmation(): Boolean = activityIds.orEmpty().lines().all { it.isBlank() } &&
+            (matchTime?.trim()?.toLongOrNull() ?: 0L) <= 0L
+
+        fun requireScopeAcknowledged() {
+            require(!needsScopeConfirmation() || scopeAcknowledged) {
+                "请限定页面或匹配窗口，或确认允许全应用范围匹配；未命中不会自动永久休眠"
+            }
+        }
+    }
 
     fun manualSelector(text: String, vid: String, desc: String, name: String): String {
         fun esc(value: String) = value.trim().replace("\\", "\\\\").replace("\"", "\\\"")
@@ -292,7 +303,8 @@ internal object GkdRuleDocument {
     }
 
     /** 快捷弹窗只生成本应用的一条原生规则；target 是弹窗文案/控件 ID，back=true 时命中后执行系统返回。 */
-    fun quickPopupRule(pkg: String, appName: String, title: String, target: String, at: Long, back: Boolean = false): Rule {
+    fun quickPopupRule(pkg: String, appName: String, title: String, target: String, at: Long, back: Boolean = false,
+        activityIds: List<String> = emptyList()): Rule {
         require(pkg.isNotBlank() && at > 0) { "应用信息无效，请重新打开页面" }
         val input = target.trim()
         require(input.isNotEmpty() && !input.contains('\n') && !input.contains('\r')) { "请输入单行弹窗文案或控件选择器" }
@@ -306,6 +318,7 @@ internal object GkdRuleDocument {
             id = "user:$pkg:$at", source = RuleSource.USER, category = RuleCategory.POPUP,
             pkg = pkg, matchSelector = selector, skipType = SkipType.FULL_AD.key,
             groupName = "全屏广告-快捷弹窗-$at", appName = appName, note = note,
+            activityIds = activityIds.map { it.trim() }.filter { it.isNotEmpty() }.takeIf { it.isNotEmpty() },
             actionKind = if (back) ActionKind.BACK else ActionKind.CLICK,
             actionMax = 1, actionCdS = 1, resetMatch = "match", createdAt = at
         )))).models.single()
@@ -412,7 +425,7 @@ internal object GkdRuleDocument {
         val before = customEdit(current)
         if (current.learnedRegion) {
             require(edit.targets == before.targets && (edit.activityIds ?: before.activityIds) == before.activityIds &&
-                !before.activityIds.isNullOrBlank() && current.contextSelectors.isNotEmpty()) {
+                current.contextSelectors.isNotEmpty()) {
                 "快照的页面、标识和目标不能分开修改，请重新选点"
             }
         }

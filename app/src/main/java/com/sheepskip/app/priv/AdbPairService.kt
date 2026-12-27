@@ -28,6 +28,7 @@ class AdbPairService : Service() {
         const val EXTRA_TEXT = "text"
         const val EXTRA_HOST = "host"
         const val EXTRA_PORT = "port"
+        const val EXTRA_MANUAL_PAIRING = "manual_pairing"
         const val CHANNEL_ID = "sheepskip_adb_pair"
         private const val NOTIF_ID = 0xAD8
         private const val RESULT_NOTIF_ID = 0xAD9
@@ -35,13 +36,14 @@ class AdbPairService : Service() {
         private const val REQ_CODE = 0xA0B1
         private const val REQ_STOP = 0xA0B2
         private const val REQ_OPEN = 0xA0B3
+        private const val REQ_MANUAL = 0xA0B4
         private const val SEARCH_TIMEOUT_MS = 5 * 60 * 1000L
         private val pairingInFlight = AtomicBoolean(false)
         @Volatile var running = false
             private set
 
         fun start(ctx: Context) {
-            if (!AdbDiscovery.hasLocalNetworkPermission(ctx)) return
+            if (Build.VERSION.SDK_INT < 30 || !AdbDiscovery.hasLocalNetworkPermission(ctx)) return
             val i = Intent(ctx, AdbPairService::class.java).setAction(ACTION_START)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
             else ctx.startService(i)
@@ -52,10 +54,12 @@ class AdbPairService : Service() {
         }
 
         fun submit(ctx: Context, code: String) {
-            ctx.startService(
-                Intent(ctx, AdbPairService::class.java)
-                    .setAction(ACTION_SUBMIT).putExtra(EXTRA_TEXT, code)
-            )
+            if (Build.VERSION.SDK_INT < 30 || !AdbDiscovery.hasLocalNetworkPermission(ctx)) return
+            val intent = Intent(ctx, AdbPairService::class.java)
+                .setAction(ACTION_SUBMIT).putExtra(EXTRA_TEXT, code)
+                .putExtra(EXTRA_MANUAL_PAIRING, true)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(intent)
+            else ctx.startService(intent)
         }
     }
 
@@ -85,32 +89,19 @@ class AdbPairService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> if (!active) {
-                active = true
-                running = true
-                session++
-                status = "正在搜索配对服务，请打开系统的「使用配对码配对设备」页面"
-                getSystemService(NotificationManager::class.java)?.cancel(RESULT_NOTIF_ID)
-                startForeground(NOTIF_ID, buildNotification())
-                if (!AdbDiscovery.hasLocalNetworkPermission(this)) {
-                    status = AdbDiscovery.LOCAL_NETWORK_REQUIRED
-                    broadcast("需要本地网络权限", false, status, null, 0)
-                    finish(keepResult = true)
-                    return START_NOT_STICKY
-                }
-                main.postDelayed(timeout, SEARCH_TIMEOUT_MS)
-                startSearch()
-            }
+            ACTION_START -> if (!active) startSession()
             ACTION_STOP -> {
                 if (PrivilegeService.adbStarting) PrivilegeService.stopAdb()
                 finish(keepResult = false)
             }
             ACTION_SUBMIT -> {
+                if (!active && intent.getBooleanExtra(EXTRA_MANUAL_PAIRING, false)) startSession()
                 if (active) {
                     val code = intent.getStringExtra(EXTRA_TEXT).orEmpty()
                         .ifEmpty { readRemoteInput(intent) }
                     doPair(code)
                 } else {
+                    // 旧通知在停止后迟到的直接回复不能重启已取消的会话。
                     stopSelf()
                 }
             }
@@ -136,6 +127,23 @@ class AdbPairService : Service() {
         })
     }
 
+    private fun startSession() {
+        active = true
+        running = true
+        session++
+        status = "请打开系统配对码窗口；未自动发现时可输入「配对端口 配对码」"
+        getSystemService(NotificationManager::class.java)?.cancel(RESULT_NOTIF_ID)
+        startForeground(NOTIF_ID, buildNotification())
+        if (!AdbDiscovery.hasLocalNetworkPermission(this)) {
+            status = AdbDiscovery.LOCAL_NETWORK_REQUIRED
+            broadcast("需要本地网络权限", false, status, null, 0)
+            finish(keepResult = true)
+            return
+        }
+        main.postDelayed(timeout, SEARCH_TIMEOUT_MS)
+        startSearch()
+    }
+
     private fun startSearch() {
         discovery = AdbDiscovery(this, onError = { error ->
             if (active && !pairing) {
@@ -152,7 +160,7 @@ class AdbPairService : Service() {
                 target = list.firstOrNull { it.type == AdbDiscovery.TYPE_PAIRING }
                 if (target != previous && !pairing) {
                     val p = target
-                    status = if (p == null) "配对服务已消失，请重新打开系统的配对码页面"
+                    status = if (p == null) "未发现配对服务，可输入「配对端口 配对码」手动配对；请保持系统配对码窗口打开"
                     else "已找到本机配对服务：${p.host}:${p.port}"
                     notifyChanged()
                     broadcast(if (p == null) "配对服务已消失" else "找到配对服务",
@@ -164,7 +172,7 @@ class AdbPairService : Service() {
         broadcast("正在搜索配对服务", true, status, null, 0)
     }
 
-    private fun doPair(code: String) {
+    private fun doPair(input: String) {
         if (pairing) return
         if (!AdbDiscovery.hasLocalNetworkPermission(this)) {
             status = AdbDiscovery.LOCAL_NETWORK_REQUIRED
@@ -172,19 +180,17 @@ class AdbPairService : Service() {
             finish(keepResult = true)
             return
         }
-        if (code.length != 6 || code.any { it !in '0'..'9' }) {
-            status = "请输入六位数字配对码"
-            broadcast("配对码无效", false, status, null, 0)
+        val request = AdbPairInput.parse(input, target?.port)
+        if (request == null) {
+            status = "请输入六位配对码；未自动发现时输入「配对端口 配对码」，如 37123 012345"
+            broadcast("请检查配对输入", false, status, null, 0)
             notifyChanged()
             return
         }
-        val t = target
-        if (t == null) {
-            status = "还没找到本机配对服务，请保持系统配对码页面打开"
-            broadcast("还没找到配对服务", false, status, null, 0)
-            notifyChanged()
-            return
-        }
+        val code = request.code
+        // 手动端口只连接本机回环，不接受其它设备的地址。
+        val t = target?.takeUnless { request.manualPort }
+            ?: AdbDiscovery.Found(AdbDiscovery.TYPE_PAIRING, "127.0.0.1", request.port)
         if (!pairingInFlight.compareAndSet(false, true)) {
             status = "上一次配对正在结束，请稍后重新提交"
             broadcast("配对进行中", false, status, null, 0)
@@ -310,7 +316,7 @@ class AdbPairService : Service() {
             builder.setDeleteIntent(stopPi).addAction(
                 android.R.drawable.ic_menu_close_clear_cancel, "停止", stopPi
             )
-            if (target != null && !pairing) {
+            if (!pairing) {
                 val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
                     PendingIntent.FLAG_MUTABLE else 0
                 val submitPi = PendingIntent.getService(
@@ -320,10 +326,18 @@ class AdbPairService : Service() {
                 )
                 builder.addAction(NotificationCompat.Action.Builder(
                     android.R.drawable.ic_menu_edit, "输入配对码", submitPi
-                ).addRemoteInput(RemoteInput.Builder(KEY_REMOTE_INPUT).setLabel("六位数字配对码").build())
+                ).addRemoteInput(RemoteInput.Builder(KEY_REMOTE_INPUT)
+                    .setLabel(if (target == null) "配对端口 配对码（空格分隔）" else "六位配对码，或 配对端口 配对码")
+                    .build())
                     .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
                     .setShowsUserInterface(false)
                     .build())
+                val manualPi = PendingIntent.getActivity(
+                    this, REQ_MANUAL, Intent(this, PrivilegeActivity::class.java)
+                        .putExtra(EXTRA_MANUAL_PAIRING, true),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                builder.addAction(android.R.drawable.ic_menu_edit, "手动配对", manualPi)
             }
         }
         return builder.build()
@@ -337,5 +351,25 @@ class AdbPairService : Service() {
         sendBroadcast(Intent(EVENT).setPackage(packageName)
             .putExtra(EXTRA_STATUS, title).putExtra(EXTRA_OK, ok)
             .putExtra(EXTRA_TEXT, text).putExtra(EXTRA_HOST, host ?: "").putExtra(EXTRA_PORT, port))
+    }
+}
+
+/** 通知回复和页面表单共用的输入边界，不读取或记录配对码。 */
+internal object AdbPairInput {
+    data class Request(val port: Int, val code: String, val manualPort: Boolean)
+
+    fun parse(input: String, discoveredPort: Int? = null): Request? {
+        val parts = input.trim().split(Regex("\\s+"))
+        val manual = parts.size == 2
+        if (parts.size !in 1..2) return null
+        val code = parts.last()
+        if (code.length != 6 || code.any { it !in '0'..'9' }) return null
+        val port = if (manual) {
+            val text = parts.first()
+            if (text.length !in 1..5 || text.any { it !in '0'..'9' }) return null
+            text.toIntOrNull()
+        } else discoveredPort
+        if (port == null || port !in 1..65535) return null
+        return Request(port, code, manual)
     }
 }

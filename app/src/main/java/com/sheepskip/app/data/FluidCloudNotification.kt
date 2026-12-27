@@ -235,7 +235,7 @@ object FluidCloudNotification {
         if (!usesBanner() && !system.isXiaomiSystem && !vivoRom && Build.VERSION.SDK_INT >= 36 && supportsLiveUpdate) {
             runCatching {
                 val builder = Notification.Builder(context, CHANNEL)
-                    .setSmallIcon(R.drawable.ic_sheep)
+                    .setSmallIcon(R.drawable.ic_sheep_notification)
                     .setContentTitle(text)
                     .setContentText(body)
                     // 岛/卡片本体不跳转，只有明确点击「查看」才打开应用。
@@ -267,7 +267,7 @@ object FluidCloudNotification {
             }.onFailure { RunLog.w("FLUID-CLOUD Live Update fallback: ${it.javaClass.simpleName}") }
         }
         return NotificationCompat.Builder(context, channel(system))
-            .setSmallIcon(R.drawable.ic_sheep)
+            .setSmallIcon(R.drawable.ic_sheep_notification)
             .setContentTitle(text)
             .setContentText(body)
             .addAction(0, "查看", intent)

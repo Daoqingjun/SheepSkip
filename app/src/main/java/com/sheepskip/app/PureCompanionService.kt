@@ -115,6 +115,9 @@ internal object PureCompanionController {
                     instance?.disableSelf()
                 }
             }
+            // Keep the system entry visible, including upgrades with a persisted disabled override.
+            // Component visibility does not authorize or start the accessibility service.
+            val componentVisible = A11yRestore.setInternalComponentState(context, A11yRestorePolicy.COMPANION_SERVICE, true)
             if (!SkipService.canWriteSecure(context)) {
                 if (enabled) RunLog.w("COMPANION missing WRITE_SECURE_SETTINGS; not enabled")
                 return@synchronized
@@ -122,9 +125,7 @@ internal object PureCompanionController {
             runCatching {
                 val cr = context.contentResolver
                 val component = ComponentName(context.packageName, A11yRestorePolicy.COMPANION_SERVICE)
-                // 伴生组件默认在清单里禁用（避免系统无障碍列表出现多余入口）；
-                // 写入系统名单前先启用，移出名单后再隐藏。
-                if (enabled && (!A11yRestore.setInternalComponentState(context, A11yRestorePolicy.COMPANION_SERVICE, true) ||
+                if (enabled && (!componentVisible ||
                     !A11yRestore.awaitServiceRegistration(context, A11yRestorePolicy.COMPANION_SERVICE))) {
                     RunLog.w("COMPANION component enable or registration failed")
                     return@synchronized
@@ -146,7 +147,6 @@ internal object PureCompanionController {
                     check(listed == enabled)
                     KeepAliveDiagnostics.record(context, "companion_request", result = if (enabled) "enable" else "disable")
                 }
-                if (!enabled) A11yRestore.setInternalComponentState(context, A11yRestorePolicy.COMPANION_SERVICE, false)
             }.onFailure { RunLog.w("COMPANION settings failed: ${it.javaClass.simpleName}") }
         }
     }

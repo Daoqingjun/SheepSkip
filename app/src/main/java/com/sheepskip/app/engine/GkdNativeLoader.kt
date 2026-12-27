@@ -226,7 +226,15 @@ object GkdNativeLoader {
             disableIfAppGroupMatch = (group as? RawSubscription.RawGlobalGroup)?.disableIfAppGroupMatch.orEmpty(),
             legacyDisableId = legacyDisableId,
             nativeAlternativesId = alternativesId,
-            defaultEnabled = group.enable,
+            // 只收紧红果三个已知上滑组的宿主默认；不改订阅原文或辅助/本机规则。
+            // 旧类别自动开启不能再带开它们，用户组级覆盖仍由 Settings 优先处理。
+            defaultEnabled = if (nativeSourceKey == null && (
+                subscriptionId == 667L && group.key == 1 && (
+                    pkg == "com.phoenix.read" && group.name == "功能类-[上滑]继续看短剧" ||
+                    pkg == "com.kylin.read" && group.name == "功能类-[上滑]继续观看剧集") ||
+                subscriptionId == GkdRuleDocument.BUILTIN_ID && pkg == "com.kylin.read" &&
+                    group.key == 202611141 && group.name == "功能类-广告页自动上滑"
+                )) false else group.enable,
             nativeSubscriptionId = subscriptionId, nativeScopeId = loadScope,
             nativeSourceKey = nativeSourceKey,
             nativeGroupIndex = groupIndex, nativeRuleIndex = rawIndex,

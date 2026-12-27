@@ -11,6 +11,20 @@ import li.gkd.app.rule.RuleSummary
 import li.gkd.app.subscription.RawSubscription
 import li.gkd.db.SubsItem
 
+/** Content without matching demand may still carry unresolved foreground evidence. */
+internal enum class GkdContentAdmission {
+    IGNORE, CONFIRM, MATCH;
+
+    companion object {
+        fun decide(demand: Boolean?, foregroundConfirmed: Boolean, snapshotDemand: Boolean? = null): GkdContentAdmission =
+            when (snapshotDemand ?: demand) {
+                true -> MATCH
+                false -> if (foregroundConfirmed) IGNORE else CONFIRM
+                null -> CONFIRM
+            }
+    }
+}
+
 /** One definition graph per configuration, not per foreground package. */
 internal class GkdExecutionCatalog(
     /**
@@ -99,7 +113,12 @@ internal class GkdExecutionCatalog(
         .flatMap { it.models }.mapTo(hashSetOf()) { it.pkg to it.id }
     private fun selected(pkg: String, rule: ResolvedRule): Boolean =
         modelsByRule[rule].orEmpty().let { models -> models.isNotEmpty() && models.all { model ->
-            !(model.nativeSubscriptionId == GkdRuleDocument.BUILTIN_ID && pkg to model.id in localIdentities) &&
+            // Pause the main Moments recovery Back without removing its text or prerequisite binding.
+            !(model.source == RuleSource.GKD && model.nativeSourceKey == null &&
+                model.nativeSubscriptionId == 667L && pkg == "com.tencent.mm" && model.pkg == pkg &&
+                model.groupKey == 0 && model.groupName == "分段广告-朋友圈广告" &&
+                model.key == 100 && rule.parameters.action == "back") &&
+                !(model.nativeSubscriptionId == GkdRuleDocument.BUILTIN_ID && pkg to model.id in localIdentities) &&
                 enabled(pkg, model)
         } }
 
@@ -166,7 +185,10 @@ internal class GkdExecutionCatalog(
             val scopedGroup = if (defaultApps.isEmpty()) effectiveGroup else effectiveGroup.copy(
                 apps = effectiveGroup.apps.orEmpty() + defaultApps.map {
                     RawSubscription.RawGlobalApp(it, null, null, null, null, null) })
-            val group = ResolvedGlobalGroup(scopedGroup, entry.subscription, SubsItem(entry.subscription.id), config)
+            // 宿主默认与 manualApps 分离：只解除已知同名组让位，仍由原生核对逐包/页面/版本限制。
+            val defaultSubscription = GlobalSplashPolicy.localDefaultSubscription(
+                entry.subscription, entry.group, entry.sourceKey)
+            val group = ResolvedGlobalGroup(scopedGroup, defaultSubscription, SubsItem(entry.subscription.id), config)
             val rules = scopedGroup.rules.mapIndexed { index, raw ->
                 GlobalRule(raw, group, installed, runtime).also { rule ->
                     identify(rule, entry.sourceKey, entry.subscription, "", entry.group, index)
@@ -187,6 +209,11 @@ internal class GkdExecutionCatalog(
             snapshot.ruleSummary.copy(
                 globalRules = snapshot.ruleSummary.globalRules.filter { isSupplement(it) == extra },
                 appIdToRules = mapOf(snapshot.topActivity.appId to snapshot.appRules.filter { isSupplement(it) == extra })))
+
+    /** Uses the execution graph, not a second rule list; runtime cooldown/preKeys are not switches. */
+    fun hasMatchDemand(pkg: String, activity: String? = null): Boolean =
+        definitions.appIdToRules[pkg].orEmpty().any { it.matchActivity(pkg, activity) } ||
+            definitions.globalRules.any { selected(pkg, it) && it.matchActivity(pkg, activity) }
 
     fun summary(pkg: String): RuleSummary {
         val all = definitions

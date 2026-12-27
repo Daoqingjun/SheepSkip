@@ -1,7 +1,13 @@
 package li.gkd.selector
 
+import li.gkd.selector.engine.LogicalSelectorExpression
 import li.gkd.selector.engine.SelectorExpression
 import li.gkd.selector.engine.SelectorProgram
+import li.gkd.selector.engine.UnitSelectorExpression
+import li.gkd.selector.property.CompareOperator
+import li.gkd.selector.property.ComparisonExpression
+import li.gkd.selector.property.ValueExpression
+import li.gkd.selector.property.collectOrFastQueryExpressions
 import li.gkd.selector.syntax.PositionRecorder
 import li.gkd.selector.syntax.SelectorParser
 import li.gkd.selector.syntax.SelectorPrinter
@@ -46,6 +52,49 @@ internal constructor(
 
     internal val fastQueries: List<FastQuery>
         get() = program.fastQueryList
+
+    /** Narrow, node-local candidates for positive-only exclusion checks, never absence proofs. */
+    @PublishedApi
+    internal val existenceTextQueries: List<FastQuery.Text>? by lazy {
+        val pending = ArrayDeque<SelectorExpression>()
+        pending.addLast(expression)
+        val result = linkedSetOf<FastQuery.Text>()
+        while (pending.isNotEmpty()) {
+            when (val branch = pending.removeLast()) {
+                is LogicalSelectorExpression -> {
+                    if (branch.operator != LogicalOperator.Or) return@lazy null
+                    // Preserve left-to-right term order; every branch must be node-local.
+                    pending.addLast(branch.right)
+                    pending.addLast(branch.left)
+                }
+                is UnitSelectorExpression -> {
+                    if (branch.relations.isNotEmpty() || branch.propertySelectors.size != 1) return@lazy null
+                    var queries: List<FastQuery.Text>? = null
+                    for (filter in branch.propertySelectors.single().filters) {
+                        if (
+                            filter is ComparisonExpression && filter.operator == CompareOperator.Equal &&
+                                (filter.left as? ValueExpression.Identifier)?.name == "visibleToUser" &&
+                                (filter.right as? ValueExpression.BooleanLiteral)?.value == true
+                        ) continue
+                        if (queries != null) return@lazy null
+                        val comparisons = filter.collectOrFastQueryExpressions() ?: return@lazy null
+                        queries = comparisons.map { comparison ->
+                            if (
+                                comparison.operator != CompareOperator.Equal ||
+                                    (comparison.left as? ValueExpression.Identifier)?.name != "text"
+                            ) return@lazy null
+                            val value = (comparison.right as? ValueExpression.StringLiteral)?.value
+                                ?.takeIf { it.isNotEmpty() } ?: return@lazy null
+                            FastQuery.Text(value, CompareOperator.Equal)
+                        }
+                    }
+                    result.addAll(queries ?: return@lazy null)
+                }
+                else -> return@lazy null
+            }
+        }
+        result.toList().takeIf { it.isNotEmpty() }
+    }
 
     /** Candidate filters extracted by the engine; an empty list means none are available. */
     public val fastQueryList: Array<FastQuery>

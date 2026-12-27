@@ -1,7 +1,7 @@
 package com.sheepskip.app.priv
 
 import android.content.Context
-import com.sheepskip.app.RootShell
+import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -16,6 +16,62 @@ import androidx.compose.runtime.setValue
  * 一次性管理命令仍通过现有 ADB / Shizuku / Root 通道执行。
  */
 object PrivilegeService {
+    private val intentLock = Any()
+    private val intentGeneration = java.util.concurrent.atomic.AtomicLong()
+    @Volatile private var app: Context? = null
+    private var stopped by mutableStateOf(false)
+    internal val stoppedByUser: Boolean get() = stopped
+    private val main by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    fun initialize(context: Context) = synchronized(intentLock) {
+        if (app == null) {
+            app = context.applicationContext
+            stopped = context.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE)
+                .getBoolean("service_stopped", false)
+        }
+    }
+
+    internal fun setupTicket(context: Context): Long? {
+        initialize(context)
+        return synchronized(intentLock) { if (stopped) null else intentGeneration.get() }
+    }
+
+    internal fun isCurrent(ticket: Long): Boolean = !stopped && intentGeneration.get() == ticket
+
+    /** Short intent lock only; never wait for Binder or a subprocess here. */
+    internal fun beginStart(context: Context): Long {
+        initialize(context)
+        return synchronized(intentLock) {
+            val ticket = intentGeneration.incrementAndGet()
+            stopped = false
+            app?.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE)?.edit()
+                ?.putBoolean("service_stopped", false)?.apply()
+            ticket
+        }
+    }
+
+    internal fun rootServerChanged(context: Context, server: priv.kit.core.PrivilegeServerInfo?) {
+        val ticket = setupTicket(context) ?: return
+        if (server?.uid == 0 && server.lifecycleBinder.isBinderAlive) {
+            Privilege.autoGrantWriteSecure(context, "root_server_connected")
+        } else main.post {
+            val live = priv.kit.core.Privilege.serverState.value
+            if (isCurrent(ticket) && source == "Root" &&
+                (live?.uid != 0 || !live.lifecycleBinder.isBinderAlive)) { running = false; source = null }
+        }
+    }
+
+    internal fun publishRoot(ticket: Long, server: priv.kit.core.PrivilegeServerInfo) {
+        main.post {
+            if (isCurrent(ticket) && server.lifecycleBinder.isBinderAlive &&
+                (source == null || source == "Root") && !adbStarting) {
+                val wasRunning = running && source == "Root"
+                running = true
+                source = "Root"
+                if (!wasRunning) log("已复用 Root 特权服务（uid=0）；权限配置分别回读")
+            }
+        }
+    }
 
     /** 是否已连上特权通道。 */
     var running by mutableStateOf(false)
@@ -30,6 +86,10 @@ object PrivilegeService {
     val logs: List<String> get() = _logs
 
     fun log(line: String) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            main.post { log(line) }
+            return
+        }
         _logs.add(0, line)
         while (_logs.size > 60) _logs.removeAt(_logs.size - 1)
     }
@@ -53,41 +113,49 @@ object PrivilegeService {
      * su 第一次调用可能弹授权框（Magisk / KernelSU），那一瞬间会阻塞，所以放到后台线程。
      */
     fun startRoot(context: Context, onDone: (Boolean) -> Unit) {
+        val app = context.applicationContext
+        initialize(app)
+        // A confirmed live Root connection is already authorized. Repeated starts must
+        // not reset state or clear a newer stop; only an explicit resume opens a new intent.
+        val existing = Privilege.liveRootServer()
+        val existingTicket = setupTicket(app)
+        if (existing != null && existingTicket != null) {
+            publishRoot(existingTicket, existing)
+            Privilege.autoGrantWriteSecure(app, "channel_connected", existingTicket)
+            main.post { onDone(isCurrent(existingTicket) && existing.lifecycleBinder.isBinderAlive) }
+            return
+        }
+        val ticket = beginStart(app)
         running = false
         source = null
         log("启动来源：Root")
         Thread {
-            val ok = try {
-                val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
-                val out = p.inputStream.bufferedReader().use { it.readText() }.trim()
-                p.waitFor()
-                val got = out.contains("uid=0")
-                log("su -c id → ${out.ifEmpty { "(无输出)" }}")
-                got
-            } catch (t: Throwable) {
-                log("su 调用失败：${t.message ?: t.javaClass.simpleName}")
-                false
+            val server = runCatching {
+                AutomationConnection.enableHiddenApiAccess()
+                Privilege.liveRootServer(connect = true) ?: run {
+                    check(isCurrent(ticket)) { "启动已取消" }
+                    val result = Privilege.exec(app, Privilege.Channel.ROOT,
+                        priv.kit.core.Privilege.nativeStarterCommand, 15_000L)
+                    check(isCurrent(ticket)) { "启动已取消" }
+                    // A failed output pipe can coexist with a live bootstrap; verify Binder.
+                    runCatching { priv.kit.core.Privilege.connectReadyServer() }
+                    kotlinx.coroutines.runBlocking {
+                        kotlinx.coroutines.withTimeout(8_000L) {
+                            priv.kit.core.Privilege.serverState.first {
+                                it?.uid == 0 && it.lifecycleBinder.isBinderAlive
+                            }!!
+                        }
+                    }.also { if (!result.ok) log("Root 启动命令返回异常，已核验存活 uid0 服务") }
+                }
+            }.onFailure { log("Root 启动未完成：${it.message ?: it.javaClass.simpleName}") }.getOrNull()
+            if (server != null && isCurrent(ticket)) {
+                app.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE).edit()
+                    .putBoolean("root_authorized", true).apply()
+                publishRoot(ticket, server)
+                Privilege.autoGrantWriteSecure(app, "channel_connected", ticket)
             }
-            if (ok) {
-                RootShell.rememberAuthorized()
-                running = true
-                source = "Root"
-                PrivilegedTouch.prepare(context.applicationContext, Privilege.Channel.ROOT)
-                context.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE)
-                    .edit().putBoolean("root_authorized", true).commit()
-                Privilege.autoGrantWriteSecure(context, "channel_connected")
-                log("已连接")
-                val scriptsReady = runCatching {
-                    com.sheepskip.app.A11yRestore.installBootScript(context.applicationContext)
-                }.getOrDefault(false)
-                log(if (scriptsReady) "开机自愈脚本检查完成" else "Root 已连接；开机脚本未就绪，请检查 Root 管理器和日志")
-            } else {
-                running = false
-                source = null
-                log("连接失败：设备没有 root，或还没在 Magisk / KernelSU 里给羊跳跳授权")
-            }
-            onDone(ok)
-        }.start()
+            main.post { onDone(server != null && isCurrent(ticket)) }
+        }.apply { name = "privilege-root-start" }.start()
     }
 
     /**
@@ -96,6 +164,7 @@ object PrivilegeService {
      * 「已授权」看的是 Shizuku 侧给不给羊跳跳权限；权限过了才谈得上执行命令。
      */
     fun startShizuku(context: Context, onDone: (Boolean) -> Unit) {
+        val ticket = beginStart(context)
         log("启动来源：Shizuku")
         if (!Privilege.shizukuReady()) {
             log("Shizuku 不可用：没装、没运行，或还没给羊跳跳授权")
@@ -113,6 +182,7 @@ object PrivilegeService {
             null, Privilege.Channel.SHIZUKU, "id", 10_000L
         )
         log("id → ${r.output.ifEmpty { r.error ?: "(无输出)" }}")
+        if (!isCurrent(ticket)) { onDone(false); return }
         if (r.ok) {
             running = true
             source = "Shizuku"
@@ -144,6 +214,7 @@ object PrivilegeService {
             return
         }
         val app = context.applicationContext
+        val ticket = beginStart(app)
         if (source == "ADB" && AdbConnectionClient.isConnected()) {
             Privilege.autoGrantWriteSecure(app, "channel_connected")
             onDone(true, "ADB 特权服务已启动")
@@ -169,7 +240,7 @@ object PrivilegeService {
                 running = true
                 source = "ADB"
                 // Grant commands run before ordinary input preparation on the shared ADB connection.
-                Privilege.autoGrantWriteSecure(app, "channel_connected")
+                Privilege.autoGrantWriteSecure(app, "channel_connected", ticket)
             } else {
                 adbGeneration++
                 AdbConnectionClient.close()
@@ -249,6 +320,13 @@ object PrivilegeService {
 
     /** ADB 停止时也释放连接；Root/外部保留原状态语义。 */
     fun stop() {
+        synchronized(intentLock) {
+            stopped = true
+            intentGeneration.incrementAndGet()
+            app?.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE)?.edit()
+                ?.putBoolean("service_stopped", true)?.apply()
+        }
+        PrivilegedKeepAlive.stop()
         PrivilegedTouch.stop()
         if (com.sheepskip.app.priv.AutomationRuntime.selected)
             com.sheepskip.app.priv.AutomationRuntime.stop("特权通道已停止")

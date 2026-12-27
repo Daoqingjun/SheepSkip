@@ -121,23 +121,8 @@ class Settings private constructor(
                 .commit()
             bump()
         }
-        // 2026-12-15 用户点名：红果短剧/漫剧的上滑跳过广告默认开启（反馈用户多）。
-        // 只播种这两个包的 feature；用户此前显式开/关/暂停过的一律不动。
-        if (!sp.getBoolean("hongguo_swipe_default_on_v1", false)) {
-            val on = HashSet(sp.getStringSet("enabled_types", emptySet()) ?: emptySet())
-            val off = sp.getStringSet("disabled_types", emptySet()) ?: emptySet()
-            val paused = sp.getStringSet("paused_types", emptySet()) ?: emptySet()
-            val decided = on + off + paused
-            var changed = false
-            for (pkg in listOf("com.phoenix.read", "com.kylin.read")) {
-                val key = "$pkg|feature"
-                if (key !in decided && on.add(key)) changed = true
-            }
-            val e = sp.edit().putBoolean("hongguo_swipe_default_on_v1", true)
-            if (changed) e.putStringSet("enabled_types", on)
-            e.commit()
-            if (changed) bump()
-        }
+        // 红果推广上滑恢复默认关闭；旧 feature 开启无法区分播种与手动选择，不迁移。
+        // 三个已知上滑组由模型默认关闭，用户已有类别/逐组开关仍独立保留。
     }
 
     private fun bump() {
@@ -1883,7 +1868,7 @@ class Settings private constructor(
 
     private fun ruleGroupEnabled(pkg: String, rule: Rule, ignoreApplication: Boolean): Boolean {
         // 隐藏组不再有关闭入口，旧的逐组开启记录不能让它继续点击。
-        if (rule.isHiddenBiliMiddleAd) return false
+        if (rule.isHiddenSubscriptionGroup) return false
         // 辅助源按来源命名空间读取组开关，绝不与主订阅同名组共用覆盖集合（多订阅接入 R4）。
         val auxKey = rule.nativeSourceKey
         if (rule.isUnifiedGlobalSplash) {
@@ -2181,6 +2166,7 @@ class Settings private constructor(
             "com.wpengapp.lightstart|global_splash",
             "com.xianbei.app|global_splash",
             "com.xiaomi.hm.health|global_splash",
+            "com.xiaomi.smarthome|global_splash",        // 米家：仅全局开屏默认关闭，保留显式选择
             "com.xmgov.xmapp|global_splash",
             "com.yuque.mobile.android.app|global_splash",
             "com.zte.smarthome|global_splash",

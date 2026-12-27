@@ -49,7 +49,7 @@ class PureCompanionContractTest {
         val name = "com.google.android.accessibility.selecttospeak.SelectToSpeakServiceCompanion"
         val companion = own.single { it.getAttribute("android:name") == name }
         assertEquals("false", companion.getAttribute("android:exported"))
-        assertEquals("false", companion.getAttribute("android:enabled"))
+        assertEquals("true", companion.getAttribute("android:enabled"))
         assertEquals("android.permission.BIND_ACCESSIBILITY_SERVICE", companion.getAttribute("android:permission"))
         // Same component path GKD registers; implementations stay in our own package.
         assertTrue(File("src/main/java/com/google/android/accessibility/selecttospeak/SelectToSpeakServiceCompanion.kt")
@@ -63,12 +63,17 @@ class PureCompanionContractTest {
         assertEquals("android.permission.BIND_ACCESSIBILITY_SERVICE", privileged.getAttribute("android:permission"))
         assertEquals("false", privileged.getAttribute("android:exported"))
         assertEquals("false", privileged.getAttribute("android:enabled"))
-        // The user-facing entry remains enabled and is the only visible manual toggle.
+        // Both standard and companion entries stay visible; only automation runs the companion.
         val standard = own.single { it.getAttribute("android:name").endsWith("SelectToSpeakService") }
         assertFalse(standard.getAttribute("android:enabled") == "false")
         assertFalse(own.any { it.getAttribute("android:name") == ".PureCompanionService" })
         assertTrue(source.contains("A11yRestore.setInternalComponentState(context, A11yRestorePolicy.COMPANION_SERVICE, true)"))
-        assertTrue(source.contains("A11yRestore.setInternalComponentState(context, A11yRestorePolicy.COMPANION_SERVICE, false)"))
+        assertFalse(source.contains("A11yRestore.setInternalComponentState(context, A11yRestorePolicy.COMPANION_SERVICE, false)"))
+        val reconcile = source.substringAfter("suspend fun reconcileNow(").substringBefore("fun onConnected(")
+        assertTrue(reconcile.indexOf("setInternalComponentState(context, A11yRestorePolicy.COMPANION_SERVICE, true)") in
+            0 until reconcile.indexOf("if (!SkipService.canWriteSecure(context))"))
+        assertTrue(reconcile.contains("val next = if (enabled) others + component.flattenToString() else others"))
+        assertTrue(source.contains("instance?.disableSelf()"))
         val restore = File("src/main/java/com/sheepskip/app/A11yRestore.kt").readText()
         assertTrue(restore.contains("syncInternalComponents"))
         assertTrue(restore.contains("preparePreferredService"))

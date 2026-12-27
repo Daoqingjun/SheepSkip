@@ -122,7 +122,7 @@ internal data class LearningSnapshot(val tree: AiSnapshot, val width: Int, val h
         SnapshotLearning.verify(tree, targetId, rule)
     }
 
-    fun verify(targetId: Int, candidate: LearnCandidate) = verify(targetId, LearnedRuleFactory.create(candidate))
+    fun verify(targetId: Int, candidate: LearnCandidate) = SnapshotLearning.verify(tree, targetId, candidate)
 
     fun withAnchor(targetId: Int, item: LearnCandidate, x: Int, y: Int): LearnCandidate {
         return applyAnchor(targetId,item,SnapshotLearning.anchor(tree,x,y,width,height,targetId))
@@ -132,16 +132,20 @@ internal data class LearningSnapshot(val tree: AiSnapshot, val width: Int, val h
         val marker = SnapshotLearning.imageMarkers(tree,targetId,width,height).single { it.nodeId == markerId }
         val guard = requireNotNull(marker.selector) { marker.issue.orEmpty() }
         val updated = if (marker.targetSelector != null) {
-            require(item.actionKind in setOf(ActionKind.CLICK_CENTER, ActionKind.BACK)) {
-                "匿名弹窗请使用坐标点击或返回"
+            require(item.actionKind in setOf(ActionKind.CLICK, ActionKind.CLICK_NODE,
+                ActionKind.CLICK_CENTER, ActionKind.BACK)) { "图片弹窗请使用点击或返回" }
+            require(item.actionKind !in setOf(ActionKind.CLICK, ActionKind.CLICK_NODE) ||
+                tree.nodes.single { it.id == targetId }.attr["clickable"] == kotlinx.serialization.json.JsonPrimitive(true)) {
+                "该关闭控件不可点击，请选择坐标点击或返回"
             }
-            item.copy(strategy = LearnStrategy.REGION,
-                region = MarkedRegion(marker.targetSelector,guard,checkNotNull(item.activity)),
+            item.copy(strategy = LearnStrategy.STRUCTURE,
+                region = MarkedRegion(marker.targetSelector,guard,item.activity),
                 maximum = 1, targetQualifier = "", conditions = emptyList())
         } else if (item.region != null) item.copy(region = item.region.copy(evidence = guard))
             else item.copy(conditions = listOf(guard))
-        SnapshotLearning.verify(tree,targetId,updated)
-        return updated
+        val classified = if (updated.skipType == SkipType.OTHER.key) updated.copy(skipType = SkipType.FULL_AD.key) else updated
+        SnapshotLearning.verify(tree,targetId,classified)
+        return classified
     }
 
     internal fun applyAnchor(targetId: Int, item: LearnCandidate, guard: String): LearnCandidate {
@@ -201,9 +205,19 @@ internal data class RecordingNodeEvidence(val batch: Long, val step: Int, val sa
 
 /** Explicit user export only. Saved node strings and any included picture are unchanged. */
 internal object SnapshotShareFiles {
+    internal fun displayName(snapshot: LearningSnapshot, appName: String): String {
+        val name = appName.trim().map { ch ->
+            if (ch.isISOControl() || ch.code in setOf(34,42,47,58,60,62,63,92,124)) '_' else ch
+        }.joinToString("").take(48).trim(' ', '.').ifBlank { snapshot.tree.appId.take(48) }
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.CHINA)
+            .format(java.util.Date(snapshot.savedAt))
+        return "羊跳跳_快照_${name}_$stamp.zip"
+    }
+
+    @Synchronized
     fun write(cache: File, snapshot: LearningSnapshot, windowIndex: Int = 0, targetId: Int? = null,
         markerId: Int? = null, includeScreenshot: Boolean = false, message: String = "",
-        versionName: String, versionCode: Long): File {
+        versionName: String, versionCode: Long, appName: String = snapshot.tree.appId): File {
         snapshot.validate()
         val viewed = snapshot.windowLayer(windowIndex)
         require(targetId == null || viewed.tree.nodes.any { it.id == targetId }) { "选定目标已失效" }
@@ -216,12 +230,17 @@ internal object SnapshotShareFiles {
             put("versionCode", versionCode)
             put("savedAt", snapshot.savedAt)
             put("appId", viewed.tree.appId)
+            put("activityKnown", viewed.tree.activityId != null)
+            viewed.tree.activityId?.let { put("activityId", it) }
             put("windowIndex", windowIndex)
             viewed.selectedWindow?.let { put("windowId", it) }
             targetId?.let { put("targetId", it) }
             markerId?.let { put("markerId", it) }
             put("screenshotIncluded", picture != null)
             put("message", message.take(512))
+            runCatching { SnapshotLearning.imageStructureDiagnostics(viewed.tree,viewed.width,viewed.height) }
+                .onSuccess { put("imageStructures", it) }
+                .onFailure { put("imageStructureError", it.message?.take(256) ?: it.javaClass.simpleName) }
             if (targetId != null) {
                 val candidates = runCatching { SnapshotLearning.imageMarkers(viewed.tree,targetId,viewed.width,viewed.height) }
                 candidates.exceptionOrNull()?.let { put("imageMarkerError", it.message?.take(256) ?: it.javaClass.simpleName) }
@@ -231,6 +250,8 @@ internal object SnapshotShareFiles {
                         put("label", candidate.label)
                         candidate.selector?.let { put("selector", it) }
                         candidate.targetSelector?.let { put("targetSelector", it) }
+                        candidate.pattern?.let { put("pattern", it) }
+                        candidate.panelId?.let { put("panelId", it) }
                         candidate.issue?.let { put("issue", it) }
                     }) }
                 })
@@ -239,9 +260,12 @@ internal object SnapshotShareFiles {
         val root = File(cache, "snapshot-shares")
         check(root.isDirectory || root.mkdirs()) { "无法创建快照分享目录" }
         val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
-        root.listFiles().orEmpty().filter { it.isFile && it.name.startsWith("snapshot-") &&
-            it.extension == "zip" && it.lastModified() < cutoff }.forEach { it.delete() }
-        val target = File(root, "snapshot-${snapshot.tree.appId}-${snapshot.savedAt}-${java.util.UUID.randomUUID()}.zip")
+        root.listFiles().orEmpty().filter { it.isFile && (it.name.startsWith("snapshot-") ||
+            it.name.startsWith("羊跳跳_快照_")) && it.extension == "zip" && it.lastModified() < cutoff }.forEach { it.delete() }
+        val baseName = displayName(snapshot, appName).removeSuffix(".zip")
+        var target = File(root, "$baseName.zip")
+        var sequence = 2
+        while (target.exists()) target = File(root, "${baseName}_${sequence++}.zip")
         val pending = File.createTempFile("snapshot-", ".pending", root)
         try {
             FileOutputStream(pending).use { file ->

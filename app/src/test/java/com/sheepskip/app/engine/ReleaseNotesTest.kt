@@ -6,19 +6,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReleaseNotesTest {
-    @Test fun approvedBundledNotesPreserveThreeSectionsAndEveryUserItem() {
+    @Test fun approvedBundledNotesPreserveBothSectionsAndEveryUserItem() {
         val text = ReleaseNotes.currentBody
-        assertEquals("65dee42638e86999f2e10bf2aa00bb8a15eed43f2dca5d5d7f32452eabff75db",
+        assertEquals("e31fd568479a634a869431733c963e48d44d4c049656b4ab77ba71735f05d394",
             MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
                 .joinToString("") { "%02x".format(it.toInt() and 0xff) })
-        assertEquals(listOf("一、视觉优化", "二、功能优化", "三、问题修复"),
+        assertEquals(listOf("一、功能优化", "二、问题修复"),
             text.lines().filter { it.startsWith("一、") || it.startsWith("二、") || it.startsWith("三、") })
         val sections = text.split(Regex("(?m)^[一二三]、[^\\n]+\\n")).drop(1)
-        assertEquals(listOf(3, 8, 5), sections.map { section -> Regex("(?m)^\\d+(?:、|\\.\\s)").findAll(section).count() })
-        assertTrue(text.contains("应用页的筛选新增应用白名单"))
-        assertTrue(text.contains("7、优化信息流广告，广告显示超过2/3面积才允许点击，减少误触"))
-        assertTrue(text.contains("修复安卓10以下异常闪退的bug"))
-        assertFalse(text.contains("连续录制"))
+        assertEquals(listOf(5, 2), sections.map { section -> Regex("(?m)^\\d+(?:、|\\.\\s)").findAll(section).count() })
+        assertTrue(text.contains("重构节点读取、缓存机制"))
+        assertTrue(text.contains("兼容安卓11以下快照学习功能"))
+        assertTrue(text.contains("取消音量键快捷绑定，消除部分机型音量键异常的bug"))
+        assertFalse(text.contains("视觉优化"))
     }
 
     @Test fun publishedEntriesPreserveTheArchivedBodyExactly() {

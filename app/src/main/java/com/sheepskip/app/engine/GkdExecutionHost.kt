@@ -6,6 +6,7 @@ import android.os.Build
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.sheepskip.app.data.NativeCacheReason
 import com.sheepskip.app.data.RunLog
 import com.sheepskip.app.data.Settings
 import java.util.concurrent.Executors
@@ -104,6 +105,8 @@ internal class GkdExecutionHost(
     private var snapshot = ForegroundRuleSnapshot(blockMatch = true)
     private var revision = -1
     private var definitionGeneration = Any()
+    // Published only after background catalog/configuration checks; ingress never queries PM.
+    private val contentDemand = linkedMapOf<String, Boolean>()
     private var suspended = true
     private val foregroundState = GkdForegroundRuleState()
     private var appRecordSession = java.util.UUID.randomUUID().toString()
@@ -116,6 +119,9 @@ internal class GkdExecutionHost(
     private var queryRoot: PageNode? = null
     private var rootRequest: Job? = null
     private var rootRequestPage: Any? = null
+    private var rootRequestEvidence: Any? = null
+    private val contentQueryGate = GkdContentQueryGate()
+    private var windowObservationJob: Job? = null
     private var queryRoute: GkdQueryRoute? = null
     private var evidenceTop = TopActivity("")
     private var evidenceAllowed = false
@@ -210,6 +216,7 @@ internal class GkdExecutionHost(
 
     /** Package-manager Binder reads and graph construction never hold the foreground lock. */
     private fun prepareCatalog(pkg: String) {
+        if (!repo.loaded) return
         info(pkg)
         val nextRevision = settings.revision.intValue
         val expectedGeneration = synchronized(lock) {
@@ -228,8 +235,50 @@ internal class GkdExecutionHost(
             definitions.retainUnaffectedExecution(catalog?.definitions ?: summary)
             catalog = next
             revision = nextRevision
+            contentDemand.clear()
         }
     }
+
+    /** Package checks may consult the repository/PM and therefore run only on the consumer lane. */
+    private fun refreshContentDemand(pkg: String): Boolean? {
+        val (expected, expectedRevision) = synchronized(lock) {
+            if (!repo.loaded || revision != settings.revision.intValue) return null
+            contentDemand[pkg]?.let { return it }
+            (catalog ?: return null) to revision
+        }
+        val demand = !matchBlocked(pkg) && expected.hasMatchDemand(pkg)
+        return synchronized(lock) {
+            if (closed || catalog !== expected || revision != expectedRevision || revision != settings.revision.intValue) null
+            else {
+                if (contentDemand.size >= 128 && pkg !in contentDemand) contentDemand.remove(contentDemand.keys.first())
+                contentDemand[pkg] = demand
+                demand
+            }
+        }
+    }
+
+    private fun matchBlocked(pkg: String) = pkg.isBlank() || pkg == service.packageName ||
+        pkg == launcher || pkg == "com.android.systemui" || settings.blocksScopedMatch(pkg) ||
+        !settings.isAppEnabled(pkg) || settings.isWhitelisted(pkg)
+
+    /** No platform reads or rule rebuilding; unknown/stale configuration remains confirmation-only. */
+    private fun contentAdmission(pkg: String, windowId: Int): GkdContentAdmission = synchronized(lock) {
+        if (closed) return@synchronized GkdContentAdmission.IGNORE
+        val fresh = repo.loaded && catalog != null && revision == settings.revision.intValue
+        val confirmed = !suspended && input.foreground.pending == null &&
+            input.foreground.confirmed.appId == pkg && input.isCurrentWindow(windowId, pkg) &&
+            (rootNode?.page === input.page || blockedWindowPage === input.page)
+        val demand = if (fresh) contentDemand[pkg] else null
+        val snapshotDemand = if (fresh && confirmed &&
+            snapshot.ruleSummary.appIdToRules === catalog?.definitions?.appIdToRules &&
+            snapshot.topActivity.appId == pkg && snapshot.topActivity.activityId == input.foreground.confirmed.activityId)
+            snapshot.currentRules.isNotEmpty() else null
+        GkdContentAdmission.decide(demand, confirmed, snapshotDemand)
+    }
+
+    /** Safe to call before event copying on either input channel. Never drops transition evidence. */
+    fun acceptsContentEvent(pkg: String?, windowId: Int): Boolean =
+        pkg.isNullOrBlank() || contentAdmission(pkg, windowId) != GkdContentAdmission.IGNORE
 
     /** The reset/retain ordering follows AndroidForegroundState.applyTopActivity. */
     private fun update(): ForegroundRuleSnapshot {
@@ -244,8 +293,7 @@ internal class GkdExecutionHost(
         if (changed || definitionsChanged || suspended || foregroundState.screenResetPending) {
             val next = currentCatalog.summary(pkg)
             val value = ForegroundRuleSnapshot(TopActivity(pkg, activity),
-                blockMatch = settings.blocksScopedMatch(pkg) || !settings.isAppEnabled(pkg) || settings.isWhitelisted(pkg) || pkg == service.packageName ||
-                    pkg == launcher || pkg == "com.android.systemui", ruleSummary = next)
+                blockMatch = matchBlocked(pkg), ruleSummary = next)
             val time = runtime.now()
             if (changed || foregroundState.screenResetPending) input.invalidatePage()
             if (foregroundState.apply(runtime, currentCatalog.definitions, old, value,
@@ -281,6 +329,91 @@ internal class GkdExecutionHost(
         return snapshot
     }
 
+    /** Inspect only detached window metadata, on the bounded platform reader. */
+    private fun readWindowMetadata(): List<GkdObservedWindow> {
+        val windows = readWindows()
+        return try {
+            windows.map { window ->
+                val bounds = android.graphics.Rect().also(window::getBoundsInScreen)
+                GkdObservedWindow(window.id, window.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION,
+                    window.isActive, window.isFocused, window.layer,
+                    GlobalSplashPolicy.Box(bounds.left, bounds.top, bounds.right, bounds.bottom),
+                    Build.VERSION.SDK_INT < 30 || window.displayId == Display.DEFAULT_DISPLAY)
+            }.sortedBy { it.id }
+        } finally {
+            @Suppress("DEPRECATION")
+            windows.forEach { it.recycle() }
+        }
+    }
+
+    /** One metadata read in flight; another transition falls back instead of queuing more probes. */
+    private fun observeWindowSignal(signal: GkdWindowSignal): Boolean {
+        val job = synchronized(lock) {
+            if (input.windowObservationPending) {
+                input.rejectWindowObservation(coordinator.policy.value)
+                windowObservationJob?.cancel()
+                return false
+            }
+            if (closed || suspended || !allowed() || windowObservationJob?.isCompleted == false ||
+                input.foreground.pending != null || catalog == null || revision != settings.revision.intValue ||
+                signal.state && signal.activity != null || signal.windowId < 0) return false
+            val root = rootNode?.takeIf { it.page === input.page }?.node ?: return false
+            val owner = input.foreground.confirmed.appId
+            val currentId = root.windowId
+            if (!input.isCurrentWindow(currentId, owner) || signal.windowId == currentId ||
+                owner == service.packageName || owner == launcher || owner == "com.android.systemui") return false
+            val observation = input.beginWindowObservation(signal)
+            scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                fun finish(harmless: Boolean, reason: String) {
+                    val fallback = synchronized(lock) {
+                        if (!input.isWindowObservationCurrent(observation)) return
+                        if (closed || !allowed()) {
+                            input.rejectWindowObservation(coordinator.policy.value)
+                            return
+                        }
+                        if (harmless) {
+                            input.finishWindowObservation(observation)
+                            diagnostic("native.window", "background_window_ignored", signal.pkg,
+                                fields = arrayOf("windowId" to signal.windowId, "foregroundPkg" to owner))
+                            false
+                        } else {
+                            input.rejectWindowObservation(coordinator.policy.value)
+                            diagnostic("native.window", reason, signal.pkg, fields = arrayOf("windowId" to signal.windowId))
+                            true
+                        }
+                    }
+                    if (fallback) {
+                        prepareCatalog(signal.pkg ?: owner)
+                        if (signal.state) requestRoot(byEvent = true)
+                        confirmForeground()
+                    }
+                }
+                try {
+                    val harmless = reader.query {
+                        reader.read(coordinator.policy.value.rootWaitMillis, name = "WindowEvidence", page = observation.page) {
+                            val before = readWindowMetadata()
+                            if (!GkdObservedWindow.preservesForeground(currentId, signal.windowId, before, signal.removedOnly)) false
+                            else {
+                                val after = readWindowMetadata()
+                                before == after && GkdObservedWindow.preservesForeground(currentId, signal.windowId, after, signal.removedOnly)
+                            }
+                        }
+                    }
+                    finish(harmless, "window_confirmation_required")
+                } catch (error: MatchNodeReadUnavailable) {
+                    finish(false, error.reason.wireValue)
+                } catch (error: CancellationException) {
+                    finish(false, "window_observation_cancelled")
+                    throw error
+                } catch (_: Exception) {
+                    finish(false, "window_evidence_unavailable")
+                }
+            }.also { windowObservationJob = it }
+        }
+        job.start()
+        return true
+    }
+
     /** Called on the engine reception queue; no source/root Binder reads happen here. */
     fun event(event: AccessibilityEvent, activity: String?) {
         if (closed || Build.VERSION.SDK_INT >= 33 && event.displayId != Display.DEFAULT_DISPLAY) return
@@ -290,14 +423,21 @@ internal class GkdExecutionHost(
         // Launcher/SystemUI still supply foreground evidence, as in AndroidMatchHost.
         // A blocked surface is not an executor fallback and must not erase the return window.
         if (!allowed()) { diagnostic("native.event", "service_blocked", pkg); pause(); return }
+        if (event.eventType == CONTENT_CHANGED && !acceptsContentEvent(pkg, event.windowId)) {
+            diagnostic("native.event", "content_no_demand", pkg)
+            return
+        }
         diagnostic("native.event", "received", pkg, fields = arrayOf(
             "eventType" to event.eventType, "windowId" to event.windowId,
             "eventClass" to event.className?.toString(), "activity" to activity))
-        // WINDOWS_CHANGED is not a GKD source event; it only invalidates window evidence.
+        // WINDOWS_CHANGED supplies window evidence, not a selector source event.
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             val foregroundChanges = AccessibilityEvent.WINDOWS_CHANGE_ACTIVE or AccessibilityEvent.WINDOWS_CHANGE_FOCUSED or
                 AccessibilityEvent.WINDOWS_CHANGE_ADDED or AccessibilityEvent.WINDOWS_CHANGE_REMOVED
             if (event.windowChanges and foregroundChanges == 0) return
+            val removedOnly = event.windowChanges == AccessibilityEvent.WINDOWS_CHANGE_REMOVED
+            if (observeWindowSignal(GkdWindowSignal(event.windowId, pkg, null, event.eventTime,
+                    state = false, removedOnly = removedOnly))) return
             diagnostic("native.window", "window_evidence_changed", pkg,
                 fields = arrayOf("windowId" to event.windowId, "status" to event.windowChanges.toString()))
             synchronized(lock) { input.windowEvidenceChanged() }
@@ -319,8 +459,10 @@ internal class GkdExecutionHost(
                     "eventType" to event.eventType, "windowId" to event.windowId))
                 return
             }
-            if (event.eventType == STATE_CHANGED) input.windowState(event.windowId, key.appId,
-                activity, event.eventTime, coordinator.policy.value)
+            if (event.eventType == STATE_CHANGED) {
+                if (observeWindowSignal(GkdWindowSignal(event.windowId, pkg, activity, event.eventTime, state = true))) return
+                input.windowState(event.windowId, key.appId, activity, event.eventTime, coordinator.policy.value)
+            }
         }
         if (event.eventType == STATE_CHANGED) confirmForeground()
         val owned = event.toA11yEvent(key) ?: return
@@ -401,6 +543,7 @@ internal class GkdExecutionHost(
     private suspend fun consumeEvent(head: A11yEvent) {
         val batch = events.takeBatch(head)
         if (batch.isEmpty()) return
+        var contentCycle = false
         try {
             val event = batch.last()
             val start = synchronized(lock) {
@@ -408,22 +551,25 @@ internal class GkdExecutionHost(
                     diagnostic("native.source", "stale_event", event.key.appId)
                     return
                 }
-                if (event.key.kind == MatchEventKind.Content && !suspended && input.foreground.pending == null &&
-                    rootNode?.page === input.page && input.isCurrentWindow(event.windowId, event.key.appId) &&
-                    snapshot.currentRules.isEmpty() && revision == settings.revision.intValue) return
                 input.page to input.latestState
             }
             prepareCatalog(event.key.appId)
-            requestRoot(byEvent = true)
-            confirmForeground()
-            val available = synchronized(lock) {
-                catalog?.summary(event.key.appId)?.let { rules ->
-                    rules.appIdToRules[event.key.appId].isNullOrEmpty() &&
-                        rules.globalRules.none { it.matchActivity(event.key.appId, null) }
-                } == false
+            val demand = refreshContentDemand(event.key.appId)
+            val admission = contentAdmission(event.key.appId, event.windowId)
+            if (event.key.kind == MatchEventKind.Content && admission == GkdContentAdmission.IGNORE) {
+                diagnostic("native.source", "content_no_demand", event.key.appId)
+                return
             }
+            // State events and unresolved content retain foreground proof, even without ad rules.
+            contentCycle = event.key.kind == MatchEventKind.Content
+            if (contentCycle) contentQueryGate.begin()
+            requestRoot(byEvent = true, coalesceContent = contentCycle)
+            confirmForeground()
+            val available = if (event.key.kind == MatchEventKind.Content)
+                admission == GkdContentAdmission.MATCH else demand == true
             if (!available || !allowed()) {
-                diagnostic("native.source", if (!available) "no_enabled_rules" else "service_blocked", event.key.appId)
+                diagnostic("native.source", if (!allowed()) "service_blocked"
+                    else if (demand == null) "rules_unconfirmed" else "no_enabled_rules", event.key.appId)
                 return
             }
             val node = readNode(start.first) { event.takeSource() } ?: run {
@@ -450,6 +596,7 @@ internal class GkdExecutionHost(
             confirmedWindow(event.key.appId, node.windowId)
             if (!query) return
             context.interruptKey++
+            if (contentCycle) contentQueryGate.sourceRequested()
             request(byEvent = true)
         } catch (error: MatchNodeReadUnavailable) {
             diagnostic("native.source", error.reason.wireValue, head.key.appId)
@@ -457,7 +604,11 @@ internal class GkdExecutionHost(
         } catch (_: IllegalStateException) {
             diagnostic("native.source", "event_unavailable", head.key.appId)
             // An event cleared by the platform no longer has a usable source.
-        } finally { batch.forEach { it.close() } }
+        } finally {
+            val flushContentRoot = if (contentCycle) contentQueryGate.finish() else false
+            batch.forEach { it.close() }
+            if (flushContentRoot) request(byEvent = true)
+        }
     }
 
     private suspend fun <T> readNode(page: Any, read: () -> T?): T? = reader.query {
@@ -511,61 +662,87 @@ internal class GkdExecutionHost(
     }
 
     /** Root and source reads are independent, as in upstream; neither stalls event reception. */
-    private fun requestRoot(byEvent: Boolean = false): Job? {
+    private fun requestRoot(byEvent: Boolean = false, coalesceContent: Boolean = false): Job? {
+        RunLog.nativeCache(NativeCacheReason.ROOT_CALL, "byEvent" to byEvent)
         val job = synchronized(lock) {
-            if (closed || !allowed()) return null
+            if (closed || !allowed() || input.windowObservationPending) {
+                RunLog.nativeCache(NativeCacheReason.ROOT_GUARD_REJECTED, "byEvent" to byEvent)
+                return null
+            }
             val page = input.page
-            if (rootRequest?.isCompleted == false && rootRequestPage === page) return rootRequest
+            val rootEvidence = input.rootEvidence
+            if (rootRequest?.isCompleted == false && rootRequestPage === page &&
+                rootRequestEvidence === rootEvidence) {
+                RunLog.nativeCache(NativeCacheReason.ROOT_COALESCED, "byEvent" to byEvent,
+                    "pageToken" to System.identityHashCode(page))
+                return rootRequest
+            }
             rootRequest?.cancel()
             rootRequestPage = page
+            rootRequestEvidence = rootEvidence
             val state = input.latestState
             scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 try {
                     RunLog.countWork(com.sheepskip.app.data.DiagnosticWork.ROOT_SUBMITTED)
+                    RunLog.nativeCache(NativeCacheReason.ROOT_STARTED, "byEvent" to byEvent,
+                        "pageToken" to System.identityHashCode(page))
+                    if (byEvent) RunLog.nativeCache(NativeCacheReason.ROOT_EVENT_STARTED)
                     val result = readNode(page) { readActiveRoot() } ?: run {
                         diagnostic("native.root", "root_unavailable")
+                        RunLog.nativeCache(NativeCacheReason.ROOT_UNAVAILABLE)
                         return@launch
                     }
                     if (result is ActiveRoot.BlockedSystemUi) {
                         synchronized(lock) {
                             if (!closed && allowed() && catalog != null && revision == settings.revision.intValue &&
-                                input.acceptBlockedSystemUi(page, result.windowId, coordinator.policy.value)) {
+                                input.acceptBlockedSystemUi(page, result.windowId, coordinator.policy.value, rootEvidence)) {
                                 update()
                                 rootNode = null
                                 blockedWindowPage = input.page
-                            }
+                                RunLog.nativeCache(NativeCacheReason.ROOT_BLOCKED_ACCEPTED)
+                            } else RunLog.nativeCache(NativeCacheReason.ROOT_BLOCKED_REJECTED)
                         }
                         return@launch
                     }
                     val root = result as ActiveRoot.Node
                     val node = root.node
-                    val pkg = node.packageName?.toString() ?: return@launch
+                    val pkg = node.packageName?.toString() ?: run {
+                        RunLog.nativeCache(NativeCacheReason.ROOT_PACKAGE_MISSING)
+                        return@launch
+                    }
                     info(pkg)
+                    refreshContentDemand(pkg)
                     val accepted = synchronized(lock) {
                         if (closed || !allowed() || catalog == null || revision != settings.revision.intValue ||
                             root.activeWindowId != null && input.latestState !== state ||
                             !input.acceptRoot(page, node.windowId, pkg, coordinator.policy.value,
                                 rememberForSnapshot = pkg != launcher && pkg != service.packageName && pkg != "com.android.systemui",
-                                activeWindowId = root.activeWindowId, launcherAppId = launcher)) false
+                                activeWindowId = root.activeWindowId, launcherAppId = launcher, expectedEvidence = rootEvidence)) false
                         else {
                             update()
                             rootNode = PageNode(input.page, node)
                             true
                         }
                     }
+                    RunLog.nativeCache(if (accepted) NativeCacheReason.ROOT_ACCEPTED else NativeCacheReason.ROOT_REJECTED,
+                        "pkg" to pkg, "byEvent" to byEvent, "pageToken" to System.identityHashCode(page))
                     diagnostic("native.root", if (accepted) "accepted" else "root_context_rejected", pkg,
                         fields = arrayOf("windowId" to node.windowId))
                     if (accepted) {
                         confirmedWindow(pkg, node.windowId)
-                        request(byEvent = byEvent)
+                        val requestNow = if (coalesceContent) contentQueryGate.rootAccepted(byEvent) else true
+                        if (requestNow) request(byEvent = byEvent)
                     }
                 } catch (error: MatchNodeReadUnavailable) {
+                    RunLog.nativeCache(NativeCacheReason.ROOT_READ_UNAVAILABLE, "status" to error.reason.wireValue)
                     diagnostic("native.root", error.reason.wireValue)
                     // Only the external transition's finite confirmation budget may retry.
                     // A failed Binder read never rearms that budget or invokes matching.
                 } catch (error: CancellationException) {
+                    RunLog.nativeCache(NativeCacheReason.ROOT_CANCELLED)
                     throw error
                 } catch (error: Exception) {
+                    RunLog.nativeCache(NativeCacheReason.ROOT_FAILED)
                     RunLog.w("GKD root failed: ${error.javaClass.simpleName}")
                 }
             }.also { rootRequest = it }
@@ -575,10 +752,19 @@ internal class GkdExecutionHost(
     }
 
     private fun queryRootNode(): AccessibilityNodeInfo? = synchronized(lock) {
-        rootNode?.takeIf { it.page === input.page &&
-            (context.queryPage == null || it.page === context.queryPage) && !it.node.isExpired(1000) &&
-            input.isCurrentWindow(it.node.windowId, it.node.packageName?.toString()) }
-            .also { queryRoot = it }?.node
+        val root = rootNode
+        // Preserve the original short-circuit order and each node attribute read exactly once.
+        val reason = when {
+            root == null -> NativeCacheReason.ROOT_CACHE_MISSING
+            root.page !== input.page -> NativeCacheReason.ROOT_CACHE_PAGE
+            context.queryPage != null && root.page !== context.queryPage -> NativeCacheReason.ROOT_CACHE_QUERY_PAGE
+            root.node.isExpired(1000) -> NativeCacheReason.ROOT_CACHE_EXPIRED
+            !input.isCurrentWindow(root.node.windowId, root.node.packageName?.toString()) -> NativeCacheReason.ROOT_CACHE_WINDOW
+            else -> NativeCacheReason.ROOT_CACHE_HIT
+        }
+        queryRoot = root.takeIf { reason == NativeCacheReason.ROOT_CACHE_HIT }
+        RunLog.nativeCache(reason, "pageToken" to System.identityHashCode(input.page))
+        queryRoot?.node
     }
 
     private fun request(byEvent: Boolean = false) {
@@ -644,18 +830,53 @@ internal class GkdExecutionHost(
         val source = synchronized(lock) {
             pendingSource.also { pendingSource = null }?.takeIf { it.page === start.page }?.node
         }
-        if (!context.clearOldAppNodeCache() && (byEvent || source != null)) context.clearNodeCache(source)
+        RunLog.nativeCache(NativeCacheReason.QUERY_STARTED, "taskId" to work.id, "byEvent" to byEvent,
+            "hasSource" to (source != null), "pageToken" to System.identityHashCode(start.page))
+        if (byEvent) RunLog.nativeCache(NativeCacheReason.QUERY_EVENT_STARTED)
+        val cacheObserver: ((li.gkd.app.matching.query.NodeCacheClearObservation) -> Unit)? =
+            if (!RunLog.isEnabled()) null else { observation ->
+                val reason = when (observation.kind) {
+                    li.gkd.app.matching.query.NodeCacheClearKind.OLD_APP -> NativeCacheReason.CLEAR_OLD_APP
+                    li.gkd.app.matching.query.NodeCacheClearKind.LOCAL_SOURCE -> NativeCacheReason.CLEAR_LOCAL_SOURCE
+                    li.gkd.app.matching.query.NodeCacheClearKind.ROOT_SOURCE -> NativeCacheReason.CLEAR_ROOT_SOURCE
+                    li.gkd.app.matching.query.NodeCacheClearKind.NO_SOURCE -> NativeCacheReason.CLEAR_EVENT_WITHOUT_SOURCE
+                }
+                RunLog.nativeCache(reason, "taskId" to work.id, "byEvent" to byEvent,
+                    "hasSource" to (source != null), "pageToken" to System.identityHashCode(start.page),
+                    "childBefore" to observation.before.child, "parentBefore" to observation.before.parent,
+                    "indexBefore" to observation.before.index, "childAfter" to observation.after.child,
+                    "parentAfter" to observation.after.parent, "indexAfter" to observation.after.index,
+                    "rebuilt" to observation.rebuilt)
+            }
+        if (!context.clearOldAppNodeCache(onCleared = cacheObserver)) {
+            if (byEvent || source != null) context.clearNodeCache(source, onCleared = cacheObserver)
+            else RunLog.nativeCache(NativeCacheReason.CLEAR_NONE, "taskId" to work.id)
+        }
         if (queryRootNode() == null) {
             // A configured delay may outlive the 1s root cache. Refresh once for that
             // request; a missing/conflicting root cannot reschedule itself.
-            val node = try { readNode(start.page) { readRoot()?.setGeneratedTime() } }
-                catch (_: MatchNodeReadUnavailable) { null }
+            val rootEvidence = synchronized(lock) { input.rootEvidence.takeUnless { input.windowObservationPending } }
+            val node = if (rootEvidence == null) {
+                RunLog.nativeCache(NativeCacheReason.INLINE_BLOCKED, "taskId" to work.id)
+                null
+            } else try {
+                RunLog.nativeCache(NativeCacheReason.INLINE_STARTED, "taskId" to work.id)
+                readNode(start.page) { readRoot()?.setGeneratedTime() }.also {
+                    if (it == null) RunLog.nativeCache(NativeCacheReason.INLINE_UNAVAILABLE, "taskId" to work.id)
+                }
+            } catch (error: MatchNodeReadUnavailable) {
+                RunLog.nativeCache(NativeCacheReason.INLINE_READ_UNAVAILABLE,
+                    "taskId" to work.id, "status" to error.reason.wireValue)
+                null
+            }
             synchronized(lock) {
-                if (node != null && input.page === start.page && input.foreground.pending == null &&
+                if (node != null && rootEvidence != null && input.isRootEvidenceCurrent(start.page, rootEvidence) &&
+                    input.foreground.pending == null &&
                     node.packageName?.toString() == value.topActivity.appId &&
                     input.isCurrentWindow(node.windowId, node.packageName?.toString())) {
                     rootNode = PageNode(start.page, node)
-                }
+                    RunLog.nativeCache(NativeCacheReason.INLINE_ACCEPTED, "taskId" to work.id)
+                } else if (node != null) RunLog.nativeCache(NativeCacheReason.INLINE_REJECTED, "taskId" to work.id)
             }
         }
         context.rootCache.value = queryRootNode()
@@ -673,7 +894,22 @@ internal class GkdExecutionHost(
                 queryRoute = GkdQueryRoute()
                 RunLog.countWork(com.sheepskip.app.data.DiagnosticWork.LIVE_QUERY_SUBMITTED)
                 return try {
-                    reader.query { context.queryRule(rule, node, coordinator.diagnostics) }
+                    reader.query {
+                        val model = start.catalog?.identities?.get(rule)
+                        val article = model?.let {
+                            InAppAdActionSafety.flow(it) == InAppAdActionSafety.Flow.ARTICLE
+                        } == true
+                        val selectorOverride = model?.let { WechatArticleMatchAdaptation.forRule(it, rule) }
+                        context.queryRule(rule, node, coordinator.diagnostics, rootExclusions =
+                            model?.let {
+                                InAppAdActionSafety.flow(it, rule.parameters.preKeys) == InAppAdActionSafety.Flow.ARTICLE
+                            } == true,
+                            batchTextExclusions = article,
+                            pinQueryNodes = article,
+                            prefetchArticleChildren = article,
+                            precheckRootTextExclusions = selectorOverride != null,
+                            selectorOverride = selectorOverride)
+                    }
                 } catch (error: MatchNodeReadUnavailable) {
                     start.catalog?.identities?.get(rule)?.let { model ->
                         diagnostic("native.rule", error.reason.wireValue, value.topActivity.appId, model.id,
@@ -683,9 +919,12 @@ internal class GkdExecutionHost(
                 }
             }
             override suspend fun perform(rule: ResolvedRule, node: AccessibilityNodeInfo): ActionResult {
+                val observation = synchronized(lock) { windowObservationJob.takeIf { input.windowObservationPending } }
+                observation?.join()
+                work.ensureCurrent()
                 val model = start.catalog?.identities?.get(rule) ?: return ActionResult("none", false)
                 val current = synchronized(lock) {
-                    input.page === start.page && input.foreground.pending == null &&
+                    input.page === start.page && !input.windowObservationPending && input.foreground.pending == null &&
                         input.isCurrentWindow(node.windowId, node.packageName?.toString()) &&
                         revision == settings.revision.intValue && enabled(value.topActivity.appId, model)
                 }
@@ -695,6 +934,7 @@ internal class GkdExecutionHost(
                 val fallback = model.isGlobal || rule is li.gkd.app.rule.GlobalRule ||
                     (model.nativeSubscriptionId == GkdRuleDocument.BUILTIN_ID && model.groupName == "全屏品牌广告")
                 fun safeTarget(): Boolean {
+                    if (!SnapshotTapPolicy.permitsTarget(model,node.isVisibleToUser,node.isEnabled,node.isEditable)) return false
                     if (model.category != RuleCategory.SPLASH || (!fallback && !bili)) return true
                     val id = node.viewIdResourceName
                     val dedicated = bili && !fallback && id?.substringAfterLast('/') in listOf("count_down", "skip")
@@ -708,13 +948,23 @@ internal class GkdExecutionHost(
                         "taskId" to work.id, "windowId" to node.windowId)
                     return ActionResult("none", false)
                 }
+                if (model.position != null && model.source == RuleSource.LEARNED && ":snapshot:" in model.id) {
+                    val bounds = android.graphics.Rect().also(node::getBoundsInScreen)
+                    val size = li.gkd.app.util.ScreenUtils.getSize()
+                    if (SnapshotTapPolicy.rejects(model,node.className?.toString(),
+                            GlobalSplashPolicy.Box(bounds.left,bounds.top,bounds.right,bounds.bottom),size.width,size.height)) {
+                        diagnostic("native.action", "snapshot_image_surface", value.topActivity.appId, model.id,
+                            "taskId" to work.id, "windowId" to node.windowId)
+                        return ActionResult("none", false)
+                    }
+                }
                 val action = rule.parameters.action ?: rule.parameters.position?.let { "clickCenter" }
                     ?: rule.parameters.swipeArg?.let { "swipe" }
                 var actionNode = node
                 return withContext(GkdActionGuard {
                     synchronized(lock) {
                         !closed && !suspended && allowed() && !settings.blocksScopedMatch(value.topActivity.appId) && input.page === start.page &&
-                            input.foreground.pending == null && revision == settings.revision.intValue &&
+                            !input.windowObservationPending && input.foreground.pending == null && revision == settings.revision.intValue &&
                             input.isCurrentWindow(node.windowId, node.packageName?.toString()) &&
                             input.isCurrentWindow(actionNode.windowId, actionNode.packageName?.toString()) &&
                             enabled(value.topActivity.appId, model)
@@ -814,7 +1064,7 @@ internal class GkdExecutionHost(
                             }, current = {
                                 synchronized(lock) {
                                     !closed && !suspended && allowed() && !settings.blocksScopedMatch(value.topActivity.appId) && input.page === start.page &&
-                                        input.foreground.pending == null && revision == settings.revision.intValue &&
+                                        !input.windowObservationPending && input.foreground.pending == null && revision == settings.revision.intValue &&
                                         input.isCurrentWindow(node.windowId, node.packageName?.toString()) &&
                                         enabled(value.topActivity.appId, model)
                                 } && actionAllowed(model, node)
@@ -841,9 +1091,7 @@ internal class GkdExecutionHost(
                 correctApp = { requestRoot() },
                 forced = forced,
                 isGlobalSplash = { catalog.identities[it]?.isUnifiedGlobalSplash == true },
-                isArticleRule = { rule -> catalog.identities[rule]?.let {
-                    InAppAdActionSafety.flow(it) == InAppAdActionSafety.Flow.ARTICLE
-                } == true },
+                isWindowFlowRule = { rule -> catalog.identities[rule]?.let(::usesWindowFollowUps) == true },
                 observed = { rule, reason, matched, result ->
                     observedRule(rule, reason, matched, result, catalog, value.topActivity, work.id)
                 },
@@ -881,6 +1129,7 @@ internal class GkdExecutionHost(
         synchronized(lock) {
             definitionGeneration = Any()
             revision = -1
+            contentDemand.clear()
             input.windowEvidenceChanged()
         }
         resume()
@@ -936,6 +1185,7 @@ internal class GkdExecutionHost(
         diagnostic("native.lifecycle", "paused")
         synchronized(lock) {
             suspended = true
+            windowObservationJob?.cancel()
             foregroundConfirmation.cancel()
             input.pause(retainWindows = true)
             rootNode = null

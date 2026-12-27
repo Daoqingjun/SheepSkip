@@ -9,11 +9,122 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RepositoryLayerTest {
-    private val hongguoPrompt = "[text=\"上滑继续观看短剧\" || text=\"上滑继续观看剧集\" || desc=\"上滑继续观看短剧\" || desc=\"上滑继续观看剧集\"][visibleToUser=true]"
+    @Test fun caihongDedicatedSplashRejectsTheObservedPlaceholderAndUsesNodeOnlyDelay() = kotlinx.coroutines.runBlocking {
+        val loaded = GkdRuleDocument.load(GkdRuleDocument.parse(
+            java.io.File("src/main/assets/rules_brand.json").readText()), RuleSource.GKD)
+        val model = loaded.models.single { it.id == "brand_caihong_numeric_splash_skip" }
+        assertEquals("com.ddyc.lotterytool", model.pkg)
+        assertEquals("", model.groupDesc)
+        assertEquals(500L, model.actionDelayMs)
+        assertEquals(1, model.actionMax)
+        assertNull(model.position)
+        assertFalse(model.learnedRegion)
+        val selector = checkNotNull(SelectorCache.compile(model.matchSelector))
+        fun target(text: String, visible: Boolean = true, name: String = "android.widget.TextView") =
+            com.sheepskip.app.ai.AiSnapshotNode(1, -1, kotlinx.serialization.json.buildJsonObject {
+                put("text", kotlinx.serialization.json.JsonPrimitive(text))
+                put("name", kotlinx.serialization.json.JsonPrimitive(name))
+                put("visibleToUser", kotlinx.serialization.json.JsonPrimitive(visible))
+                put("childCount", kotlinx.serialization.json.JsonPrimitive(0))
+            })
+        fun matches(text: String, visible: Boolean = true, name: String = "android.widget.TextView"): Boolean {
+            val node = target(text, visible, name)
+            val page = com.sheepskip.app.ai.AiSnapshot(model.pkg, null, listOf(node))
+            return selector.match(node, com.sheepskip.app.ai.AiSnapshotAdapter(page)) != null
+        }
+        for (n in 0..5) assertTrue("real countdown $n", matches("跳过 $n"))
+        for (fake in listOf(" 跳过 ", "跳过", "跳过广告", "点击跳过", "跳过 5 秒后进入", "广告 5"))
+            assertFalse("placeholder or other text $fake", matches(fake))
+        assertFalse(matches("跳过 5", false))
+        assertFalse(matches("跳过 5", name = "android.widget.ImageView"))
+        var clock = 10_000L
+        val graph = GkdExecutionCatalog(emptyList(), emptyList(), li.gkd.app.rule.RuleRuntime(now = { clock }),
+            { null }, { _, r -> r.id == model.id }, nativeDocuments = listOf(loaded))
+        val raw = graph.summary(model.pkg).appIdToRules.getValue(model.pkg).single()
+        assertEquals("clickNode", raw.parameters.action)
+        assertEquals(li.gkd.app.rule.ResetMatchType.App, raw.parameters.resetMatchType)
+        assertEquals(15000L, raw.parameters.matchTime)
+        assertTrue(raw.matchActivity(model.pkg, model.pkg + ".module.startup.StartupActivity"))
+        assertFalse(raw.matchActivity(model.pkg, model.pkg + ".module.main.MainActivity"))
+        assertFalse(raw.matchActivity("other.app", null))
+        assertTrue("native unknown activity semantics retained", raw.matchActivity(model.pkg, null))
+        val snapshot = li.gkd.app.matching.ForegroundRuleSnapshot(li.gkd.app.rule.TopActivity(model.pkg), false,
+            graph.summary(model.pkg))
+        var currentText = " 跳过 "
+        var nodeId = 1
+        val actions = arrayListOf<Int>()
+        val delays = arrayListOf<Long>()
+        val nodes = object : li.gkd.app.matching.query.RuleQueryNodes<Int> {
+            override suspend fun root() = 0
+            override fun appId(node: Int) = model.pkg
+            override suspend fun refresh(node: Int) = node
+            override suspend fun match(rule: li.gkd.app.rule.ResolvedRule, node: Int): Int? =
+                if (matches(currentText)) nodeId else null
+            override suspend fun perform(rule: li.gkd.app.rule.ResolvedRule, node: Int): li.gkd.app.model.ActionResult {
+                actions.add(node)
+                return li.gkd.app.model.ActionResult("clickNode", true)
+            }
+        }
+        suspend fun query() = li.gkd.app.matching.query.queryRules(
+            li.gkd.app.matching.MatchWork(1, li.gkd.app.matching.input.MatchTimingPolicy(),
+                li.gkd.app.matching.diagnostics.MatchDiagnostics()) { true }, snapshot, nodes, null, false,
+            { true }, { _, _, delay -> delays.add(delay) }, {}, { r, _, _ -> r.trigger() })
+        query()
+        assertTrue(delays.isEmpty())
+        currentText = "跳过 5"
+        query()
+        assertEquals(listOf(500L), delays)
+        assertTrue(actions.isEmpty())
+        clock += 499
+        query()
+        assertTrue(actions.isEmpty())
+        clock++
+        currentText = " 跳过 "
+        query()
+        assertTrue("old target is never clicked after it disappears", actions.isEmpty())
+        currentText = "跳过 4"
+        nodeId = 2
+        query()
+        assertEquals(listOf(2), actions)
+        assertEquals(li.gkd.app.rule.RuleStatus.ActionLimitReached, raw.status)
+    }
 
-    @Test fun hongguoExplicitPromptsMatchTextAndDescriptionWithoutCountdownOrBlindSwipe() {
+    @Test fun caihongBrandTakeoverStopsEveryGlobalSplashBranchOnlyForItsOwnPackage() {
         val loaded = GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
-        val model = loaded.byApp.getValue("com.phoenix.read").single { it.groupKey == 1 }
+        val brand = GkdRuleDocument.load(GkdRuleDocument.parse(
+            java.io.File("src/main/assets/rules_brand.json").readText()), RuleSource.GKD)
+        val metadata = brand.document.getValue("_sheepskip") as kotlinx.serialization.json.JsonObject
+        val disabled = (metadata.getValue("disabledRuleIds") as kotlinx.serialization.json.JsonArray)
+            .mapTo(hashSetOf()) { (it as kotlinx.serialization.json.JsonPrimitive).content }
+        val pkg = "com.ddyc.lotterytool"
+        val global = loaded.global.filter { it.groupKey == 0 }
+        assertTrue(global.isNotEmpty())
+        assertTrue(global.all { RuleRepository.isBrandDisabled(disabled, pkg, it) })
+        assertTrue(global.none { RuleRepository.isBrandDisabled(disabled, "other.app", it) })
+        assertTrue(loaded.byApp.getValue(pkg).none { RuleRepository.isBrandDisabled(disabled, pkg, it) })
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.global + loaded.byApp.values.flatten(),
+            li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null },
+            { app, model -> !RuleRepository.isBrandDisabled(disabled, app, model) }, nativeDocuments = listOf(brand))
+        assertTrue(graph.summary(pkg).globalRules.none { it.g.group.key == 0 })
+        assertTrue(graph.summary("other.app").globalRules.any { it.g.group.key == 0 })
+        val dedicated = graph.summary(pkg).appIdToRules.getValue(pkg).single {
+            graph.identities[it]?.id == "brand_caihong_numeric_splash_skip"
+        }
+        assertEquals(500L, dedicated.actionDelay)
+        assertEquals("clickNode", dedicated.parameters.action)
+    }
+
+    private val hongguoPrompt = "[text=\"上滑继续观看短剧\" || text=\"上滑继续观看剧集\" || text=\"上滑继续看短剧\" || desc=\"上滑继续观看短剧\" || desc=\"上滑继续观看剧集\" || desc=\"上滑继续看短剧\"][visibleToUser=true]"
+
+    private fun loadedBundled(): GkdNativeLoader.Loaded {
+        val raw = li.gkd.app.subscription.RawSubscriptionParser.parse(
+            java.io.File("src/main/assets/gkd.json5").readText(), preservePositions = true)
+        return GkdNativeLoader.adapt(RuleRepository.shortDramaSubscription(raw), "gkd")
+    }
+
+    @Test fun hongguoExplicitPromptMatchesTextAndDescriptionWithoutCountingDownText() {
+        val loaded = loadedBundled()
+        val model = loaded.byApp.getValue("com.phoenix.read").single { it.groupKey == 1 && it.key == 1 }
         val selector = checkNotNull(SelectorCache.compile(model.matchSelector))
         fun matches(field: String, value: String, visible: Boolean, width: Int, height: Int): Boolean {
             val root = com.sheepskip.app.ai.AiSnapshotNode(0, -1, kotlinx.serialization.json.buildJsonObject {
@@ -36,7 +147,7 @@ class RepositoryLayerTest {
         }
         for ((width, height) in listOf(1080 to 2400, 2400 to 1080)) {
             for (field in listOf("text", "desc")) {
-                for (prompt in listOf("上滑继续观看短剧", "上滑继续观看剧集")) {
+                for (prompt in listOf("上滑继续观看短剧", "上滑继续观看剧集", "上滑继续看短剧")) {
                     assertTrue("$field/$prompt/$width", matches(field, prompt, true, width, height))
                     assertFalse(matches(field, prompt, false, width, height))
                     assertFalse(matches(field, "5秒后" + prompt, true, width, height))
@@ -48,7 +159,7 @@ class RepositoryLayerTest {
         }
         val catalog = GkdExecutionCatalog(listOf(loaded.subscription), listOf(model),
             li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null }, { _, _ -> true })
-        val native = catalog.summary(model.pkg).appIdToRules.getValue(model.pkg).single()
+        val native = catalog.summary(model.pkg).appIdToRules.getValue(model.pkg).single { it.rule.key == 1 }
         assertTrue(native.matchActivity(model.pkg, "com.dragon.read.component.shortvideo.impl.fullscreen.ShortSeriesLandActivity"))
         assertTrue(native.matchActivity(model.pkg, "com.dragon.read.component.shortvideo.impl.ShortSeriesActivity"))
         assertFalse(native.matchActivity(model.pkg, model.pkg + ".OtherActivity"))
@@ -56,19 +167,48 @@ class RepositoryLayerTest {
         assertEquals(1, catalog.summary(model.pkg).appIdToRules.getValue(model.pkg).size)
     }
 
-    @Test fun hongguoOnlyKeepsExplicitContinuePromptInsteadOfBlindFiveSecondSwipe() {
-        val loaded = GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
+    @Test fun hongguoKeepsExplicitPromptAndRestoredFiveSecondSwipeWithGuards() {
+        val loaded = loadedBundled()
         val pkg = "com.phoenix.read"
         val group = loaded.subscription.apps.single { it.id == pkg }.groups.single { it.key == 1 }
-        assertEquals(listOf(1), group.rules.map { it.key })
-        assertEquals("显示[上滑继续观看短剧/剧集]的文字或描述时上滑跳过；不按固定间隔自动上滑。", group.desc)
-        val rule = loaded.byApp.getValue(pkg).single { it.groupKey == 1 }
+        assertEquals(listOf(1, 2), group.rules.map { it.key })
+        assertEquals("出现 广告/直播间 时上滑跳过, ①读秒结束后[上滑] ②未显示[选集/合集]时,每5秒[上滑]1次", group.desc)
+        val rule = loaded.byApp.getValue(pkg).single { it.groupKey == 1 && it.key == 1 }
         assertEquals("gkd:$pkg:1:0:0", rule.id)
         assertEquals(hongguoPrompt, rule.matchSelector)
         assertEquals(0L, rule.actionDelayMs)
         assertEquals("screenHeight * 0.7", rule.swipeStartY)
         assertEquals("screenHeight * 0.3", rule.swipeEndY)
         assertEquals(200L, rule.swipeDurationMs)
+        val periodic = group.rules.single { it.key == 2 }
+        assertEquals("②5秒[上滑]1次", periodic.name)
+        assertEquals(4000L, periodic.actionCd)
+        assertEquals(1000L, periodic.actionDelay)
+        assertNull(periodic.actionMaximum)
+        assertEquals(listOf("[text=\"选集\" || text^=\"合集\"][visibleToUser=false]"), periodic.matches)
+        assertEquals(listOf(
+            "[text=\"选集\" || text*=\"剧评\"][visibleToUser=true]",
+            "[text*=\"剧备字\" || text=\"全屏观看\"][height>0]",
+            "TextView[text$=\"%\"][text.length<5][height>-50 && height<1]",
+        ), periodic.excludeMatches)
+        assertEquals(200L, periodic.swipeArg!!.duration)
+        val loadedPeriodic = loaded.byApp.getValue(pkg).single { it.groupKey == 1 && it.key == 2 }
+        assertEquals("gkd:$pkg:1:1:0", loadedPeriodic.id)
+        assertEquals("screenWidth/2", loadedPeriodic.swipeStartX)
+        assertEquals("screenHeight * 0.7", loadedPeriodic.swipeStartY)
+        assertEquals("screenWidth/2", loadedPeriodic.swipeEndX)
+        assertEquals("screenHeight * 0.3", loadedPeriodic.swipeEndY)
+        assertEquals(200L, loadedPeriodic.swipeDurationMs)
+        assertEquals(1000L, loadedPeriodic.actionDelayMs)
+        assertEquals(4000L, loadedPeriodic.nativeActionCdMs)
+        val runtime = li.gkd.app.rule.RuleRuntime(now = { 10_000L })
+        val catalog = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten(),
+            runtime, { null }, { _, _ -> true })
+        val periodicResolved = catalog.summary(pkg).appIdToRules.getValue(pkg).single { it.key == 2 }
+        assertNull(periodicResolved.parameters.action)
+        assertEquals(4000L, periodicResolved.parameters.actionCd)
+        assertEquals(1000L, periodicResolved.parameters.actionDelay)
+        assertEquals(200L, periodicResolved.parameters.swipeArg?.duration)
         // The other same-name app already has an explicit prompt only. Do not alter it.
         val kuaishou = loaded.subscription.apps.single { it.id == "com.kuaishou.nebula" }
             .groups.single { it.key == 11 }
@@ -76,7 +216,7 @@ class RepositoryLayerTest {
         assertEquals("出现 广告 时上滑跳过, ①读秒结束后[上滑]", kuaishou.desc)
     }
 
-    @Test fun hongguoDownloadedAndArchivedRulesCannotRestoreTheRetiredBranch() {
+    @Test fun hongguoPromptAdaptationPreservesFiveSecondRuleAcrossDownloadedAndArchivedVersions() {
         for (version in listOf(668, 669, 700)) {
             val original = legacyHongguo(version)
             val before = li.gkd.app.subscription.SubscriptionJson.toJson5String(original)
@@ -84,26 +224,28 @@ class RepositoryLayerTest {
             val app = patched.apps.single { it.id == "com.phoenix.read" }
             val group = app.groups.single { it.key == 1 }
             val oldGroup = original.apps.single { it.id == app.id }.groups.single { it.key == 1 }
-            assertEquals(listOf(1), group.rules.map { it.key })
-            assertEquals("显示[上滑继续观看短剧/剧集]的文字或描述时上滑跳过；不按固定间隔自动上滑。", group.desc)
-            assertEquals(oldGroup.rules.first().copy(matches = listOf(hongguoPrompt)), group.rules.single())
+            assertEquals(listOf(1, 2), group.rules.map { it.key })
+            assertEquals(oldGroup.desc, group.desc)
+            assertEquals(oldGroup.rules.first().copy(matches = listOf(hongguoPrompt)), group.rules.first())
+            assertSame(oldGroup.rules[1], group.rules[1])
             assertEquals(oldGroup.activityIds, group.activityIds)
             assertEquals(oldGroup.enable, group.enable)
             assertEquals(original.id, patched.id)
             assertEquals(version, patched.version)
             assertSame(original.globalGroups, patched.globalGroups)
             assertSame(original.apps.last(), patched.apps.last())
-            assertSame(oldGroup.rules.first().swipeArg, group.rules.single().swipeArg)
+            assertSame(oldGroup.rules.first().swipeArg, group.rules.first().swipeArg)
             assertEquals(before, li.gkd.app.subscription.SubscriptionJson.toJson5String(original))
             assertSame(patched, RuleRepository.shortDramaSubscription(patched))
             val loaded = GkdNativeLoader.adapt(patched, "gkd")
             val catalog = GkdExecutionCatalog(listOf(patched), loaded.byApp.values.flatten() + loaded.global,
                 li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null }, { _, _ -> true })
             val native = catalog.summary(app.id).appIdToRules.getValue(app.id).filter { it.g.group.key == 1 }
-            assertEquals(1, native.size)
-            assertEquals(1, native.single().rule.key)
-            assertSame(group.rules.single(), native.single().rule)
-            assertEquals("gkd:${app.id}:1:0:0", catalog.identities.getValue(native.single()).id)
+            assertEquals(listOf(1, 2), native.map { it.rule.key })
+            assertSame(group.rules.first(), native.first().rule)
+            assertSame(group.rules[1], native[1].rule)
+            assertEquals(listOf("gkd:${app.id}:1:0:0", "gkd:${app.id}:1:1:0"),
+                native.map { catalog.identities.getValue(it).id })
             val off = GkdExecutionCatalog(listOf(patched), loaded.byApp.values.flatten() + loaded.global,
                 li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null }, { _, _ -> false })
             assertTrue(off.summary(app.id).appIdToRules[app.id].orEmpty().isEmpty())
@@ -123,8 +265,7 @@ class RepositoryLayerTest {
         val before = li.gkd.app.subscription.SubscriptionJson.toJson5String(input)
         val patched = RuleRepository.shortDramaSubscription(input)
         val actual = patched.apps.single().groups.single()
-        assertEquals(group.copy(rules = listOf(rule.copy(matches = listOf(hongguoPrompt))),
-            desc = "显示[上滑继续观看短剧/剧集]的文字或描述时上滑跳过；不按固定间隔自动上滑。"), actual)
+        assertEquals(group.copy(rules = listOf(rule.copy(matches = listOf(hongguoPrompt)))), actual)
         assertEquals(before, li.gkd.app.subscription.SubscriptionJson.toJson5String(input))
         assertSame(patched, RuleRepository.shortDramaSubscription(patched))
         for (different in listOf(rule.copy(key = 3), rule.copy(swipeArg = null),
@@ -135,7 +276,7 @@ class RepositoryLayerTest {
         }
     }
 
-    @Test fun shortDramaRetirementDoesNotRemoveDifferentSourcesAppsGroupsOrNewTargets() {
+    @Test fun shortDramaPromptPatchDoesNotAlterDifferentSourcesAppsGroupsOrNewTargets() {
         val original = legacyHongguo(669)
         val other = original.copy(id = 999L)
         assertSame(other, RuleRepository.shortDramaSubscription(other))
@@ -156,6 +297,145 @@ class RepositoryLayerTest {
         assertTrue(source.substringAfter("private fun readMainRaw(").substringBefore("private fun readMainFile(").contains("shortDramaSubscription(raw)"))
         assertFalse(source.substringAfter("private fun loadAuxLayer(").substringBefore("internal fun reloadAuxLayer(").contains("shortDramaSubscription("))
         assertFalse(source.substringAfter("private fun loadLocalLayer(").substringBefore("fun localLearned(").contains("shortDramaSubscription("))
+    }
+
+    private fun drawnHongguoModel(): Rule = GkdRuleDocument.load(GkdRuleDocument.parse(
+        java.io.File("src/main/assets/rules_brand.json").readText()), RuleSource.GKD)
+        .models.single { it.id == "brand_hongguo_drawn_ad_swipe" }
+
+    private fun drawnHongguoSnapshot(): com.sheepskip.app.ai.AiSnapshot = kotlinx.serialization.json.Json.decodeFromString(
+        java.io.File("src/test/resources/hongguo-drawn-ad-20261227.json").readText())
+
+    private fun drawnHongguoTarget(page: com.sheepskip.app.ai.AiSnapshot): Int? {
+        val model=drawnHongguoModel()
+        val graph=GkdExecutionCatalog(emptyList<li.gkd.app.subscription.RawSubscription>(),emptyList(),
+            li.gkd.app.rule.RuleRuntime(now={10000L}),{null},{_,_->true},nativeDocuments=listOf(
+                GkdRuleDocument.load(GkdRuleDocument.parse(java.io.File("src/main/assets/rules_brand.json").readText()),RuleSource.GKD)))
+        val rule=graph.summary(model.pkg).appIdToRules.getValue(model.pkg).single {
+            graph.identities[it]?.id == model.id }
+        val adapter=com.sheepskip.app.ai.AiSnapshotAdapter(page)
+        return li.gkd.app.matching.query.matchRuleSelectors(rule,adapter.root,{adapter.root},{node,selector ->
+            li.gkd.app.matching.query.querySingleSelector(node,selector,{adapter.root},adapter,rule.matchOptions,true)
+        })?.id
+    }
+
+    @Test fun drawnHongguoAdMatchesObservedTextureAndArrowWithoutOcrOrPixels() {
+        val page=drawnHongguoSnapshot()
+        assertEquals(20,page.nodes.size)
+        assertTrue(page.nodes.none { it.attr["visibleToUser"] == kotlinx.serialization.json.JsonPrimitive(true) &&
+            listOf("text","desc").any { k -> (it.attr[k] as? kotlinx.serialization.json.JsonPrimitive)?.content?.isNotEmpty() == true && it.attr[k] != kotlinx.serialization.json.JsonNull } })
+        assertEquals(119,drawnHongguoTarget(page))
+        // Optional local replay keeps the user's full, unmodified snapshot out of repository fixtures.
+        System.getenv("SHEEPSKIP_HONGGUO_REPLAY_ZIP")?.let { path ->
+            val full = java.util.zip.ZipFile(path).use { zip ->
+                val json = zip.getInputStream(checkNotNull(zip.getEntry("snapshot.json")))
+                    .bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val saved = kotlinx.serialization.json.Json.parseToJsonElement(json) as kotlinx.serialization.json.JsonObject
+                kotlinx.serialization.json.Json.decodeFromString<com.sheepskip.app.ai.AiSnapshot>(saved.getValue("tree").toString())
+            }
+            assertEquals(396,full.nodes.size)
+            assertEquals(119,drawnHongguoTarget(full))
+            val selector=checkNotNull(SelectorCache.compile(drawnHongguoModel().matchSelector))
+            val fullAdapter=com.sheepskip.app.ai.AiSnapshotAdapter(full)
+            val targets=full.nodes.mapNotNull { selector.match(it,fullAdapter)?.id }.toSet()
+            assertEquals("complete snapshot has exactly one returned container",setOf(119),targets)
+            assertEquals(full.nodes.filter { it.id in 117..136 }.map { it.id },page.nodes.map { it.id })
+            println("Full Hongguo snapshot replay: nodes=${full.nodes.size}, targets=$targets")
+        }
+        val adapter=com.sheepskip.app.ai.AiSnapshotAdapter(page)
+        val textRule=checkNotNull(SelectorCache.compile(hongguoPrompt))
+        assertNull(li.gkd.app.matching.query.querySingleSelector(adapter.root,textRule,{adapter.root},adapter,
+            li.gkd.selector.MatchOptions.default,true))
+        for (rotate in listOf(false,true)) for (scale in listOf(1,2,4)) {
+            val transformed=page.copy(nodes=page.nodes.map { node ->
+                val values=node.attr.toMutableMap()
+                val left=node.attr.getValue("left").toString().toInt()
+                val top=node.attr.getValue("top").toString().toInt()
+                val right=node.attr.getValue("right").toString().toInt()
+                val bottom=node.attr.getValue("bottom").toString().toInt()
+                for ((key,value) in mapOf("left" to (if(rotate) top else left),"top" to (if(rotate) left else top),
+                    "right" to (if(rotate) bottom else right),"bottom" to (if(rotate) right else bottom)))
+                    values[key]=kotlinx.serialization.json.JsonPrimitive(value*scale+100)
+                node.copy(attr=kotlinx.serialization.json.JsonObject(values))
+            })
+            assertEquals(119,drawnHongguoTarget(transformed))
+        }
+    }
+
+    @Test fun drawnHongguoAdRequiresAllObservedContainerTextureAndArrowEvidence() {
+        val page=drawnHongguoSnapshot()
+        val changes=listOf(119 to ("vid" to "other"),122 to ("vid" to "other"),
+            131 to ("name" to "android.view.View"),135 to ("name" to "android.view.View"),
+            131 to ("visibleToUser" to false),135 to ("visibleToUser" to false),
+            136 to ("visibleToUser" to false),136 to ("name" to "android.widget.TextView"),
+            136 to ("childCount" to 1),136 to ("text" to "其他内容"),136 to ("desc" to "其他描述"),
+            135 to ("text" to "其他内容"),135 to ("desc" to "其他描述"),135 to ("childCount" to 1),
+            122 to ("visibleToUser" to false),120 to ("name" to "android.view.ViewGroup"),
+            119 to ("visibleToUser" to false),124 to ("childCount" to 3),125 to ("childCount" to 3))
+        for ((id,change) in changes) {
+            val modified=page.copy(nodes=page.nodes.map { node -> if(node.id != id) node else {
+                val attr=node.attr.toMutableMap()
+                attr[change.first]=when(val value=change.second) {
+                    is Boolean -> kotlinx.serialization.json.JsonPrimitive(value)
+                    is Int -> kotlinx.serialization.json.JsonPrimitive(value)
+                    else -> kotlinx.serialization.json.JsonPrimitive(value.toString())
+                }
+                node.copy(attr=kotlinx.serialization.json.JsonObject(attr))
+            } })
+            assertNull("missing evidence $id/$change",drawnHongguoTarget(modified))
+        }
+    }
+
+    @Test fun drawnHongguoAdNeverCombinesEvidenceAcrossSeparateAdContainers() {
+        val page=drawnHongguoSnapshot()
+        val root=com.sheepskip.app.ai.AiSnapshotNode(0,-1,kotlinx.serialization.json.buildJsonObject {
+            put("name",kotlinx.serialization.json.JsonPrimitive("android.widget.FrameLayout"))
+            put("childCount",kotlinx.serialization.json.JsonPrimitive(2))
+            put("index",kotlinx.serialization.json.JsonPrimitive(0))
+        })
+        fun branch(offset:Int,hidden:Int):List<com.sheepskip.app.ai.AiSnapshotNode> = page.nodes.map { node ->
+            val attr=node.attr.toMutableMap()
+            if(node.id == 117) attr["index"]=kotlinx.serialization.json.JsonPrimitive(if(offset == 0) 0 else 1)
+            if(node.id == hidden) attr["visibleToUser"]=kotlinx.serialization.json.JsonPrimitive(false)
+            node.copy(id=node.id+offset,pid=if(node.pid == -1) 0 else node.pid+offset,
+                attr=kotlinx.serialization.json.JsonObject(attr))
+        }
+        for(missing in listOf(135,136)) {
+            val mixed=page.copy(nodes=listOf(root)+branch(0,131)+branch(1000,missing))
+            assertNull("video and $missing must belong to the same container",drawnHongguoTarget(mixed))
+        }
+        val empty=page.copy(nodes=listOf(root.copy(attr=kotlinx.serialization.json.buildJsonObject {
+            put("name",kotlinx.serialization.json.JsonPrimitive("android.widget.FrameLayout"))
+            put("childCount",kotlinx.serialization.json.JsonPrimitive(0))
+            put("index",kotlinx.serialization.json.JsonPrimitive(0))
+        })))
+        assertNull(drawnHongguoTarget(empty))
+    }
+
+    @Test fun drawnHongguoAdIsExplicitOptInAndUsesNativeActivityAndCounterSemantics() {
+        val model=drawnHongguoModel()
+        assertEquals(false,model.defaultEnabled)
+        assertEquals(ActionKind.SWIPE_ARG,model.actionKind)
+        assertEquals(1,model.actionMax)
+        assertEquals(listOf("com.dragon.read.component.shortvideo.impl.ShortSeriesActivity"),model.activityIds)
+        assertEquals("screenHeight * 0.7",model.swipeStartY)
+        assertEquals("screenHeight * 0.3",model.swipeEndY)
+        assertEquals(200L,model.swipeDurationMs)
+        for (forbidden in listOf("[width","[height","[left","[top","[right","[bottom","点击进入游戏","text=\"选集\""))
+            assertFalse(model.matchSelector.contains(forbidden))
+        val loaded=GkdRuleDocument.load(GkdRuleDocument.parse(java.io.File("src/main/assets/rules_brand.json").readText()),RuleSource.GKD)
+        val graph=GkdExecutionCatalog(emptyList<li.gkd.app.subscription.RawSubscription>(),emptyList(),
+            li.gkd.app.rule.RuleRuntime(now={10000L}),{null},{_,r -> r.id == model.id},nativeDocuments=listOf(loaded))
+        val rule=graph.summary(model.pkg).appIdToRules.getValue(model.pkg).single()
+        assertTrue(rule.matchActivity(model.pkg,model.activityIds!!.single()))
+        assertFalse(rule.matchActivity(model.pkg,"com.dragon.read.component.shortvideo.impl.fullscreen.ShortSeriesLandActivity"))
+        assertFalse(rule.matchActivity("other.app",model.activityIds!!.single()))
+        assertTrue("unknown activity follows native matching semantics",rule.matchActivity(model.pkg,null))
+        assertTrue("activity allowlist uses native prefix matching",rule.matchActivity(model.pkg,model.activityIds!!.single()+"Alias"))
+        rule.trigger()
+        assertEquals(li.gkd.app.rule.RuleStatus.ActionLimitReached,rule.status)
+        rule.resetState(12000L)
+        assertEquals("native lifecycle reset restores the quota",li.gkd.app.rule.RuleStatus.Ready,rule.status)
     }
 
     @Test fun hongguoManjuStillRequiresTheVisibleAdAndHasNoFiveSecondFallback() {

@@ -3,6 +3,7 @@
 # 新主服务已经是 SelectToSpeakService，不再补回退役的 SkipService/旧附加服务。
 PKG=com.sheepskip.app
 PREFS=/data/user/0/$PKG/shared_prefs/a11y_recovery_ledger.xml
+PRIV_PREFS=/data/user/0/$PKG/shared_prefs/priv_auto_grant.xml
 
 [ "$1" = "once" ] || exit 0
 # 凭据存储在首次解锁前不可读；有限等候解锁，而不是开机立即退出。
@@ -14,6 +15,7 @@ done
 [ -r "$PREFS" ] || exit 0
 # 尊重应用内明确关闭，未曾授权过也不主动开启。
 grep -q 'name="explicit_off" value="true"' "$PREFS" && exit 0
+[ -r "$PRIV_PREFS" ] && grep -q 'name="service_stopped" value="true"' "$PRIV_PREFS" && exit 0
 grep -q 'name="last_known_on" value="true"' "$PREFS" || exit 0
 # Only the owner user is supported by this root bootstrap.
 pm grant --user 0 "$PKG" android.permission.WRITE_SECURE_SETTINGS || exit 0
@@ -32,5 +34,6 @@ done
 
 # Recheck user intent after waiting. The owner alone applies budget/mode/scope policy.
 grep -q 'name="explicit_off" value="true"' "$PREFS" && exit 0
+[ -r "$PRIV_PREFS" ] && grep -q 'name="service_stopped" value="true"' "$PRIV_PREFS" && exit 0
 am start-foreground-service --user 0 -n "$PKG/.KeepAliveService" >/dev/null 2>&1
 exit 0

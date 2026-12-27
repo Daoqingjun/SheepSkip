@@ -17,6 +17,32 @@ class ScreenServiceIntegrationTest {
         return source.substring(from, until)
     }
 
+    @Test fun nativeMasksAreSharedAcrossChannelsAndManualSourcesRefreshThem() {
+        val mask = section("private fun applyEventMask(", "private val screenReceiver =")
+        assertTrue(mask.contains("GkdExecutionHost.READY_FOR_DEVICE"))
+        assertTrue(mask.contains("NativeEventSubscription.mask("))
+        assertTrue(mask.contains("manualRead = manualInputRequested()"))
+        assertTrue(mask.contains("clicks = settings.captureEnabled || settings.runLogEnabled ||"))
+        assertFalse(mask.contains("clicks = manualInputRequested()"))
+        val automation = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        val autoMask = automation.substringAfter("private fun updateMask()").substringBefore("@Suppress(\"DEPRECATION\") fun event(")
+        assertTrue(autoMask.contains("NativeEventSubscription.mask("))
+        assertTrue(autoMask.contains("clicks = settings.captureEnabled || manualLogging()"))
+        assertFalse(autoMask.contains("TYPE_VIEW_CLICKED"))
+        for (name in listOf("accessibility_service_config.xml","accessibility_service_privileged.xml")) {
+            val xml = File("src/main/res/xml/$name").readText()
+            val types = Regex("android:accessibilityEventTypes=\"([^\"]+)\"").find(xml)!!.groupValues[1].split('|').toSet()
+            assertEquals(name,setOf("typeWindowStateChanged","typeWindowsChanged","typeWindowContentChanged"),types)
+        }
+        val engine = File("src/main/java/com/sheepskip/app/engine/RuleEngine.kt").readText()
+        val start = engine.substringAfter("fun startCapture(").substringBefore("@Volatile private var finishingBatch")
+        val stop = engine.substringAfter("fun stopCapture(").substringBefore("private fun captureClick(")
+        assertTrue(start.contains("refreshLearningDelivery()"))
+        assertTrue(stop.contains("refreshLearningDelivery()"))
+        val end = automation.substringAfter("fun manualAdmissionChanged()").substringBefore("fun canMatch()")
+        assertTrue(end.contains("updateMask()"))
+    }
+
     @Test fun allThreeBroadcastsReconcileActualInteractiveState() {
         val receiver = section("private val screenReceiver =", "private fun registerScreenReceiver(")
         val register = section("private fun registerScreenReceiver(", "private fun unregisterScreenReceiver(")
@@ -135,28 +161,26 @@ class ScreenServiceIntegrationTest {
         assertEquals(1, Regex("eng.setPaymentQuiet\\(paymentQuiet \\|\\| paymentResumePending\\)").findAll(source).count())
     }
 
-    @Test fun paymentTransitionsKeepKeyFilteringWithoutRestoringWindowReadFlags() {
+    @Test fun allModesLeaveVolumeKeysToTheSystemAndPaymentStillDropsReadFlags() {
         val mask = section("private fun applyEventMask(", "private val screenReceiver =")
         val fullFlags = mask.substringAfter("val fullFlags =").substringBefore("val base =")
         val flags = mask.substringAfter("val flags = when {").substringBefore("else -> fullFlags")
         val quietFlags = flags.substringAfter("paymentQuiet ->").trim()
         assertTrue(flags.contains("paymentQuiet && manualInputRequested() -> fullFlags"))
-        // Android 14 rebuilds the input chain when key filtering changes, dropping the rest
-        // of an in-progress swipe. Both directions must keep the same filtering feature.
-        assertTrue(fullFlags.contains("AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS"))
-        assertEquals("AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS", quietFlags)
+        assertEquals("0", quietFlags)
+        assertFalse(source.contains("FLAG_REQUEST_FILTER_KEY_EVENTS"))
+        assertFalse(source.contains("override fun onKeyEvent("))
+        assertFalse(source.contains("KEYCODE_VOLUME_") || source.contains("input.volume"))
         for (flag in listOf("FLAG_INCLUDE_NOT_IMPORTANT_VIEWS", "FLAG_REPORT_VIEW_IDS", "FLAG_RETRIEVE_INTERACTIVE_WINDOWS")) {
             assertTrue(fullFlags.contains(flag))
             assertFalse(quietFlags.contains(flag))
         }
         assertTrue(mask.contains("paymentQuiet -> AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or\n                    AccessibilityEvent.TYPE_WINDOWS_CHANGED"))
-        val keyHandler = section("override fun onKeyEvent(", "private fun retireConnection(")
-        assertTrue(keyHandler.contains("return false // System owns"))
-        assertFalse(keyHandler.contains("return true"))
-        val log = keyHandler.indexOf("RunLog.event(\"input.volume\"")
-        assertTrue(keyHandler.indexOf("LogArchives.status.value.active") in 0 until log)
-        assertTrue(keyHandler.contains("event.repeatCount") && keyHandler.contains("event.eventTime - event.downTime"))
-        assertFalse(keyHandler.contains("AudioManager") || keyHandler.contains("adjustStreamVolume"))
+        for (name in listOf("accessibility_service_config.xml", "accessibility_service_privileged.xml")) {
+            val xml = File("src/main/res/xml/$name").readText()
+            assertFalse(name, xml.contains("canRequestFilterKeyEvents=\"true\""))
+            assertFalse(name, xml.contains("flagRequestFilterKeyEvents"))
+        }
     }
 
     @Test fun explicitManualCaptureIsIndependentOfPaymentAndKeepsOwnershipAndMasking() {
@@ -174,6 +198,29 @@ class ScreenServiceIntegrationTest {
         assertFalse(payment.contains("learning.cancel") || payment.contains("stopDirectMark()"))
         val reconnect = section("override fun onServiceConnected()", "private var sleepDropAt")
         assertTrue(reconnect.contains("paymentPage(cur, null, packageName) == PaymentPage.SENSITIVE"))
+    }
+
+    @Test fun legacySnapshotUsesDurableNodesWithoutLoadingTheScreenshotBranch() {
+        val start = section("internal fun startSnapshotLearning(", "@Volatile internal var recordingStepBatch")
+        assertTrue(start.contains("VERSION.SDK_INT >= 26"))
+        assertFalse(start.contains("check(android.os.Build.VERSION.SDK_INT >= 30)"))
+        assertTrue(start.contains("SnapshotWindow(includeImage && android.os.Build.VERSION.SDK_INT >= 30)"))
+        assertTrue(start.contains("SnapshotLearningGate.ACCESSIBILITY_OFF_MESSAGE"))
+        val dispatch = section("internal fun captureMarkedFrame(", "private fun captureImageMarkedFrame(")
+        assertTrue(dispatch.indexOf("val session = snapshotWindow") < dispatch.indexOf("if (android.os.Build.VERSION.SDK_INT < 30)"))
+        assertTrue(dispatch.contains("if (android.os.Build.VERSION.SDK_INT >= 30) captureLearningFrame(appId, session, done)"))
+        assertTrue(dispatch.contains("else captureControlsFrame(appId, done)"))
+        assertFalse(dispatch.contains("TakeScreenshotCallback") || dispatch.contains("takeScreenshot("))
+        val legacy = section("private fun captureControlsFrame(", "private fun captureLearningFrame(")
+        assertTrue(legacy.contains("captureMarkedPage(appId, metrics.widthPixels, metrics.heightPixels, savedAt)"))
+        assertTrue(legacy.contains("bitmap = null, savedAt = savedAt"))
+        assertTrue(legacy.contains("纯控件快照，不含图片"))
+        assertFalse(legacy.contains("takeScreenshot(") || legacy.contains("ScreenshotResult"))
+        assertFalse(legacy.contains("postDelayed(") || legacy.contains("attachScreenshot("))
+        val capture = section("internal fun captureMarkedPage(", "internal fun captureMarkedFrame(")
+        assertTrue(capture.indexOf("LearningSnapshotStore(noBackupFilesDir).save(") < capture.indexOf("mainHandler.post { done(result) }"))
+        assertTrue(capture.contains("if (onValidated == null) learningWindow?.endRead()"))
+        assertTrue(capture.contains("maskSensitive = learningWindow != null"))
     }
 
     @Test fun bestPayAndOrdinaryPaymentsKeepTheirExistingProtection() {

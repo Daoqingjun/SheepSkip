@@ -204,7 +204,7 @@ class KeepAliveService : Service() {
 
     private fun buildNotification(text: String): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_sheep)
+            .setSmallIcon(R.drawable.ic_sheep_notification)
             .setContentTitle("羊跳跳正在守护")
             .setContentText(text)
             .setContentIntent(PendingIntent.getActivity(

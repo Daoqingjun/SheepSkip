@@ -12,6 +12,11 @@ import moe.shizuku.server.IShizukuService
 import rikka.shizuku.Shizuku
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import priv.kit.core.Privilege as BinderPrivilege
+import priv.kit.core.PrivilegeServerInfo
+import priv.kit.core.command.PrivilegeCommand
 
 /**
  * 特权执行层：root 与 Shizuku 两条通道。
@@ -73,101 +78,165 @@ object Privilege {
     /** Shizuku 是否在跑，且已给羊跳跳授权。 */
     fun shizukuReady(): Boolean = shizukuState() == ShizukuState.AUTHORIZED
 
-    /** 自动补授失败后的冷却，避免 Shizuku 刚起还不稳时反复重试。 */
-    private const val AUTO_GRANT_RETRY_MS = 10 * 60 * 1000L
-    @Volatile
-    private var lastAutoGrantAt = 0L
-
-    /** root 自动探测只做一次：`su -c id` 会弹 KernelSU/Magisk 的授权框，不能被反复弹。 */
+    @Volatile private var lastAutoGrantAt = 0L
     private const val AUTO_PREFS = "priv_auto_grant"
-    private const val KEY_ROOT_TRIED = "root_tried"
     @Volatile private var grantInFlight = false
+    private var pendingGrant: Triple<Context, String, Long>? = null
     private var lastGrantChannel = Channel.NONE
+    private var lastRootOwner: android.os.IBinder? = null
+    // Process-local success only: a new Binder, explicit restart or APK process must verify again.
+    private var bootScriptsReady: Pair<android.os.IBinder, Long>? = null
 
-    /** 已授权Root在启动/回前台时准备本包WSS与ColorOS豁免；其它通道保持只读同步。 */
-    fun autoGrantWriteSecure(context: Context, reason: String) {
+    /** Attach only: neither a saved marker nor a past su success can request root here. */
+    internal fun liveRootServer(connect: Boolean = false): PrivilegeServerInfo? = runCatching {
+        if (android.os.Build.VERSION.SDK_INT < 26) return null
+        AutomationConnection.enableHiddenApiAccess()
+        if (connect) runCatching { BinderPrivilege.connectReadyServer() }
+        BinderPrivilege.getServerInfo()?.takeIf { it.uid == 0 && it.lifecycleBinder.isBinderAlive }
+    }.getOrNull()
+
+    /** Background management commands through an already-running uid0 server. Never falls back to su. */
+    internal fun execRootServer(command: String, timeoutMs: Long,
+        owner: android.os.IBinder? = null, current: () -> Boolean = { true }): Result {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+            return Result(false, -1, "", Channel.ROOT, "background_thread_required")
+        return try {
+            val server = liveRootServer() ?: error("root_server_unavailable")
+            check((owner == null || server.lifecycleBinder === owner) && current()) { "root_setup_cancelled" }
+            runBlocking {
+                withTimeout(timeoutMs + 1_000L) {
+                    check(current() && liveRootServer()?.lifecycleBinder === server.lifecycleBinder)
+                    val process = BinderPrivilege.startCommand(PrivilegeCommand(
+                        listOf("/system/bin/sh", "-c", "[ \"\$(id -u)\" = 0 ] || exit 1; $command"), emptyMap(), null), timeoutMs)
+                    try {
+                        val result = process.awaitResult(64 * 1024)
+                        val valid = current() && liveRootServer()?.lifecycleBinder === server.lifecycleBinder
+                        Result(valid && result.exitCode == 0 && !result.stdoutTruncated && !result.stderrTruncated,
+                            result.exitCode, result.stdout.toString(Charsets.UTF_8).trim(), Channel.ROOT,
+                            if (!valid) "root_setup_cancelled" else result.stderr.toString(Charsets.UTF_8).trim().ifEmpty { null })
+                    } finally { process.close() }
+                }
+            }
+        } catch (error: Exception) {
+            Result(false, -1, "", Channel.ROOT, error.message ?: error.javaClass.simpleName)
+        }
+    }
+
+    /** Lifecycle/channel events reuse live Root only; no su discovery or automatic enable. */
+    fun autoGrantWriteSecure(context: Context, reason: String, expectedTicket: Long? = null) {
         val app = context.applicationContext
+        val ticket = expectedTicket ?: PrivilegeService.setupTicket(app) ?: return
+        if (!PrivilegeService.isCurrent(ticket)) return
         synchronized(this) {
-            if (grantInFlight) return
+            if (grantInFlight) { pendingGrant = Triple(app, reason, ticket); return }
             grantInFlight = true
         }
         Thread {
             try {
-                val prefs = app.getSharedPreferences(AUTO_PREFS, Context.MODE_PRIVATE)
-                // Automatic setup reuses only a Root identity already established in this process;
-                // a persisted marker alone must not make background code launch su after reboot.
-                val rootKnown = RootShell.alreadyAuthorized()
+                val root = liveRootServer(connect = true)
+                fun current() = PrivilegeService.isCurrent(ticket)
+                if (!current()) return@Thread
+                if (bootScriptsReady?.first !== root?.lifecycleBinder || bootScriptsReady?.second != ticket)
+                    bootScriptsReady = null
                 val channel = when {
                     AdbConnectionClient.isConnected() -> Channel.ADB
                     shizukuReady() -> Channel.SHIZUKU
-                    rootKnown -> Channel.ROOT
+                    root != null -> Channel.ROOT
                     else -> Channel.NONE
                 }
                 val now = SystemClock.elapsedRealtime()
-                val explicitEvent = reason == "channel_connected" || reason == "activity_resume" || reason == "shizuku_permission_granted"
+                val explicitEvent = reason in setOf("channel_connected", "activity_resume",
+                    "shizuku_permission_granted", "root_server_connected")
+                val freshRoot = root != null && root.lifecycleBinder !== lastRootOwner
                 val retryAllowed = com.sheepskip.app.KeepAlivePolicy.allowGrantRetry(now, lastAutoGrantAt,
-                    channel == lastGrantChannel, explicitEvent)
+                    channel == lastGrantChannel && !freshRoot, explicitEvent)
                 if (channel == Channel.NONE && !SkipService.canWriteSecure(app)) return@Thread
-                if (!retryAllowed && !(rootKnown && explicitEvent && !SkipService.canWriteSecure(app))) return@Thread
-                if (retryAllowed) {
-                    lastAutoGrantAt = now
-                    lastGrantChannel = channel
+                if (!retryAllowed) return@Thread
+                lastAutoGrantAt = now
+                lastGrantChannel = channel
+                lastRootOwner = root?.lifecycleBinder
+                if (com.sheepskip.app.KeepAlivePolicy.allowRootSetup(root != null,
+                        if (freshRoot) "root_server_connected" else reason,
+                        SkipService.canWriteSecure(app), false) && root != null) {
+                    prepareAuthorizedRoot(app, reason, root, ticket, ::current)
                 }
-                if (com.sheepskip.app.KeepAlivePolicy.allowRootSetup(rootKnown, reason,
-                        SkipService.canWriteSecure(app), prefs.getBoolean("root_setup_wss_v1", false))) {
-                    prepareAuthorizedRoot(app, reason)
-                }
+                if (!current()) return@Thread
+                // Input preparation is not a mode change or accessibility enable.
+                if (root != null) PrivilegeService.publishRoot(ticket, root)
+                if (root != null || A11yRestore.shouldRun(app)) PrivilegedTouch.prepare(app, channel, ticket)
                 if (!SkipService.canWriteSecure(app)) {
-                    if (AutomationRuntime.isSelected(app)) AutomationRuntime.checkEvent(app, reason)
+                    if (AutomationRuntime.isSelected(app) && current()) AutomationRuntime.checkEvent(app, reason)
                     return@Thread
                 }
-                // 准备权限不等于开启匹配；模式、用户停用和局部暂停门禁仍独立生效。
+                if (!current()) return@Thread
+                com.sheepskip.app.AccessibilityShortcut.removeOwnedShortcut(app, ::current)
+                if (!current()) return@Thread
                 if (AutomationRuntime.isSelected(app)) {
                     AutomationRuntime.checkEvent(app, reason)
                     return@Thread
                 }
-                if (com.sheepskip.app.A11yRestore.shouldRun(app)) PrivilegedTouch.prepare(app, channel)
                 ScopedServiceController.reconnect(app)
-                if (ScopedServiceController.blocks(app)) return@Thread
-                if (SkipService.canWriteSecure(app)) {
-                    if (!A11yRestore.shouldRun(app)) return@Thread
-                    if (A11yRestore.shouldRun(app)) PrivilegedKeepAlive.sync(app, channel)
-                    A11yRestore.restoreAsync(app)
+                if (!current() || ScopedServiceController.blocks(app)) return@Thread
+                if (A11yRestore.shouldRun(app) && !com.sheepskip.app.data.Settings(app).silentMode) {
+                    PrivilegedKeepAlive.sync(app, channel)
+                    if (current()) A11yRestore.restoreAsync(app)
                 }
-            } finally { grantInFlight = false }
+            } catch (error: Exception) {
+                com.sheepskip.app.KeepAliveDiagnostics.record(app, "root_setup", reason,
+                    "failed:${error.javaClass.simpleName}")
+            } finally {
+                val pending = synchronized(this) {
+                    grantInFlight = false
+                    pendingGrant.also { pendingGrant = null }
+                }
+                pending?.let { (context, event, generation) -> autoGrantWriteSecure(context, event, generation) }
+            }
         }.apply { name = "priv-auto-grant" }.start()
     }
 
-    /** 只针对本包，后台执行；uid、权限和豁免分别回读，不写无障碍开关/组件或全局安全策略。 */
-    private fun prepareAuthorizedRoot(context: Context, reason: String) {
-        val prefs = context.getSharedPreferences(AUTO_PREFS, Context.MODE_PRIVATE)
-        if (!RootShell.alreadyAuthorized() && !prefs.getBoolean("root_authorized", false)) return
-        val identity = exec(context, Channel.ROOT, "id", 8_000L)
-        if (!identity.ok || !Regex("(?:^|\\s)uid=0(?:\\D|$)").containsMatchIn(identity.output)) {
-            com.sheepskip.app.KeepAliveDiagnostics.record(context, "root_setup", reason, "root_unavailable")
-            return
-        }
-        RootShell.rememberAuthorized()
-        if (prefs.getBoolean("root_authorized", false).not()) {
-            prefs.edit().putBoolean("root_authorized", true).apply()
-        }
-        prefs.edit().putBoolean("root_authorized", true).apply()
-        val hasWss = SkipService.canWriteSecure(context)
-        if (!hasWss) {
-            val pkg = "'" + context.packageName.replace("'", "'\\''") + "'"
-            val user = android.os.Process.myUid() / 100_000
-            val grant = exec(context, Channel.ROOT,
-                "pm grant --user $user $pkg android.permission.WRITE_SECURE_SETTINGS", 8_000L)
+    /** Independent package-scoped grants: WSS success must not hide AppOps failure. */
+    private fun prepareAuthorizedRoot(context: Context, reason: String, server: PrivilegeServerInfo,
+        ticket: Long, current: () -> Boolean) {
+        fun execute(command: String) = execRootServer(command, 8_000L, server.lifecycleBinder, current)
+        val identity = execute("id -u")
+        if (!identity.ok || identity.output.trim() != "0" || !current()) return
+        val pkg = "'" + context.packageName.replace("'", "'\\''") + "'"
+        val user = android.os.Process.myUid() / 100_000
+        if (!SkipService.canWriteSecure(context)) {
+            val grant = execute("pm grant --user $user $pkg android.permission.WRITE_SECURE_SETTINGS")
             val verified = SkipService.canWriteSecure(context)
             A11yRestore.recordAutoGrant(context, verified,
-                if (verified) null else grant.error ?: grant.output.ifBlank { "permission_readback_failed" }, Channel.ROOT.name)
-            if (!verified) return
+                if (verified) null else grant.error ?: "permission_readback_failed", Channel.ROOT.name)
         }
-        prefs.edit().putBoolean("root_setup_wss_v1", true).apply()
-        // ensureExempt只追加本包，保持已有项；非ColorOS且无该键时不创建。
-        val exempt = A11yRestore.ensureExempt(context)
+        if (!current()) return
+        val wss = SkipService.canWriteSecure(context)
+        if (wss) context.getSharedPreferences(AUTO_PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("root_setup_wss_v1", true).apply()
+        fun restrictedAllowed(): Boolean? = if (android.os.Build.VERSION.SDK_INT < 33) null else runCatching {
+            context.getSystemService(android.app.AppOpsManager::class.java).unsafeCheckOpNoThrow(
+                "android:access_restricted_settings", android.os.Process.myUid(), context.packageName) ==
+                android.app.AppOpsManager.MODE_ALLOWED
+        }.getOrNull()
+        var restricted = restrictedAllowed()
+        if (android.os.Build.VERSION.SDK_INT >= 33 && restricted != true && current()) {
+            val result = execute("appops set --user $user $pkg ACCESS_RESTRICTED_SETTINGS allow")
+            restricted = restrictedAllowed()
+            com.sheepskip.app.KeepAliveDiagnostics.record(context, "root_restricted_settings", reason,
+                "verified=$restricted,commandOk=${result.ok}")
+        }
+        if (!current()) return
+        val exempt = wss && A11yRestore.ensureExempt(context)
+        if (!current()) return
+        val prepared = bootScriptsReady
+        val scripts = if (prepared != null && prepared.first === server.lifecycleBinder && prepared.second == ticket) true else {
+            A11yRestore.installBootScript(context,
+                executor = { execute(it).ok }, current = current, runOnce = false).also { ready ->
+                bootScriptsReady = if (ready && current() &&
+                    liveRootServer()?.lifecycleBinder === server.lifecycleBinder) server.lifecycleBinder to ticket else null
+            }
+        }
         com.sheepskip.app.KeepAliveDiagnostics.record(context, "root_setup", reason,
-            "wss=true,exempt=$exempt,inputReady=${PrivilegedTouch.available}")
+            "wss=$wss,restricted=$restricted,exempt=$exempt,bootScript=$scripts,inputReady=${PrivilegedTouch.available}")
     }
 
     /**

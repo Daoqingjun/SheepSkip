@@ -9,11 +9,31 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.UUID
 
-/** 只数现有工作，不开新任务。读取项是在现有读取线程池成功提交的次数。 */
+/** 只数现有调用点，不开新任务；submitted 历史字段不保证底层 Binder 已开始。 */
 internal enum class DiagnosticWork(val key: String) {
     DEFER_QUEUED("deferQueued"), SCAN_QUEUED("scanQueued"), SCAN_STARTED("scanStarted"),
     ROOT_SUBMITTED("rootSubmitted"), SNAPSHOT_SUBMITTED("snapshotSubmitted"),
     LIVE_QUERY_SUBMITTED("liveQuerySubmitted"), INDEX_QUERY_SUBMITTED("indexQuerySubmitted"),
+}
+
+/** Fixed counters, not dynamic page/package keys. Root attempts are not physical Binder submissions. */
+internal enum class NativeCacheReason(val key: String) {
+    QUERY_STARTED("query_started"), QUERY_EVENT_STARTED("query_event_started"),
+    CLEAR_OLD_APP("clear_old_app"), CLEAR_LOCAL_SOURCE("clear_local_source"),
+    CLEAR_ROOT_SOURCE("clear_root_source"), CLEAR_EVENT_WITHOUT_SOURCE("clear_event_without_source"),
+    CLEAR_NONE("clear_none"),
+    ROOT_CALL("root_call"), ROOT_GUARD_REJECTED("root_guard_rejected"), ROOT_COALESCED("root_coalesced"),
+    ROOT_STARTED("root_started"), ROOT_EVENT_STARTED("root_event_started"),
+    ROOT_ACCEPTED("root_accepted"), ROOT_REJECTED("root_rejected"), ROOT_UNAVAILABLE("root_unavailable"),
+    ROOT_PACKAGE_MISSING("root_package_missing"), ROOT_BLOCKED_ACCEPTED("root_blocked_accepted"),
+    ROOT_BLOCKED_REJECTED("root_blocked_rejected"), ROOT_READ_UNAVAILABLE("root_read_unavailable"),
+    ROOT_CANCELLED("root_cancelled"), ROOT_FAILED("root_failed"),
+    ROOT_CACHE_MISSING("root_cache_missing"), ROOT_CACHE_PAGE("root_cache_page"),
+    ROOT_CACHE_QUERY_PAGE("root_cache_query_page"), ROOT_CACHE_EXPIRED("root_cache_expired"),
+    ROOT_CACHE_WINDOW("root_cache_window"), ROOT_CACHE_HIT("root_cache_hit"),
+    INLINE_BLOCKED("inline_blocked"), INLINE_STARTED("inline_started"),
+    INLINE_ACCEPTED("inline_accepted"), INLINE_REJECTED("inline_rejected"),
+    INLINE_UNAVAILABLE("inline_unavailable"), INLINE_READ_UNAVAILABLE("inline_read_unavailable"),
 }
 
 /** 纯内存状态；调用方用同一把锁保护写入、开关和快照。 */
@@ -46,7 +66,8 @@ internal class StructuredRunLog(
             "matchedCount", "ruleCount", "attempt", "retry", "durationMs", "costMs",
             "elapsedMs", "delayMs", "queueDelayMs", "windowCostMs", "rootCostMs",
             "snapshotCostMs", "postWindowCostMs", "finalRootCostMs", "intervalMs",
-            "timeoutMs", "remainingMs", "sinceMs", "focusProtocol",
+            "timeoutMs", "remainingMs", "sinceMs", "focusProtocol", "pageToken",
+            "childBefore", "parentBefore", "indexBefore", "childAfter", "parentAfter", "indexAfter",
             "x", "y", "left", "top", "right", "bottom", "width", "height", "visibleArea", "fullArea",
         )
         private val booleanFields = setOf(
@@ -54,7 +75,7 @@ internal class StructuredRunLog(
             "visible", "clickable", "checked", "checkable", "selected", "fallback",
             "cached", "loaded", "cancelled", "timedOut", "native", "foreground",
             "posted", "liveUpdateApi", "xiaomiSystem", "supportsIsland", "canShowFocus",
-            "focusTemplate", "islandTemplate",
+            "focusTemplate", "islandTemplate", "byEvent", "hasSource", "rebuilt",
         )
         private val scalarFields = setOf("ruleId")
 
@@ -134,6 +155,9 @@ internal class StructuredRunLog(
         val rejectionPkg: String?,
         val repeatedRejections: Long,
         val untrackedRejections: Long,
+        val nativeCacheCounts: LongArray,
+        val nativeCacheStartedAt: Long?,
+        val nativeCacheIntervalMs: Long,
     ) {
         fun metadata(textRetained: Int, textDropped: Long, textCapacity: Int): String = buildJsonObject {
             put("schemaVersion", SCHEMA_VERSION)
@@ -160,6 +184,15 @@ internal class StructuredRunLog(
             put("workCounts", buildJsonObject {
                 for (work in DiagnosticWork.entries) put(work.key, workCounts[work.ordinal])
             })
+            put("nativeCacheCounts", buildJsonObject {
+                put("scope", "current_process_effective_log_enabled_interval")
+                put("startedAt", nativeCacheStartedAt?.let(::JsonPrimitive) ?: JsonNull)
+                put("intervalMs", nativeCacheIntervalMs)
+                put("sampleIntervalMs", 2_000)
+                put("counts", buildJsonObject {
+                    for (reason in NativeCacheReason.entries) put(reason.key, nativeCacheCounts[reason.ordinal])
+                })
+            })
             put("openRejectionSummary", buildJsonObject {
                 put("pkg", rejectionPkg)
                 put("repeated", repeatedRejections)
@@ -179,6 +212,9 @@ internal class StructuredRunLog(
     private var sampledOut = 0L
     private var sampleKeysEvicted = 0L
     private val workCounts = LongArray(DiagnosticWork.entries.size)
+    private val nativeCacheCounts = LongArray(NativeCacheReason.entries.size)
+    private var nativeCacheStartedAt: Long? = timeMs()
+    private var nativeCacheStartedElapsed = monotonicMs()
     private var rejectionSession = 0L
     private var rejectionPkg: String? = null
     private val rejectionReasons = HashMap<String, Int>()
@@ -199,6 +235,10 @@ internal class StructuredRunLog(
     }
 
     fun setEnabled(value: Boolean) {
+        if (value && !enabled) {
+            nativeCacheStartedAt = timeMs()
+            nativeCacheStartedElapsed = monotonicMs()
+        }
         enabled = value
         if (!value) {
             events.clear()
@@ -207,6 +247,8 @@ internal class StructuredRunLog(
             sampledOut = 0
             sampleKeysEvicted = 0
             workCounts.fill(0)
+            nativeCacheCounts.fill(0)
+            nativeCacheStartedAt = null
             rejectionReasons.clear()
             rejectionPkg = null
             repeatedRejections = 0
@@ -216,6 +258,14 @@ internal class StructuredRunLog(
 
     fun countWork(work: DiagnosticWork) {
         if (enabled) workCounts[work.ordinal]++
+    }
+
+    /** Count every observation; only its scalar context is sampled. Never key by page/package/task. */
+    fun nativeCache(reason: NativeCacheReason, fields: Array<out Pair<String, Any?>>) {
+        if (!enabled) return
+        if (nativeCacheCounts[reason.ordinal] != Long.MAX_VALUE) nativeCacheCounts[reason.ordinal]++
+        sampleEvent("native-cache:${reason.key}", 2_000, "native.cache",
+            arrayOf(*fields, "reason" to reason.key))
     }
 
     fun endRejectionSession() {
@@ -298,6 +348,7 @@ internal class StructuredRunLog(
     fun snapshot() = Snapshot(
         runId, enabled, seq, events.snapshot(), diagnostics.snapshot(),
         samples.size, sampledOut, sampleKeysEvicted, workCounts.copyOf(), rejectionPkg,
-        repeatedRejections, untrackedRejections,
+        repeatedRejections, untrackedRejections, nativeCacheCounts.copyOf(), nativeCacheStartedAt,
+        if (enabled) (monotonicMs() - nativeCacheStartedElapsed).coerceAtLeast(0) else 0,
     )
 }

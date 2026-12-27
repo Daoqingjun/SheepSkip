@@ -3,7 +3,13 @@ package com.sheepskip.app.engine
 import li.gkd.selector.FastQuery
 import li.gkd.selector.MatchOptions
 import li.gkd.selector.SelectorCompileResult
+import li.gkd.selector.engine.LogicalSelectorExpression
+import li.gkd.selector.engine.NotSelectorExpression
+import li.gkd.selector.engine.SelectorExpression
+import li.gkd.selector.engine.UnitSelectorExpression
 import li.gkd.selector.property.CompareOperator
+import li.gkd.selector.property.ValueExpression
+import li.gkd.selector.syntax.SelectorParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -240,6 +246,61 @@ class LiveQueryCompatibilityTest {
             assertTrue(hit(rule, listOf("廣告", "跳过")))
             assertFalse(hit(rule, listOf("广告", "查看详情")))
         }
+    }
+
+    private fun hasFixedPixelSizeFilter(source: String): Boolean {
+        fun values(value: ValueExpression): List<ValueExpression> = listOf(value) + when (value) {
+            is ValueExpression.MemberExpression -> values(value.object0)
+            is ValueExpression.CallExpression -> values(value.callee) + value.arguments.flatMap(::values)
+            else -> emptyList()
+        }
+        fun comparisons(expression: SelectorExpression): List<li.gkd.selector.property.ComparisonExpression> =
+            when (expression) {
+                is UnitSelectorExpression -> expression.propertySelectors.flatMap { it.comparisonExpressions }
+                is LogicalSelectorExpression -> comparisons(expression.left) + comparisons(expression.right)
+                is NotSelectorExpression -> comparisons(expression.expression)
+            }
+        return comparisons(SelectorParser(source).readSelector()).any { comparison ->
+            val operands = values(comparison.left) + values(comparison.right)
+            operands.any { it is ValueExpression.IntLiteral } && operands.any {
+                (it is ValueExpression.Identifier && it.name in setOf("width", "height")) ||
+                    (it is ValueExpression.MemberExpression && it.property in setOf("width", "height"))
+            }
+        }
+    }
+
+    @Test fun fixedPixelSizeGuardUsesSelectorAstNotQuotedTextOrTextLength() {
+        for (source in listOf("[width<500]", "[300>height]", "[parent.width=100]",
+            "[text=\"跳过\"][width<400 && height<200]", "!([height<300])",
+            "([text=\"跳过\"]) || ([height<300])")) {
+            assertTrue(source, hasFixedPixelSizeFilter(source))
+        }
+        for (source in listOf("[text=\"width<500\"]", "[text.length<10]", "[width=parent.width]")) {
+            assertFalse(source, hasFixedPixelSizeFilter(source))
+        }
+    }
+
+    @Test fun bundledBrandNativeSelectorsDoNotFilterByFixedPixelSizes() {
+        val brand = GkdRuleDocument.load(GkdRuleDocument.parse(
+            java.io.File("src/main/assets/rules_brand.json").readText()), RuleSource.GKD)
+        val groups = brand.subscription.globalGroups + brand.subscription.apps.flatMap { it.groups }
+        val selectors = groups.flatMap { group -> group.rules.flatMap { it.getAllSelectorStrings() } }
+        assertTrue(selectors.isNotEmpty())
+        selectors.forEach { source -> assertFalse(source, hasFixedPixelSizeFilter(source)) }
+        val rules = brand.subscription.apps.flatMap { it.groups }.flatMap { it.rules }.associateBy { it.name }
+        for ((name, expected) in mapOf(
+            "brand_123_popup_vip" to "@ImageView[clickable=true] + [desc=\"畅享无广告纯净体验\"]",
+            "brand_netdisk_skip_text" to "[text*=\"跳过\"][clickable=true]",
+            "brand_wxmp_skip" to "[text^=\"跳过\"][text.length<10][visibleToUser=true]",
+            "brand_xunlei_skip_text" to "[text*=\"跳过\"][clickable=true]",
+            "brand_genie_skip_text" to "[text*=\"跳过\"][clickable=true]",
+            "brand_xiaoxun_skip_text" to "[text*=\"跳过\"]",
+            "brand_baidumap_skip_text" to "[text*=\"跳过\"]",
+            "brand_iqiyi_close" to "[text=\"关闭\"]",
+            "brand_cmcc_splash_skip_text" to "[text*=\"跳过\"][clickable=true]",
+            "brand_bestpay_splash_skip_small" to "[text*=\"跳过\"][text.length<8][visibleToUser=true]",
+            "brand_ycj_splash_skip_corner" to "[text*=\"跳过\"][text.length<10][visibleToUser=true]",
+        )) assertEquals(name, expected, rules.getValue(name).matches?.last())
     }
 
     @Test fun wechatOriginalViewerAcceptsNonzeroSizesWithoutMatchingSendToggle() {
@@ -629,7 +690,7 @@ class LiveQueryCompatibilityTest {
 
     private fun netdiskRules(): List<Rule> = listOf(
         "brand_netdisk_ad_skip" to "[vid=\"fl_ad_container\"] > [text*=\"跳过\"]",
-        "brand_netdisk_skip_text" to "[text*=\"跳过\"][clickable=true][width<500][height<300]",
+        "brand_netdisk_skip_text" to "[text*=\"跳过\"][clickable=true]",
     ).map { (id, selector) -> Rule(id = id, source = RuleSource.GKD,
         category = RuleCategory.SPLASH, pkg = "com.baidu.netdisk", matchSelector = selector,
         groupName = "全屏品牌广告", skipType = "splash", fastQuery = false) }

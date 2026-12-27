@@ -22,9 +22,13 @@ object PrivilegedKeepAlive {
     fun sync(context: Context, channel: Privilege.Channel) {
         val app = context.applicationContext
         val generation = intentGeneration.get()
+        val privilegeTicket = PrivilegeService.setupTicket(app) ?: return
         io.execute {
-            if (generation != intentGeneration.get()) return@execute
-            if (!A11yRestore.shouldRun(app)) { stop(); return@execute }
+            if (generation != intentGeneration.get() || !PrivilegeService.isCurrent(privilegeTicket)) return@execute
+            fun allowed() = generation == intentGeneration.get() && PrivilegeService.isCurrent(privilegeTicket) &&
+                A11yRestore.shouldRun(app) && !AutomationRuntime.isSelected(app) &&
+                !ScopedServiceController.blocks(app) && !com.sheepskip.app.data.Settings(app).silentMode
+            if (!allowed()) return@execute
             if (connected) { output?.println("RUN"); return@execute }
             val name = "sheepskip.guard.${android.os.Process.myUid()}"
             fun connect(): Boolean = runCatching {
@@ -35,7 +39,7 @@ object PrivilegedKeepAlive {
                     val peer = client.peerCredentials.uid
                     check(peer == 0 || peer == 2000) { "Unexpected guard UID" }
                     val out = PrintWriter(client.outputStream, true)
-                    if (generation != intentGeneration.get() || !A11yRestore.shouldRun(app)) {
+                    if (!allowed()) {
                         out.println("STOP")
                         client.close()
                         return false
@@ -43,6 +47,11 @@ object PrivilegedKeepAlive {
                     out.println("RUN")
                     val reader = BufferedReader(InputStreamReader(client.inputStream))
                     check(reader.readLine() == "READY")
+                    if (!allowed()) {
+                        out.println("STOP")
+                        client.close()
+                        return false
+                    }
                     client.soTimeout = 0
                     socket = client
                     output = out
@@ -73,8 +82,10 @@ object PrivilegedKeepAlive {
             val command = "CLASSPATH='$apk' app_process /system/bin com.sheepskip.app.priv.PrivilegedGuardMain ${app.packageName} ${android.os.Process.myUid()}"
             // The bootstrap process forks its child using ProcessBuilder and exits after READY.
             repeat(2) {
-                if (generation != intentGeneration.get() || !A11yRestore.shouldRun(app)) return@execute
-                val launch = Privilege.exec(app, channel, command + " bootstrap", 8_000L)
+                if (!allowed()) return@execute
+                val launch = if (channel == Privilege.Channel.ROOT)
+                    Privilege.execRootServer(command + " bootstrap", 8_000L, current = ::allowed)
+                else Privilege.exec(app, channel, command + " bootstrap", 8_000L)
                 KeepAliveDiagnostics.record(app, "priv_guard_start", channel.name,
                     "attempt=${it + 1},ok=${launch.ok},exit=${launch.exitCode}")
                 // A bootstrap pipe failure does not prove the child failed; verify its handshake.

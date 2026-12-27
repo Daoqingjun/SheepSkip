@@ -4,11 +4,88 @@
   "version": 1,
   "_sheepskip": {
     "disabledRuleIds": [
-      "gkd:com.xunmeng.pinduoduo:2:0:0"
+      "gkd:com.xunmeng.pinduoduo:2:0:0",
+      "com.ddyc.lotterytool|gkd:global:0:*"
     ],
-    "note": "原生 GKD 定义；旧版历史适配说明保留在每条规则的元数据中。"
+    "note": "原生 GKD 定义；旧版历史适配说明保留在每条规则的元数据中。2026-12-25：自有品牌规则移除 matches 中的固定像素宽高过滤，保留文案、ID、广告上下文、结构关系及相对落点，不改第三方或用户已有规则。"
   },
   "apps": [
+    {
+      "id": "com.ddyc.lotterytool",
+      "groups": [
+        {
+          "key": 2026122702,
+          "name": "开屏广告-彩虹多多专属",
+          "activityIds": [
+            "com.ddyc.lotterytool.module.startup.StartupActivity"
+          ],
+          "matchTime": 15000,
+          "actionMaximum": 1,
+          "resetMatch": "app",
+          "rules": [
+            {
+              "key": 1,
+              "name": "brand_caihong_numeric_splash_skip",
+              "matches": [
+                "TextView[text~=\"^\\\\s*跳过\\\\s+[0-9]{1,2}\\\\s*$\"][visibleToUser=true]"
+              ],
+              "fastQuery": true,
+              "actionDelay": 500,
+              "action": "clickNode",
+              "_sheepskip": {
+                "id": "brand_caihong_numeric_splash_skip",
+                "source": "GKD",
+                "category": "SPLASH",
+                "type": "splash",
+                "note": "依据2.6.200用户2026-12-27 15:29:39诊断：启动页先出现不带数字的空格跳过控件，宽全局组两次点击后ActionLimitReached，真实广告随后显示跳过5至0；15:28:37.448真实TextView节点clickNode成功。仅认该页面可见TextView数字倒计时，不按本机像素或晚图猜位置。500ms仅为命中后重匹配缓冲，不代替真假控件区分；无数字或未知结构不猜点，节点动作失败不回退手势。本包全局开屏由品牌禁用清单逐包停用，保留源定义及用户偏好。Activity未知仍遵循原生不做页面过滤语义，需实际广告回归。",
+                "appName": "彩虹多多"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.phoenix.read",
+      "groups": [
+        {
+          "key": 2026122701,
+          "name": "功能类-自绘短剧广告上滑（实验）",
+          "desc": "同时核对自绘视频、底部箭头与进入游戏按钮所在的同容器结构；不读取画面文字。缺少倒计时对照，默认关闭。每个原生计数周期最多成功提交一次上滑，切页、重入应用或亮屏后可能再次执行。",
+          "enable": false,
+          "activityIds": [
+            "com.dragon.read.component.shortvideo.impl.ShortSeriesActivity"
+          ],
+          "rules": [
+            {
+              "key": 1,
+              "name": "brand_hongguo_drawn_ad_swipe",
+              "matches": [
+                "@[vid=\"i7c\"][visibleToUser=true] > FrameLayout[childCount=1] > FrameLayout[childCount=1] > [vid=\"ayj\"][visibleToUser=true] > FrameLayout[childCount=2][getChild(1).name=\"android.view.ViewGroup\"][getChild(1).childCount=0][getChild(1).text=null][getChild(1).desc=null][getChild(1).visibleToUser=true] > ViewGroup[childCount=2][getChild(1).name=\"android.widget.ImageView\"][getChild(1).childCount=0][getChild(1).text=null][getChild(1).desc=null][getChild(1).visibleToUser=true] > ViewGroup[childCount=4] > FrameLayout[visibleToUser=true] > FrameLayout[childCount=1] > TextureView[visibleToUser=true]"
+              ],
+              "fastQuery": true,
+              "action": "swipe",
+              "actionMaximum": 1,
+              "actionCd": 1000,
+              "resetMatch": "activity",
+              "swipeArg": {
+                "start": { "x": "screenWidth/2", "y": "screenHeight * 0.7" },
+                "end": { "x": "screenWidth/2", "y": "screenHeight * 0.3" },
+                "duration": 200
+              },
+              "_sheepskip": {
+                "id": "brand_hongguo_drawn_ad_swipe",
+                "source": "GKD",
+                "category": "INAPP",
+                "type": "feature",
+                "note": "依据用户2026-12-27 00:13:49完整396节点快照：i7c/ayj广告容器、可见TextureView、同层ImageView箭头，以及原图进入游戏位置的无文字ViewGroup。单一选择器将三项结构证据绑定同一容器；提示与按钮文案未暴露text/desc，不靠空文本或选集消失单独触发。不点击进入游戏；仅上滑，沿用现有轨迹。仅单场景证据，不能区分同结构倒计时，默认关闭且每原生计数周期一次；切页、重入应用、亮屏等原生重置后可能再执行。Activity有值时按原生前缀过滤，缺失时仍依赖该结构，需手动启用实测；ID随红果升级可能变化。",
+                "appName": "红果免费短剧"
+              }
+            }
+          ]
+        }
+      ]
+    },
     {
       "id": "com.kylin.read",
       "groups": [
@@ -250,7 +327,7 @@
               "key": 2111877,
               "name": "brand_123_popup_vip",
               "matches": [
-                "@ImageView[clickable=true][width>800][height<300] + [desc=\"畅享无广告纯净体验\"]"
+                "@ImageView[clickable=true] + [desc=\"畅享无广告纯净体验\"]"
               ],
               "actionCd": 3000,
               "position": {
@@ -452,7 +529,7 @@
               "key": 646917104,
               "name": "brand_netdisk_skip_text",
               "matches": [
-                "[text*=\"跳过\"][clickable=true][width<500][height<300]"
+                "[text*=\"跳过\"][clickable=true]"
               ],
               "matchTime": 7000,
               "actionMaximum": 1,
@@ -535,7 +612,7 @@
               "name": "brand_wxmp_skip",
               "matches": [
                 "[text=\"广告\" || text=\"廣告\"][visibleToUser=true]",
-                "[text^=\"跳过\"][text.length<10][width<500 && height<300][visibleToUser=true]"
+                "[text^=\"跳过\"][text.length<10][visibleToUser=true]"
               ],
               "excludeMatches": [
                 "[text*=\"报销\" || text*=\"支付交易账单\" || text*=\"支付密码\" || text=\"确认支付\"][visibleToUser=true]"
@@ -555,7 +632,7 @@
                 "source": "GKD",
                 "category": "SPLASH",
                 "type": "splash",
-                "note": "2026-11-22 用户要求：小程序里加一条检索「跳过」按钮的规则，固化在包内开屏广告组并默认开启。用 splash 类型（全局默认开），而不是 full_ad（默认关）—— 后者那条 brand_wx_appbrand_skip 实际上 2026-11-24 收紧：补 [text.length<10] 和尺寸闸（宽<500 高<300）。原来只有前缀匹配 + visibleToUser，小程序页面里任何以「跳过」开头的文字都会被点，用户反馈「会误点」。与订阅开屏规则的尺寸口径一致。2026-12-05：补可见广告标识作为前置条件，并排除报销及支付内容，普通内容页的跳过文字不再作为广告证据。",
+                "note": "2026-11-22 用户要求：小程序里加一条检索「跳过」按钮的规则，固化在包内开屏广告组并默认开启。用 splash 类型（全局默认开），而不是 full_ad（默认关）—— 后者那条 brand_wx_appbrand_skip 实际上 2026-11-24 收紧：补 [text.length<10] 和尺寸闸（宽<500 高<300）。原来只有前缀匹配 + visibleToUser，小程序页面里任何以「跳过」开头的文字都会被点，用户反馈「会误点」。与订阅开屏规则的尺寸口径一致。2026-12-05：补可见广告标识作为前置条件，并排除报销及支付内容，普通内容页的跳过文字不再作为广告证据。2026-12-25：撤去固定像素宽高过滤，仍要求短「跳过」文案、可见广告标识及限定 Activity，保留报销和支付排除。",
                 "appName": ""
               }
             }
@@ -771,7 +848,7 @@
               "key": -1340743483,
               "name": "brand_xunlei_skip_text",
               "matches": [
-                "[text*=\"跳过\"][clickable=true][width<500][height<300]"
+                "[text*=\"跳过\"][clickable=true]"
               ],
               "matchTime": 7000,
               "actionMaximum": 1,
@@ -781,7 +858,7 @@
                 "source": "GKD",
                 "category": "SPLASH",
                 "type": "splash",
-                "note": "旺脉 SDK 换素材时 id 可能变，留一条文案兜底。限定 clickable + 小尺寸，避免命中「会员去广告」这类顶部横幅文字。",
+                "note": "旺脉 SDK 换素材时 id 可能变，留一条文案兜底。限定 clickable + 小尺寸，避免命中「会员去广告」这类顶部横幅文字。2026-12-25：撤去固定像素宽高过滤，保留「跳过」文案、clickable 和开屏匹配窗口；不再依赖尺寸区分横幅。",
                 "appName": ""
               }
             }
@@ -855,7 +932,7 @@
               "key": 1587597090,
               "name": "brand_genie_skip_text",
               "matches": [
-                "[text*=\"跳过\"][clickable=true][width<400][height<300]"
+                "[text*=\"跳过\"][clickable=true]"
               ],
               "matchTime": 7000,
               "actionMaximum": 1,
@@ -885,7 +962,7 @@
               "key": -1535714552,
               "name": "brand_xiaoxun_skip_text",
               "matches": [
-                "[text*=\"跳过\"][width<400][height<300]"
+                "[text*=\"跳过\"]"
               ],
               "matchTime": 7000,
               "actionMaximum": 1,
@@ -945,7 +1022,7 @@
               "key": 467978823,
               "name": "brand_baidumap_skip_text",
               "matches": [
-                "[text*=\"跳过\"][width<500][height<300]"
+                "[text*=\"跳过\"]"
               ],
               "matchTime": 15000,
               "actionMaximum": 1,
@@ -975,7 +1052,7 @@
               "key": -1653661038,
               "name": "brand_iqiyi_close",
               "matches": [
-                "[text=\"关闭\"][width<300][height<120]"
+                "[text=\"关闭\"]"
               ],
               "matchTime": 7000,
               "actionMaximum": 2,
@@ -1264,7 +1341,7 @@
               "key": 1757099698,
               "name": "brand_cmcc_splash_skip_text",
               "matches": [
-                "[text*=\"跳过\"][clickable=true][width<400][height<200]"
+                "[text*=\"跳过\"][clickable=true]"
               ],
               "matchTime": 20000,
               "actionMaximum": 1,
@@ -1701,7 +1778,7 @@
               "key": 1329410348,
               "name": "brand_bestpay_splash_skip_small",
               "matches": [
-                "[text*=\"跳过\"][text.length<8][width<400 && height<200][visibleToUser=true]"
+                "[text*=\"跳过\"][text.length<8][visibleToUser=true]"
               ],
               "actionMaximum": 2,
               "actionCd": 1000,
@@ -1711,7 +1788,7 @@
                 "source": "GKD",
                 "category": "SPLASH",
                 "type": "splash",
-                "note": "兜底条：胶囊按钮实测约 200×88px，用尺寸闸再收一道，避免命中信息流/弹窗里的「跳过」字样。与 prefix 条同组，命中任一即动作。",
+                "note": "兜底条：胶囊按钮实测约 200×88px，用尺寸闸再收一道，避免命中信息流/弹窗里的「跳过」字样。与 prefix 条同组，命中任一即动作。2026-12-25：撤去固定像素宽高过滤，保留 text.length<8、可见性及开屏语义，由统一宿主安全检查把关。",
                 "appName": ""
               }
             }
@@ -1731,7 +1808,7 @@
               "key": 1943604980,
               "name": "brand_ycj_splash_skip_corner",
               "matches": [
-                "[text*=\"跳过\"][text.length<10][width<400 && height<160][visibleToUser=true]"
+                "[text*=\"跳过\"][text.length<10][visibleToUser=true]"
               ],
               "actionMaximum": 4,
               "actionCd": 1000,
@@ -1741,7 +1818,7 @@
                 "source": "GKD",
                 "category": "SPLASH",
                 "type": "splash",
-                "note": "2026-11-24 二次修正。① 去掉 [vid=\"wm_splash_jump_tv\"]：用户截图证实那是顶部「来【抖音】看更多视频」的**跳转横幅**，点它会打开抖音，不是跳过按钮（jump=跳转位）。② 尺寸闸收紧到 400×160，只留右上角那个「5 | 跳过」胶囊；实测胶囊约 200×75，横幅约 1160×270，能区分开。",
+                "note": "2026-11-24 二次修正。① 去掉 [vid=\"wm_splash_jump_tv\"]：用户截图证实那是顶部「来【抖音】看更多视频」的**跳转横幅**，点它会打开抖音，不是跳过按钮（jump=跳转位）。② 尺寸闸收紧到 400×160，只留右上角那个「5 | 跳过」胶囊；实测胶囊约 200×75，横幅约 1160×270，能区分开。2026-12-25：撤去固定像素宽高过滤，仍限短「跳过」文案及可见性，由统一宿主安全检查把关；不恢复跳转横幅 ID。",
                 "appName": ""
               }
             },

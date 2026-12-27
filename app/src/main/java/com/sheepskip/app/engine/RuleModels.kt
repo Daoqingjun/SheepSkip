@@ -518,6 +518,12 @@ data class Rule(
         get() = groupKey == 14 && pkg == "tv.danmaku.bili" &&
             nativeSubscriptionId == 557L && nativeSourceKey == "aux:seed-557"
 
+    // 按订阅、来源槽和组编号停用并隐藏，保留原定义及旧开关，不影响主库红包规则。
+    internal val isHiddenSubscriptionGroup: Boolean
+        get() = isHiddenBiliMiddleAd || (pkg == "com.tencent.mm" && groupKey == 5 &&
+            ((nativeSubscriptionId == 233L && nativeSourceKey == "aux:seed-233") ||
+                (nativeSubscriptionId == 666L && nativeSourceKey == "aux:seed-666")))
+
     internal val requiresDanmuConsent: Boolean
         get() = nativeSourceKey == null && nativeSubscriptionId == 667L && groupKey == 4 &&
             SplashTargetGuard.isBili(pkg) && groupName == "功能类-自动[关闭]弹幕"

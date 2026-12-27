@@ -49,7 +49,9 @@ internal object RunEvidence {
             if (kind == "attribute" && previous != null && previous.second == text && now - previous.first < 1_000) {
                 suppressed++; return
             }
-            if (recent.size >= 256 && key !in recent) recent.remove(recent.keys.first())
+            // A typical article exposes more than 256 distinct attributes per pass.
+            // Keep one bounded page-sized set without extending the 1s suppression window.
+            if (recent.size >= 512 && key !in recent) recent.remove(recent.keys.first())
             recent[key] = now to text
             if (wasTruncated) truncated++
             val entry = RunEvidenceEntry(System.currentTimeMillis(), now, pkg.take(256), windowId, node,

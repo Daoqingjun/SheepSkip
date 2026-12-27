@@ -418,7 +418,7 @@ fun toAppEntries(
             true, true, true, true,   // 大类开关已隐藏（2026-11-19），计数不再按分类开关过滤
             learned, userRules
         )
-        val rules = (repo.gkdByApp[b.pkg].orEmpty() + repo.auxByApp[b.pkg].orEmpty().filterNot { it.isHiddenBiliMiddleAd } +
+        val rules = (repo.gkdByApp[b.pkg].orEmpty() + repo.auxByApp[b.pkg].orEmpty().filterNot { it.isHiddenSubscriptionGroup } +
             learned.filter { it.pkg == b.pkg } + userRules.filter { it.pkg == b.pkg })
             .distinctBy { it.id }
         val totalRules = rules.size

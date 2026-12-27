@@ -2,7 +2,7 @@ package com.sheepskip.app.engine
 
 /** Extra host admission is geometry-only; selectors, cooldowns and limits belong to the subscription. */
 internal object InAppAdActionSafety {
-    enum class Flow { ARTICLE, COOLAPK }
+    enum class Flow { ARTICLE, MOMENTS, COOLAPK }
 
     fun flow(rule: Rule, preKeys: Collection<Int> = emptyList()): Flow? {
         if (rule.category == RuleCategory.SPLASH || rule.skipType !in setOf("segment_ad", "local_ad") ||
@@ -10,6 +10,8 @@ internal object InAppAdActionSafety {
         return when {
             rule.pkg == "com.tencent.mm" && (rule.groupName.substringAfter("文章", "").contains("广告") ||
                 rule.groupName.contains("公众号评论广告")) -> if (preKeys.isEmpty()) Flow.ARTICLE else null
+            rule.pkg == "com.tencent.mm" && rule.groupName.contains("朋友圈广告") ->
+                if (preKeys.isEmpty()) Flow.MOMENTS else null
             rule.pkg == "com.coolapk.market" && (rule.groupName.contains("信息流") ||
                 rule.groupName.contains("卡片广告")) -> Flow.COOLAPK
             else -> null
@@ -73,16 +75,25 @@ internal object InAppAdActionSafety {
         val allowed get() = reason == null
     }
     private fun isCard(flow: Flow, part: Part): Boolean = when (flow) {
-        Flow.ARTICLE -> part.shortId == "ad_container"
+        Flow.ARTICLE, Flow.MOMENTS -> part.shortId == "ad_container"
         Flow.COOLAPK -> part.shortId in setOf("coolapk_card_view", "to_native_ad_view")
     }
 
-    /** Bounded geometric inspection. Missing sibling/ancestor evidence is not a semantic veto. */
+    /** No minimum ad exposure or ancestor-containment gate; retain basic target and overlay checks. */
     fun <N : Any> inspect(flow: Flow, target: N, screen: Box, tree: Tree<N>): Decision {
+        val button = tree.part(target)
+        if (!button.visible || button.box.area == 0L)
+            return Decision("ad_button_unproven", detail = "not_displayed", part = button)
+        val onScreenArea = button.box.intersect(screen).area
+        if (screen.area == 0L || onScreenArea == 0L)
+            return Decision("ad_button_offscreen", 0L, button.box.area, detail = "screen", part = button)
+        // The native selector owns target identity. WeChat needs no ancestor/descendant geometry reads.
+        if (flow != Flow.COOLAPK) return Decision(null, onScreenArea, button.box.area)
+
         val owned = arrayListOf<N>()
         val chain = arrayListOf(target)
         // One immutable attribute sample per node, scoped to this inspection only.
-        val snapshots = hashMapOf<N, Part>()
+        val snapshots = hashMapOf(target to button)
         fun readPart(node: N) = snapshots.getOrPut(node) { tree.part(node) }
         var reads = 0
         fun takeChild(node: N, index: Int): N? {
@@ -97,29 +108,10 @@ internal object InAppAdActionSafety {
                 chain.add(parent)
             }
             val parts = chain.map(::readPart)
-            val button = parts.first()
             val root = parts.last()
-            val webIndex = parts.indexOfFirst { it.className == "android.webkit.WebView" }
-            val webContent = webIndex >= 0
-            // HTML overflow is not clipping: popovers and absolutely positioned controls can extend
-            // outside a DOM wrapper. Only real scrolling viewports, the WebView and native ancestors clip.
-            fun clips(index: Int) = parts[index].box.area > 0 &&
-                (flow != Flow.ARTICLE || !webContent || index >= webIndex || parts[index].scrollable)
-            val buttonArea = button.fullArea(root, webContent)
-            if (!button.visible || button.box.area == 0L)
-                return Decision("ad_button_unproven", detail = "not_displayed", part = button)
-            var viewport = screen
-            val clippingIndices = (1 until parts.size).filter(::clips)
-            clippingIndices.forEach { viewport = viewport.intersect(parts[it].box) }
-            if (!viewport.contains(button.box) || buttonArea > button.box.area) {
-                val blockingIndex = clippingIndices.firstOrNull { !parts[it].box.contains(button.box) }
-                return Decision("ad_button_clipped", button.box.intersect(viewport).area, buttonArea,
-                    detail = if (buttonArea > button.box.area) "intrinsic_size"
-                        else if (blockingIndex != null) "ancestor_viewport" else "screen",
-                    part = button, depth = blockingIndex ?: 0)
-            }
-
-            // Feedback steps need only their own button; a known card ancestor adds the card ratio.
+            val webContent = parts.any { it.className == "android.webkit.WebView" }
+            // Keep card area measurements for diagnostics only, never as an admission threshold.
+            val clippingIndices = (1 until parts.size).filter { parts[it].box.area > 0 }
             val cardIndex = parts.indexOfFirst { isCard(flow, it) }
             val card = parts.getOrNull(cardIndex)
             var cardViewport = screen
@@ -165,8 +157,6 @@ internal object InAppAdActionSafety {
                 }
             }
             val area = visible.sumOf { it.area }
-            if (card != null && (fullArea == 0L || area * 3 <= fullArea * 2))
-                return Decision("ad_less_than_two_thirds", area, fullArea, part = card, depth = cardIndex)
             return Decision(null, area, fullArea)
         } finally { owned.asReversed().forEach(tree::release) }
     }
