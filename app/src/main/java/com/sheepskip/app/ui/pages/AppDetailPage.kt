@@ -387,15 +387,17 @@ fun AppDetailPage(
             val groupRows = remember(pkg, userRules, settings.revision.intValue, typeRevision) {
                 (repo.gkdByApp[pkg].orEmpty() + repo.auxByApp[pkg].orEmpty())
                     .filter { it.groupName.isNotEmpty() && !it.isHiddenSubscriptionGroup }
-                    .groupBy { it.nativeSourceKey to it.groupName }
-                    .map { (key, rs) ->
-                        Triple(key.second, rs.first().groupDesc, rs)
+                    .groupBy { it.nativeSourceKey to it.switchGroup }
+                    .map { (_, rs) ->
+                        Triple(rs.first().groupName, rs.first().groupDesc, rs)
                     }
                     .sortedBy { it.first }
             }
+            fun isGroupOn(rules: List<Rule>) = rules.any { settings.isRuleEnabled(pkg, it, repo) }
+            fun isCustomOn(rule: Rule) = settings.isRuleEnabled(pkg, rule, repo)
             fun setDisplayedGroup(name: String, rules: List<Rule>, on: Boolean) {
                 val source = rules.first().nativeSourceKey
-                if (source == null) settings.setGroupEnabled(pkg, name, on)
+                if (source == null) settings.setGroupEnabled(pkg, rules.first().switchGroup, on)
                 else settings.setAuxGroupEnabled(pkg, source, name, on)
             }
             val auxiliaryNames = remember(settings.revision.intValue) {
@@ -495,22 +497,15 @@ fun AppDetailPage(
                                 rules.any { it.note.lowercase().contains(queryLower) || it.matchSelector.lowercase().contains(queryLower) }
                         } || tCustom.any { it.note.lowercase().contains(queryLower) || it.matchSelector.lowercase().contains(queryLower) }
                     if (!matchesQuery) return@forEachIndexed
-                    // 这个类型底下挂了几个订阅分组, 行就可点下推展开
-                    // 计数 = 该类别**总**规则数，不受开关影响（用户 2026-11-19 定）。
-                    // typesFor 与分组各算一次，取较大者兜住「types 里漏掉分组规则」的情况。
-                    val totalCount = maxOf(types[t.key] ?: 0, tGroups.sumOf { it.third.size } + tCustom.size)
-                    val enabledCount = tGroups.sumOf { (_, _, rules) -> rules.count { settings.isRuleGroupEnabled(pkg, it) } } +
-                        tCustom.count { !settings.isRuleDisabled(pkg, it.id) && settings.isRuleGroupEnabled(pkg, it) }
-                    val count = totalCount
-                    // 类型「有内容」= 有规则数，或有分组（分组里的规则也算这条类型的内容，
-                    // 否则「更新提示」类型 0 条、但下面挂着「更新提示-以后再说」组时，
-                    // 类型开关会灰着点不动 —— 用户没法单独开更新提示）
-                    val hasContent = count > 0 || tGroups.isNotEmpty()
+                    // 一级类别按展开后的开关计数。组内规则数只显示在子项旁。
+                    val count = tGroups.size + tCustom.size
+                    val enabledCount = tGroups.count { isGroupOn(it.third) } + tCustom.count { isCustomOn(it) }
+                    val expandable = count > 0
+                    val hasContent = expandable || (types[t.key] ?: 0) > 0
                     // 只要这个类型有内容、且不在白名单，开关就一直可点 ——
                     // 总闸关着时也要能点，用户开一个类别/子类就该联动把总闸打开
                     // （2026-11-23 录屏反馈：总开关关着时类别和子类都点不动，卡死了）。
                     val usable = hasContent && !whitelisted
-                    val expandable = tGroups.isNotEmpty() || tCustom.isNotEmpty()
                     val tExpanded = ruleQuery.isNotBlank() && matchesQuery || t.key in expandedTypes
                     Row(
                         Modifier.fillMaxWidth().padding(vertical = 10.dp),
@@ -554,7 +549,7 @@ fun AppDetailPage(
                                     Text(t.label, fontSize = 15.sp, fontWeight = FontWeight.Medium,
                                         color = if (usable) c.textPrimary else c.textTertiary)
                                     Spacer(Modifier.width(LsSpace.listGap))
-                                    if (hasContent) Text(
+                                    if (expandable || (whitelisted && hasContent)) Text(
                                         if (whitelisted) "白名单" else "$enabledCount/$count",
                                         fontSize = 12.sp, color = c.accentText,
                                         fontWeight = FontWeight.Medium
@@ -581,9 +576,7 @@ fun AppDetailPage(
                         }
                         Spacer(Modifier.width(10.dp))
                         if (usable) {
-                            val typeOn = settings.isTypeEnabled(pkg, t.key) || tCustom.any {
-                                !settings.isRuleDisabled(pkg, it.id) && settings.isRuleGroupEnabled(pkg, it)
-                            }
+                            val typeOn = settings.isTypeEnabled(pkg, t.key) || tCustom.any { isCustomOn(it) }
                             LSSwitch(checked = typeOn) { on ->
                                 if (on) {
                                     // 类别开关打开 => 一并打开底下所有子项分组（用户 2026-11-19 定）
@@ -606,8 +599,8 @@ fun AppDetailPage(
                                     }
                                 }
                                 tCustom.forEach {
-                                    if (on) settings.setGroupEnabled(pkg, it.groupName, true)
-                                    settings.setRuleDisabled(pkg, it.id, !on)
+                                    if (on) settings.setGroupEnabled(pkg, it.switchGroup, true)
+                                    settings.setRuleDisabled(pkg, it.switchId, !on)
                                 }
                                 settings.setTypeEnabledFromAppDetail(pkg, t.key, on)
                             }
@@ -628,14 +621,14 @@ fun AppDetailPage(
                     AnimatedVisibility(visible = tExpanded) {
                         Column {
                             tCustom.forEach { rule ->
-                                val ruleOn = !settings.isRuleDisabled(pkg, rule.id) && settings.isRuleGroupEnabled(pkg, rule)
+                                val ruleOn = isCustomOn(rule)
                                 Row(Modifier.fillMaxWidth().padding(vertical = LsSpace.listGap), verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f).padding(start = LsSpace.listGap, end = LsSpace.listGap)) {
                                         Text(customRuleTitle(rule.note.ifBlank { rule.matchSelector }), color = c.textPrimary, fontSize = 14.sp,
                                             lineHeight = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         Text("自定义 · ${if (rule.source == com.sheepskip.app.engine.RuleSource.LEARNED) "快照/录制" else "手动创建"}",
                                             color = c.textSecondary, fontSize = 12.sp, lineHeight = 18.sp)
-                                        TypeHitHistory(customStats[rule.id])
+                                        TypeHitHistory(customStats[rule.switchId])
                                     }
                                     LSSwitch(checked = ruleOn, interactive = !whitelisted, onCheckedChange = { on ->
                                         if (on) {
@@ -643,9 +636,8 @@ fun AppDetailPage(
                                                 repo.gkdByApp[pkg].orEmpty() + repo.auxByApp[pkg].orEmpty() + customByType.values.flatten())
                                             settings.setTypeEnabledFromAppDetail(pkg, t.key, true)
                                         } else {
-                                            settings.setRuleDisabled(pkg, rule.id, true)
-                                            if (tCustom.none { !settings.isRuleDisabled(pkg, it.id) && settings.isRuleGroupEnabled(pkg, it) } &&
-                                                tGroups.none { (_, _, rs) -> rs.any { settings.isRuleGroupEnabled(pkg, it) } })
+                                            settings.setRuleDisabled(pkg, rule.switchId, true)
+                                            if (tCustom.none { isCustomOn(it) } && tGroups.none { isGroupOn(it.third) })
                                                 settings.setTypeEnabledFromAppDetail(pkg, t.key, false)
                                         }
                                     })
@@ -653,7 +645,7 @@ fun AppDetailPage(
                                 LSHorizontalDivider()
                             }
                             tGroups.forEach { (name, desc, rs) ->
-                                val groupOn = rs.any { rule -> settings.isRuleGroupEnabled(pkg, rule) }
+                                val groupOn = isGroupOn(rs)
                                 val usableGroup = !whitelisted
                                 // 组名是「类型-描述」，拆开显示更像一条条人话
                                 val dash = name.indexOf('-')
@@ -747,16 +739,18 @@ fun AppDetailPage(
                                                  * 老数据兼容：该类别里已有任何一项在黑名单里，
                                                  * 视为历史上配置过，直接补上标记、不再关兄弟。
                                                  */
+                                                // 单条组从命中记录停用后，显式重开只恢复该来源，批量开关不清除逐条禁用。
+                                                val only = rs.distinctBy { it.switchId }.singleOrNull()
+                                                if (only != null && settings.isRuleDisabled(pkg, only.switchId))
+                                                    settings.setRuleDisabled(pkg, only.switchId, false)
                                                 val inited = settings.initedGroupTypes(pkg)
                                                 if (t.key !in inited) {
-                                                    val legacyConfigured = tGroups.any { (n, _, rules) ->
-                                                        val source = rules.first().nativeSourceKey
-                                                        if (source == null) settings.groupEnabledOverride(pkg, n) == false
-                                                        else settings.auxGroupEnabledOverride(pkg, source, n) == false
+                                                    val legacyConfigured = tGroups.any { (_, _, rules) ->
+                                                        settings.ruleGroupOverride(pkg, rules.first()) == false
                                                     }
                                                     if (!legacyConfigured) {
                                                         tGroups.forEach { (n, _, rules) ->
-                                                            if (n != name || rules.first().nativeSourceKey != rs.first().nativeSourceKey)
+                                                            if (rules !== rs)
                                                                 setDisplayedGroup(n, rules, false)
                                                         }
                                                     }
@@ -765,9 +759,7 @@ fun AppDetailPage(
                                                 settings.setTypeEnabledFromAppDetail(pkg, t.key, true)
                                             } else {
                                                 // 最后一组关闭时，类别也关闭；总开关由剩余类别决定。
-                                                val allOff = tGroups.all { (_, _, rules) ->
-                                                    rules.none { rule -> settings.isRuleGroupEnabled(pkg, rule) }
-                                                } && tCustom.none { !settings.isRuleDisabled(pkg, it.id) && settings.isRuleGroupEnabled(pkg, it) }
+                                                val allOff = tGroups.none { isGroupOn(it.third) } && tCustom.none { isCustomOn(it) }
                                                 if (allOff) settings.setTypeEnabledFromAppDetail(pkg, t.key, false)
                                             }
                                         }

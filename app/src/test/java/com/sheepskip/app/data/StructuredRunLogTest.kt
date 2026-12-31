@@ -27,6 +27,25 @@ class StructuredRunLogTest {
         assertTrue(context.contains("onCleared: ((NodeCacheClearObservation) -> Unit)? = null"))
     }
 
+    @Test fun articleVetoAndLocalReuseCountersSurviveExportWithoutNodeText() {
+        val log = Clock().log()
+        log.event("native.cache", arrayOf("reason" to "article_veto_reads", "engineRunId" to 233L,
+            "reads" to 98, "siblingHints" to 6, "childWaitUs" to 150123L,
+            "menuFound" to false, "text" to "private"))
+        log.sampleEvent("article_local_reuse", 2000L, "native.cache", arrayOf(
+            "reason" to "article_local_reuse", "hits" to 70, "current" to true))
+        val snapshot = log.snapshot()
+        val veto = Json.parseToJsonElement(snapshot.events.records.single()).jsonObject.getValue("fields").jsonObject
+        assertEquals(98L, veto.getValue("reads").jsonPrimitive.long)
+        assertEquals(6L, veto.getValue("siblingHints").jsonPrimitive.long)
+        assertEquals(150123L, veto.getValue("childWaitUs").jsonPrimitive.long)
+        assertEquals("false", veto.getValue("menuFound").toString())
+        assertFalse(veto.containsKey("text"))
+        val local = Json.parseToJsonElement(snapshot.diagnostics.records.single()).jsonObject.getValue("fields").jsonObject
+        assertEquals(70L, local.getValue("hits").jsonPrimitive.long)
+        assertEquals("true", local.getValue("current").toString())
+    }
+
     @Test fun cacheCountsRemainExactWhenSamplesAreSuppressedAndKeysAreFixed() {
         val clock = Clock()
         val log = clock.log()

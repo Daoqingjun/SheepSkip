@@ -10,13 +10,82 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HyperOsNotificationTest {
-    @Test fun unsupportedVendorsUseBannerFallbackUnlessConfigured() {
-        assertTrue(FluidCloudPolicy.usesBanner(false, false, "Xiaomi", "", false, false))
-        assertTrue(FluidCloudPolicy.usesBanner(true, false, "", "", false, false))
-        assertFalse(FluidCloudPolicy.usesBanner(true, false, "", "", true, false))
-        assertTrue(FluidCloudPolicy.usesBanner(false, true, "", "", false, false))
-        assertFalse(FluidCloudPolicy.usesBanner(false, true, "", "", false, true))
-        assertFalse(FluidCloudPolicy.usesBanner(false, false, "OPPO", "OnePlus", false, false))
+    @Test fun xiaomiXaDoesNotRequirePlatformConfigurationForLocalNotification() {
+        assertFalse(FluidCloudPolicy.usesBanner(true, false, "Xiaomi", "Redmi", false))
+        for (brand in listOf("Xiaomi", "Redmi", "POCO")) {
+            assertFalse(FluidCloudPolicy.usesBanner(false, false, brand, "", false))
+            assertFalse(FluidCloudPolicy.usesBanner(false, false, "", brand, false))
+        }
+        val source = File("src/main/java/com/sheepskip/app/data/FluidCloudNotification.kt").readText()
+        assertFalse(source.contains("BuildConfig.XIAOMI_FOCUS_APP_ID"))
+        val detection = source.substringAfter("private val xiaomiRom by lazy {").substringBefore("private fun systemProperty")
+        assertTrue(detection.contains("Build.MANUFACTURER, Build.BRAND"))
+        assertTrue(detection.contains("setOf(\"xiaomi\", \"redmi\", \"poco\")"))
+    }
+
+    @Test fun xiaomiXaCapabilityProbesAreDiagnosticRatherThanTemplateGates() {
+        for (protocol in listOf(null, 1, 2, 3, 4)) {
+            for (island in listOf(null, false, true)) {
+                for (focus in listOf(null, false, true)) {
+                    val system = HyperOsNotificationSupport(true, protocol, island, focus)
+                    assertTrue(system.useFocusTemplate)
+                    assertTrue(system.includeIsland)
+                }
+            }
+        }
+        val show = File("src/main/java/com/sheepskip/app/data/FluidCloudNotification.kt").readText()
+            .substringAfter("fun show(").substringBefore("fun cancel(")
+        val gate = show.substringAfter("val unavailable = when {").substringBefore("if (unavailable != null)")
+        assertFalse(gate.contains("system.isXiaomiSystem"))
+        assertTrue(show.contains("if (requestGeneration != generation) return@launch"))
+        assertTrue(show.indexOf("getBoolean(\"fluid_cloud_enabled\", false)") < show.indexOf("manager.notify(ID, notification)"))
+        assertTrue(show.indexOf("NotificationManager.IMPORTANCE_NONE") < show.indexOf("manager.notify(ID, notification)"))
+    }
+
+    @Test fun xiaomiXaLiveAndBaselineBothCarryFocusAndPromotionRequests() {
+        val source = File("src/main/java/com/sheepskip/app/data/FluidCloudNotification.kt").readText()
+        val build = source.substringAfter("internal fun buildNotification(").substringBefore("private fun attachHyperOsExtras")
+        assertTrue(build.contains("if (!usesBanner() && !vivoRom && Build.VERSION.SDK_INT >= 36 && supportsLiveUpdate)"))
+        assertTrue(build.contains("Notification.Builder(context, channel(system))"))
+        assertEquals(2, Regex(Regex.escape("attachHyperOsExtras(context, this, text, system.includeIsland)")).findAll(build).count())
+        assertEquals(2, Regex(Regex.escape("extras.putBoolean(\"android.requestPromotedOngoing\", true)")).findAll(build).count())
+        assertTrue(build.contains("if (!system.isXiaomiSystem) throw it"))
+        assertTrue(build.contains("builder.setStyle(Notification.BigTextStyle().bigText(body))"))
+        val attach = source.substringAfter("private fun attachHyperOsExtras")
+        assertTrue(attach.contains("runCatching {") && attach.contains(".onFailure { RunLog.w("))
+        val settings = source.substringAfter("fun openSettings(").substringBefore("fun show(")
+        assertFalse(settings.contains("xiaomiRom ||"))
+    }
+
+    @Test fun xiaomiXaTemplateAllowsSystemFallbackAndUsesUpstreamFloatFlags() {
+        val template = parameters()
+        assertTrue(template["islandFirstFloat"]!!.jsonPrimitive.boolean)
+        assertTrue(template["enableFloat"]!!.jsonPrimitive.boolean)
+        assertFalse(template.containsKey("filterWhenNoPermission"))
+        assertFalse(template.containsKey("reopen"))
+    }
+
+    @Test fun xiaomiXaUsesSeparateDefaultChannelWithoutResettingUserSettings() {
+        val source = File("src/main/java/com/sheepskip/app/data/FluidCloudNotification.kt").readText()
+        assertTrue(source.contains("system.isXiaomiSystem -> XIAOMI_CHANNEL"))
+        assertTrue(source.contains("system.isXiaomiSystem -> NotificationManager.IMPORTANCE_DEFAULT"))
+        assertFalse(source.contains("deleteNotificationChannel"))
+        assertTrue(source.contains("val xiaomiLegacyBlocked = system.isXiaomiSystem"))
+        assertTrue(source.contains("listOf(BANNER_CHANNEL, ISLAND_CHANNEL).any {"))
+        assertTrue(source.contains("xiaomiLegacyBlocked -> NotificationManager.IMPORTANCE_NONE"))
+        assertTrue(source.contains("internal const val XIAOMI_CHANNEL = \"sheepskip_xiaomi_action_tip\""))
+    }
+
+    @Test fun vivoKeepsBannerFallbackUnlessConfiguredAndOtherSystemsStayUnchanged() {
+        assertTrue(FluidCloudPolicy.usesBanner(false, true, "", "", false))
+        assertFalse(FluidCloudPolicy.usesBanner(false, true, "", "", true))
+        for (brand in listOf("vivo", "iQOO")) {
+            assertTrue(FluidCloudPolicy.usesBanner(false, false, brand, "", false))
+            assertTrue(FluidCloudPolicy.usesBanner(false, false, "", brand, false))
+        }
+        for (brand in listOf("OPPO", "OnePlus", "realme", "Google", "HONOR")) {
+            assertFalse(FluidCloudPolicy.usesBanner(false, false, brand, brand, false))
+        }
         assertEquals("应用未入驻该生态开发者，系统会降级为通知横幅", FluidCloudPolicy.BANNER_HINT)
         assertEquals(5_000L, FluidCloudPolicy.BANNER_HINT_MS)
         assertEquals("今日已跳12次", FluidCloudPolicy.countText(12))
@@ -85,18 +154,18 @@ class HyperOsNotificationTest {
         assertFalse(source.contains("putInt(\"island.superx.template\""))
     }
 
-    @Test fun unregisteredVendorDoesNotAttachIslandMetadataOrLiveUpdate() {
+    @Test fun unregisteredVivoStillDoesNotAttachIslandMetadataOrLiveUpdate() {
         val source = File("src/main/java/com/sheepskip/app/data/FluidCloudNotification.kt").readText()
         val show = source.substringAfter("fun show(").substringBefore("fun cancel(")
         assertTrue(show.indexOf("if (unavailable != null)") < show.indexOf("manager.notify(ID, notification)"))
         assertTrue(show.contains("val bannerFallback = usesBanner()"))
-        assertTrue(show.contains("system.canShowFocus == false"))
-        assertTrue(source.contains("if (!usesBanner() && !system.isXiaomiSystem && !vivoRom && Build.VERSION.SDK_INT >= 36 && supportsLiveUpdate)"))
+        assertTrue(show.contains("vivoRom -> VivoAtomicNotification.hint(BuildConfig.VIVO_ATOMIC_SCENE)"))
+        assertTrue(source.contains("if (!usesBanner() && !vivoRom && Build.VERSION.SDK_INT >= 36 && supportsLiveUpdate)"))
         assertTrue(source.contains("fun usesBanner()"))
         assertTrue(show.contains("bannerFallback -> null"))
         assertTrue(source.contains(".setOngoing(!usesBanner())"))
         assertTrue(source.contains("if (usesBanner()) return@apply"))
-        assertTrue(source.contains("NotificationManager.IMPORTANCE_LOW"))
+        assertTrue(source.contains("vivoRom -> NotificationManager.IMPORTANCE_LOW"))
         assertTrue(source.contains("manager.cancel(VivoAtomicNotification.CANCEL_TAG, ID)"))
         assertTrue(source.contains("vivoPosted = false"))
         assertTrue(source.contains("CHANNEL = \"sheepskip_fluid_cloud\""))
@@ -105,19 +174,15 @@ class HyperOsNotificationTest {
         assertTrue(manifest.contains("com.xiaomi.xms.APP_ID") && manifest.contains("@string/xiaomi_focus_app_id"))
     }
 
-    @Test fun previewSeparatesPlatformConfigurationPermissionAndDeviceSupport() {
+    @Test fun previewReportsDeviceAndPermissionWithoutRequiringPlatformRegistration() {
         val ready = HyperOsNotificationSupport(true, 3, true, true)
-        assertNull(ready.hint(true))
-        assertTrue(ready.hint(false)!!.contains("平台"))
-        assertTrue(ready.copy(canShowFocus = false).hint(true)!!.contains("未允许"))
-        assertTrue(ready.copy(canShowFocus = null).hint(true)!!.contains("未能确认"))
-        assertTrue(ready.copy(supportsIsland = false).hint(true)!!.contains("不支持"))
-        assertTrue(ready.copy(focusProtocol = 2).hint(true)!!.contains("焦点通知"))
-        assertEquals("reopen", parameters()["reopen"]!!.jsonPrimitive.content)
-        assertTrue(parameters()["filterWhenNoPermission"]!!.jsonPrimitive.boolean)
-        assertFalse(parameters()["islandFirstFloat"]!!.jsonPrimitive.boolean)
-        assertFalse(parameters()["enableFloat"]!!.jsonPrimitive.boolean)
-        assertTrue(ready.hint(false)!!.contains("普通通知"))
+        assertNull(ready.hint())
+        assertTrue(ready.copy(canShowFocus = false).hint()!!.contains("未允许"))
+        assertTrue(ready.copy(canShowFocus = null).hint()!!.contains("未能确认"))
+        assertTrue(ready.copy(supportsIsland = false).hint()!!.contains("不支持"))
+        assertTrue(ready.copy(focusProtocol = 2).hint()!!.contains("焦点通知"))
+        assertTrue(ready.copy(focusProtocol = 1).hint()!!.contains("仍将提交"))
+        assertNull(ready.copy(isXiaomiSystem = false).hint())
     }
 
     @Test fun systemDetectionUsesRomCapabilitiesRatherThanPhoneBrandOrAndroidVersion() {
@@ -128,26 +193,23 @@ class HyperOsNotificationTest {
         assertFalse(HyperOsNotification.isXiaomiSystem(null, null, 0, null))
     }
 
-    @Test fun os3AndNewerUseIslandWhileOs2UsesFocusAndOs1FallsBack() {
-        for (version in listOf(3, 4)) {
+    @Test fun allXiaomiProtocolVersionsSubmitTheSameTemplateAsXa() {
+        for (version in listOf(null, 1, 2, 3, 4)) {
             val support = HyperOsNotificationSupport(true, version, true, true)
             assertTrue(support.useFocusTemplate)
             assertTrue(support.includeIsland)
         }
-        val os2 = HyperOsNotificationSupport(true, 2, true, true)
-        assertTrue(os2.useFocusTemplate)
-        assertFalse(os2.includeIsland)
-        assertFalse(HyperOsNotificationSupport(true, 1).useFocusTemplate)
         assertFalse(HyperOsNotificationSupport(false, 3, true).useFocusTemplate)
+        assertFalse(HyperOsNotificationSupport(false, 3, true).includeIsland)
     }
 
-    @Test fun unsupportedDeviceAndUnknownProbesRemainDifferent() {
-        assertFalse(HyperOsNotificationSupport(true, 3, false).includeIsland)
-        // Hidden API failure must not be mistaken for a negative feature value.
+    @Test fun unsupportedAndUnknownProbeResultsRemainVisibleButDoNotBlockRequests() {
+        assertTrue(HyperOsNotificationSupport(true, 3, false).includeIsland)
         assertTrue(HyperOsNotificationSupport(true, 3, null).includeIsland)
         assertTrue(HyperOsNotificationSupport(true).includeIsland)
-        // 协议能力与权限分别记录；派发层遇到拒绝时停止，不退化普通通知。
         assertTrue(HyperOsNotificationSupport(true, 3, true, false).useFocusTemplate)
+        assertNotEquals(HyperOsNotificationSupport(true, 3, false).hint(),
+            HyperOsNotificationSupport(true, 3, null).hint())
     }
 
     private fun parameters(text: String = "翻篇吧", island: Boolean = true) = Json.parseToJsonElement(
@@ -163,7 +225,7 @@ class HyperOsNotificationTest {
         assertTrue(p["param_island"]!!.jsonObject.containsKey("smallIslandArea"))
     }
 
-    @Test fun os2RetainsTickerButDoesNotClaimAnIsland() {
+    @Test fun focusOnlyTemplateRemainsWellFormedWhenExplicitlyRequested() {
         val p = parameters(island = false)
         assertFalse(p.containsKey("param_island"))
         assertEquals("翻篇吧", p["ticker"]!!.jsonPrimitive.content)

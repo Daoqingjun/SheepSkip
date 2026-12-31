@@ -14,13 +14,182 @@ class GkdServiceEventQueueTest {
         val consumed = arrayListOf<Int>()
         val failures = arrayListOf<Exception>()
         var acceptPost = true
-        var callback: (Event, () -> Boolean) -> Unit = { event, _ -> consumed.add(event.id) }
+        var callback: (Event, GkdEventAdmission) -> Unit = { event, _ -> consumed.add(event.id) }
         val queue = GkdServiceEventQueue<Event>(capacity,
             { MatchEventKey(it.kind, "app", it.name) }, { it.releases++ },
             { if (acceptPost) tasks.add(it); acceptPost },
             { event, current -> callback(event, current) }, { failures.add(it) },
             contentScope = { GkdServiceEventScope(it.windowId, it.displayId) })
         fun drain() { while (tasks.isNotEmpty()) tasks.removeAt(0).run() }
+    }
+
+    @Test fun callbackIdsSurviveMergeAndPreCloneRefusalsHaveAnExplicitReason() {
+        val tasks = arrayListOf<Runnable>()
+        val traces = arrayListOf<Triple<Long, String, Long?>>()
+        val admitted = arrayListOf<Long?>()
+        val queue = GkdServiceEventQueue<Event>(2, { MatchEventKey(it.kind, "app", it.name) },
+            { it.releases++ }, { tasks.add(it) }, { _, admission -> admitted.add(admission.eventId) },
+            { throw it }, contentScope = { GkdServiceEventScope(it.windowId, it.displayId) },
+            onTrace = { _, id, reason, selected -> traces.add(Triple(id, reason, selected)) })
+        val first = GkdServiceEventQueue.nextEventId()
+        val rejected = GkdServiceEventQueue.nextEventId()
+        val last = GkdServiceEventQueue.nextEventId()
+        assertNull(queue.offer(callbackId = first) { Event(1, MatchEventKind.Content) })
+        assertEquals("queue_gate_changed", queue.offer({ false }, rejected) { error("unexpected clone") })
+        assertNull(queue.offer(callbackId = last) { Event(3, MatchEventKind.Content) })
+        while (tasks.isNotEmpty()) tasks.removeAt(0).run()
+        assertEquals(listOf(last), admitted)
+        assertEquals(listOf(first, last), traces.filter { it.second == "event_received" }.map { it.first })
+        assertTrue(Triple(first, "content_merged", last) in traces)
+        queue.close()
+        assertEquals("queue_closed", queue.offer(callbackId = GkdServiceEventQueue.nextEventId()) { error("unexpected clone") })
+    }
+
+    @Test fun traceLinksMergeOverflowInvalidationAndSurvivingAdmissionIds() {
+        val tasks = arrayListOf<Runnable>()
+        val traces = arrayListOf<Triple<Long, String, Long?>>()
+        val received = hashMapOf<Int, Long>()
+        val admitted = arrayListOf<Long?>()
+        val queue = GkdServiceEventQueue<Event>(2, { MatchEventKey(it.kind, "app", it.name) },
+            { it.releases++ }, { tasks.add(it); true }, { _, admission -> admitted.add(admission.eventId) },
+            { throw it }, contentScope = { GkdServiceEventScope(it.windowId, it.displayId) },
+            onTrace = { event, id, reason, replacement ->
+                traces.add(Triple(id, reason, replacement))
+                if (reason == "event_received") received[event.id] = id
+            })
+        val events = listOf(Event(1, MatchEventKind.Content), Event(2, MatchEventKind.Content),
+            Event(3), Event(4, name = "click"))
+        events.forEach { e -> queue.offer { e } }
+        assertTrue(traces.contains(Triple(received[1]!!, "content_merged", received[2])))
+        assertTrue(traces.contains(Triple(received[2]!!, "event_overflow", null)))
+        while (tasks.isNotEmpty()) tasks.removeAt(0).run()
+        assertEquals(listOf(received[3], received[4]), admitted)
+        val old = Event(5)
+        queue.offer { old }
+        queue.invalidate()
+        assertTrue(traces.contains(Triple(received[5]!!, "event_invalidated", null)))
+        assertTrue((events + old).all { it.releases == 1 })
+    }
+
+    @Test fun bothHostsShareOnePendingCapacityWithSourceReads() {
+        val base = java.io.File("src/main/java/com/sheepskip/app")
+        val host = base.resolve("engine/GkdExecutionHost.kt").readText()
+        assertFalse("do not queue an admitted event a second time", host.contains("MatchEventQueue<"))
+        assertFalse(host.contains("event.toA11yEvent("))
+        assertTrue(base.resolve("engine/RuleEngine.kt").readText().contains("gkdHost.event(owned.event, activity, current)"))
+        assertTrue(base.resolve("priv/AutomationRuntime.kt").readText().contains("isActivity(pkg, it) }, current)"))
+    }
+
+    @Test fun slowSourceSharesCapacityWithoutBlockingWindowAndRecordingMetadata() {
+        val f = Fixture(3)
+        val reads = arrayListOf<Int>()
+        val first = kotlinx.coroutines.Job()
+        val events = listOf(Event(0), Event(1, MatchEventKind.Content, "a"),
+            Event(2, MatchEventKind.Content, "b"), Event(3, name = "state"), Event(4, name = "click"))
+        f.callback = { event, admission ->
+            f.consumed.add(event.id)
+            if (event.name != "click") admission.defer(AutoCloseable { event.releases++ }) {
+                reads.add(event.id)
+                if (event.id == 0) first else kotlinx.coroutines.Job().apply { complete() }
+            }
+        }
+        events.take(3).forEach { event -> f.queue.offer { event }; f.drain() }
+        events.drop(3).forEach { event -> f.queue.offer { event } }
+        assertEquals(1, events[1].releases)
+        f.queue.takePending().run()
+        f.drain()
+        assertEquals((0..4).toList(), f.consumed)
+        assertEquals(listOf(0), reads)
+        first.complete()
+        assertEquals(listOf(0, 2, 3), reads)
+        assertTrue(events.all { it.releases == 1 })
+    }
+
+    @Test fun invalidationDiscardsWaitingSourcesAndDoesNotReplayTheActiveRead() {
+        val f = Fixture()
+        val first = kotlinx.coroutines.Job()
+        val events = (0..4).map { Event(it) }
+        val reads = arrayListOf<Int>()
+        var valid: () -> Boolean = { true }
+        f.callback = { event, admission ->
+            admission.defer(AutoCloseable { event.releases++ }) {
+                reads.add(event.id)
+                if (event.id == 0) { valid = admission; first } else kotlinx.coroutines.Job().apply { cancel() }
+            }
+        }
+        events.take(3).forEach { event -> f.queue.offer { event } }
+        f.drain()
+        f.queue.invalidate()
+        assertFalse(valid())
+        assertEquals(listOf(0, 1, 1), events.take(3).map { it.releases })
+        f.queue.offer { events[3] }
+        f.drain()
+        first.cancel()
+        assertEquals(listOf(0, 3), reads)
+        f.queue.offer { events[4] }
+        f.queue.close()
+        f.drain()
+        assertTrue(events.all { it.releases == 1 })
+    }
+
+    @Test fun waitingContentCoalescesOnlyWithinTheSameWindowAndWithoutInterveningControls() {
+        val f = Fixture()
+        val first = kotlinx.coroutines.Job()
+        val reads = arrayListOf<Int>()
+        val events = listOf(Event(0), Event(1, MatchEventKind.Content), Event(2, MatchEventKind.Content),
+            Event(3, name = "click"), Event(4, MatchEventKind.Content), Event(5, MatchEventKind.Content, windowId = 2))
+        f.callback = { event, admission ->
+            if (event.name != "click") admission.defer(AutoCloseable { event.releases++ }) {
+                reads.add(event.id)
+                if (event.id == 0) first else kotlinx.coroutines.Job().apply { complete() }
+            }
+        }
+        events.forEach { event -> f.queue.offer { event }; f.drain() }
+        assertEquals(listOf(0), reads)
+        assertEquals(1, events[1].releases)
+        first.complete()
+        assertEquals(listOf(0, 2, 4, 5), reads)
+        assertTrue(events.all { it.releases == 1 })
+    }
+
+    @Test fun refillingDuringAdmissionKeepsStateAheadOfNewContent() {
+        val f = Fixture(2)
+        val first = kotlinx.coroutines.Job()
+        val reads = arrayListOf<Int>()
+        val events = listOf(Event(0), Event(1), Event(2, MatchEventKind.Content, "a"),
+            Event(3, MatchEventKind.Content, "b"))
+        f.callback = { event, admission ->
+            if (event.id == 1) events.drop(2).forEach { next -> f.queue.offer { next } }
+            admission.defer(AutoCloseable { event.releases++ }) {
+                reads.add(event.id)
+                if (event.id == 0) first else kotlinx.coroutines.Job().apply { complete() }
+            }
+        }
+        events.take(2).forEach { event -> f.queue.offer { event } }
+        f.drain()
+        first.complete()
+        assertEquals(listOf(0, 1, 3), reads)
+        assertTrue(events.all { it.releases == 1 })
+    }
+
+    @Test fun mergedIngressBurstStillReplacesAdjacentWaitingContent() {
+        val f = Fixture()
+        val first = kotlinx.coroutines.Job()
+        val reads = arrayListOf<Int>()
+        val events = listOf(Event(0)) + (1..1000).map { Event(it, MatchEventKind.Content) }
+        f.callback = { event, admission ->
+            admission.defer(AutoCloseable { event.releases++ }) {
+                reads.add(event.id)
+                if (event.id == 0) first else kotlinx.coroutines.Job().apply { complete() }
+            }
+        }
+        events.chunked(10).forEach { batch ->
+            batch.forEach { event -> f.queue.offer { event } }
+            f.drain()
+        }
+        first.complete()
+        assertEquals(listOf(0, 1000), reads)
+        assertTrue(events.all { it.releases == 1 })
     }
 
     @Test fun userStopRunsAfterAdmittedClickButProtectionCancelsIt() {
@@ -145,7 +314,7 @@ class GkdServiceEventQueueTest {
             service.indexOf("        when (event.eventType)", service.indexOf("if (com.sheepskip.app.engine.GkdExecutionHost.READY_FOR_DEVICE")))
         assertTrue(entry.contains("TYPE_VIEW_CLICKED && (settings.captureEnabled || RunLog.isEnabled() ||"))
         assertTrue(entry.contains("LogArchives.status.value.active) && !keyboard"))
-        assertTrue(entry.contains("e.enqueueNativeEvent(event)"))
+        assertTrue(entry.contains("e.enqueueNativeEvent(event, callbackId)"))
         assertFalse(entry.contains("event.source"))
         assertTrue(engine.contains("settings.captureSince == owned.captureSince"))
         val capture = engine.substring(engine.indexOf("private fun captureClick("), engine.indexOf("// ---------- 主流程 ----------"))

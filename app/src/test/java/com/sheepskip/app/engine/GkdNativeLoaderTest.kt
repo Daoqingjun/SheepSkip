@@ -79,10 +79,10 @@ class GkdNativeLoaderTest {
         val raw = File("src/main/assets/gkd.json5").readText()
         val loaded = GkdNativeLoader.load(raw)
         assertEquals(667L, loaded.subscriptionId)
-        assertEquals(671, loaded.version)
+        assertEquals(673, loaded.version)
         assertEquals(1026, loaded.appCount)
-        assertEquals(4189, loaded.ruleCount)
-        assertEquals(4108, loaded.logicalCount())
+        assertEquals(4201, loaded.ruleCount)
+        assertEquals(4120, loaded.logicalCount())
         assertFalse(SubscriptionClient.canOverrideBundled(SubscriptionClient.Identity(667, 662),
             SubscriptionClient.Identity(loaded.subscriptionId, loaded.version)))
         val all = loaded.byApp.values.flatten() + loaded.global
@@ -101,14 +101,16 @@ class GkdNativeLoaderTest {
             "gkd:org.breezyweather:1:0:0", "gkd:com.ss.android.ugc.lifeservices:4:0:0",
             "gkd:com.greenpoint.android.mc10086.activity:3:0:0",
             "gkd:com.tencent.mobileqq:1:5:0", "gkd:com.tencent.mobileqq:1:6:0",
+            "gkd:info.muge.appshare:9:0:0", "gkd:com.android.chrome:2:0:0",
+            "gkd:com.sankuai.meituan.takeoutnew:5:0:0", "gkd:com.chinamobile.mcloud:6:0:0",
         )
         val ids = all.mapTo(mutableSetOf()) { it.id }
         assertTrue(ids.containsAll(newIds))
         assertTrue("gkd:com.phoenix.read:1:1:0" in ids) // Restored five-second swipe is a real bundled rule.
         val digest = MessageDigest.getInstance("SHA-256").digest(ids.sorted().joinToString("\n").toByteArray(Charsets.UTF_8))
             .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
-        // Full v671 adapted identity snapshot: a count-preserving swap still changes this set digest.
-        assertEquals("12bc762a8fe8aaa1b73248d6142e40146c234c53cc50ac469cb107e8239c854d", digest)
+        // Full v673 adapted identity snapshot: a count-preserving swap still changes this set digest.
+        assertEquals("f255c3e918d45dd66063ec4537ec8b9034a03b6d003e7df929d502615017b471", digest)
         assertTrue("gkd:com.tencent.androidqqmail:-1:0:0" in ids)
         assertTrue("gkd:com.sina.weibo:33:0:0" in ids)
         assertFalse("gkd:com.jingdong.app.mall:2:2:0" in ids)

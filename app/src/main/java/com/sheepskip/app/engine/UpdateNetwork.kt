@@ -77,7 +77,16 @@ internal class UpdateRouteMemory {
         now: Long = System.currentTimeMillis()): List<UpdateChecker.DownloadSource> {
         val success = successes[kind]?.takeIf { network != null && it.network == network &&
             now >= it.at && now - it.at < 10 * 60_000 } ?: return sources
-        return sources.sortedBy { if (origin(it.url) == success.origin) 0 else 1 }
+        // Official APKs always try Lanzou first. Only reorder the GitHub fallbacks.
+        val official = sources.firstOrNull() == UpdateChecker.lanzou
+        return sources.sortedBy {
+            when {
+                it == UpdateChecker.lanzou -> 0
+                official && it.url.startsWith("https://www.daoqing.fun:2053/") -> 3
+                origin(it.url) == success.origin -> 1
+                else -> 2
+            }
+        }
     }
     @Synchronized fun succeeded(kind: String, network: String?, url: String, now: Long = System.currentTimeMillis()) {
         val origin = origin(url) ?: return

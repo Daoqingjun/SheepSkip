@@ -218,10 +218,10 @@ class RuleEngine(
                 val record = SkipRecord(pkg = owner, appVersion = com.sheepskip.app.data.AppVersions.of(service, owner),
                     appName = AppNames.get(service, owner), time = System.currentTimeMillis(),
                     category = when (rule.category) { RuleCategory.SPLASH -> "splash"; RuleCategory.POPUP -> "popup"; RuleCategory.INAPP -> "inapp" },
-                    matchDesc = route, ruleId = rule.id, groupName = rule.groupName, source = "rule",
+                    matchDesc = route, ruleId = rule.switchId, groupName = rule.groupName, source = "rule",
                     skipType = if (rule.isUnifiedGlobalSplash) Settings.GLOBAL_SPLASH_TYPE else rule.skipType,
                     splashSession = if (rule.category == RuleCategory.SPLASH) recordSession else "")
-                RunLog.event("action.result", "pkg" to owner, "ruleId" to rule.id,
+                RunLog.event("action.result", "pkg" to owner, "ruleId" to rule.switchId,
                     "action" to result.action, "success" to result.result, "method" to "gkd_native", "activity" to activity)
                 post {
                     lastAutoActionAt = System.currentTimeMillis()
@@ -247,8 +247,14 @@ class RuleEngine(
     private val nativeIngress = GkdServiceEventQueue<NativeServiceEvent>(64, { it.key }, { it.close() },
         post = { handler.post(it) },
         consume = { owned, current ->
+            fun routed(reason: String) {
+                if (gkdHostDelegate.isInitialized()) current.eventId?.let {
+                    gkdHostDelegate.value.traceEvent(owned.event, it, reason, null)
+                }
+            }
             if (current() && manualEventsAllowed()) {
                 if (isRecordingClick(owned.event.eventType)) {
+                    routed("click_observation")
                     gkdHost.operation(owned.event)
                     onUserClick(owned.event) { current() && settings.captureSince == owned.captureSince }
                 } else {
@@ -264,6 +270,7 @@ class RuleEngine(
                                 li.gkd.app.util.monotonicTimeMillis())
                         }
                         if (learning != null) {
+                            routed("snapshot_observation")
                             if (learning === (service as? com.sheepskip.app.SkipService)?.snapshotWindow &&
                                 owned.event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
                                 owned.key.appId != service.packageName &&
@@ -271,14 +278,18 @@ class RuleEngine(
                                 learning.observe(owned.event.windowId, owned.key.appId, activity, owned.event.eventTime,
                                     launcher = isLauncher(owned.key.appId))
                             }
-                        } else if (!paymentSuspended && !manualActionsPaused) gkdHost.event(owned.event, activity)
-                    }
+                        } else if (!paymentSuspended && !manualActionsPaused) gkdHost.event(owned.event, activity, current)
+                        else routed(if (paymentSuspended) "payment_suspended" else "manual_actions_paused")
+                    } else routed("event_invalidated")
                 }
-            }
+            } else routed("engine_admission_closed")
         },
         onFailure = { RunLog.w("GKD ingress failed: ${it.javaClass.simpleName}") },
         contentScope = { GkdServiceEventScope(it.event.windowId,
-            if (android.os.Build.VERSION.SDK_INT >= 33) it.event.displayId else android.view.Display.DEFAULT_DISPLAY) })
+            if (android.os.Build.VERSION.SDK_INT >= 33) it.event.displayId else android.view.Display.DEFAULT_DISPLAY) },
+        onTrace = { owned, id, reason, replacement ->
+            if (gkdHostDelegate.isInitialized()) gkdHostDelegate.value.traceEvent(owned.event, id, reason, replacement)
+        })
 
     /** Invalidate pending actions even if there is no further accessibility event during learning. */
     internal fun pauseForSnapshot() {
@@ -297,14 +308,14 @@ class RuleEngine(
 
     /** One bounded queue before handler.post; recording source reads use the same background lane. */
     @Suppress("DEPRECATION")
-    fun enqueueNativeEvent(event: AccessibilityEvent, activity: (String?, String?) -> String?) {
-        if (!GkdExecutionHost.READY_FOR_DEVICE || !manualEventsAllowed()) return
+    fun enqueueNativeEvent(event: AccessibilityEvent, callbackId: Long?, activity: (String?, String?) -> String?): String? {
+        if (!GkdExecutionHost.READY_FOR_DEVICE || !manualEventsAllowed()) return "engine_gate_closed"
         val learning = (service as? com.sheepskip.app.SkipService)?.snapshotWindow
-        if (learning != null && event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        if (learning != null && event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return "snapshot_active"
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && learning == null &&
             !manualActionsPaused && gkdHostDelegate.isInitialized() &&
-            !gkdHost.acceptsContentEvent(event.packageName?.toString(), event.windowId)) return
-        nativeIngress.offer(accept = ::manualEventsAllowed) {
+            !gkdHost.acceptsContentEvent(event.packageName?.toString(), event.windowId)) return "content_no_demand"
+        return nativeIngress.offer(accept = ::manualEventsAllowed, callbackId = callbackId) {
             val batch = if (finishingBatch != 0L) 0L else settings.captureSince
             NativeServiceEvent(AccessibilityEvent.obtain(event), activity, batch, learning)
         }

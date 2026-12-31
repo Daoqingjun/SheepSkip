@@ -197,6 +197,7 @@ class LiveQueryCompatibilityTest {
             val root = Node("root", pkg = pkg, clickable = false)
             val target = root.add(Node("target", text = label, desc = desc, pkg = pkg))
             excluded?.let { root.add(Node("excluded", text = it, pkg = pkg)) }
+            root.add(Node("advertising-evidence", text = "广告", pkg = pkg))
             val live = OwnedLiveNodeAdapter(root, Backend(), pkg, 7)
             return li.gkd.app.matching.query.matchRuleSelectors(rule, live.root, { live.root },
                 { node, selector -> live.findAll(selector, rule.matchOptions.fastQuery).firstOrNull() })?.source === target
@@ -218,6 +219,52 @@ class LiveQueryCompatibilityTest {
         assertFalse(hit("略过", labels = emptySet()))
         assertFalse(hit("关闭广告", labels = emptySet()))
         assertFalse(hit("略过", excluded = "阅读并同意"))
+    }
+
+    @Test fun customCloseRequiresAdEvidenceInsteadOfClosingHealthDetails() {
+        val pkg = "com.vivo.health"
+        val loaded = GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten() + loaded.global,
+            li.gkd.app.rule.RuleRuntime(now = { 1000L }), { null }, { _, _ -> true },
+            customSplashLabels = setOf("关闭", "立即进入"))
+        val rule = graph.definitions.globalRules.first { it.g.group.key == 0 }
+        fun hit(label: String? = null, desc: String? = "关闭", badge: String? = null,
+            layer: Boolean = false, excluded: String? = null): Boolean {
+            val root = Node("root", pkg = pkg, clickable = false)
+            root.add(Node("title", text = "健康详情", pkg = pkg))
+            val parent = if (layer) root.add(Node("ad-layer", id = "$pkg:id/splash_ad_container",
+                pkg = pkg, clickable = false)) else root
+            val target = parent.add(Node("close", text = label, desc = desc, pkg = pkg,
+                id = "$pkg:id/originui_vtoolbar_navigation_itemview_rom14_0", cls = "android.widget.Button",
+                rect = intArrayOf(159, 1735, 293, 1868)))
+            badge?.let { root.add(Node("badge", text = it, pkg = pkg)) }
+            excluded?.let { root.add(Node("excluded", text = it, pkg = pkg)) }
+            val live = OwnedLiveNodeAdapter(root, Backend(), pkg, 7)
+            return li.gkd.app.matching.query.matchRuleSelectors(rule, live.root, { live.root },
+                { node, selector -> live.findAll(selector, rule.matchOptions.fastQuery).firstOrNull() })?.source === target
+        }
+        assertFalse("HealthDetailActivity's ordinary close is not a splash advertisement", hit())
+        assertFalse(hit(label = "立即进入首页", desc = null))
+        assertFalse(hit(badge = "广告设置"))
+        assertTrue(hit(badge = "广告"))
+        assertTrue(hit(layer = true))
+        assertTrue(hit(label = "关闭广告", desc = null))
+        assertFalse(hit(badge = "广告", excluded = "阅读并同意"))
+        assertEquals(10000L, rule.parameters.matchTime)
+        assertEquals(2, rule.parameters.actionMaximum)
+    }
+
+    @Test fun customLabelAdEvidenceCannotCrossTheCurrentWindowOrPackage() {
+        val selector = compile(checkNotNull(GlobalSplashPolicy.customLabelSelector(setOf("No thanks"))))
+        for (foreign in listOf(false, true)) {
+            val root = Node("root", pkg = "app", clickable = false)
+            root.add(Node("close", desc = "No thanks", cls = "android.widget.Button"))
+            root.add(Node("badge", text = "广告", pkg = if (foreign) "foreign.app" else "app",
+                window = if (foreign) 7 else 8))
+            val outcome = runCatching { adapter(root).findAll(selector, true) }
+            assertTrue("Foreign advertising evidence must never authorize the close",
+                outcome.isFailure || outcome.getOrThrow().isEmpty())
+        }
     }
 
     @Test fun wechatSupplementSkipRequiresAdEvidenceAndRejectsReimbursementContent() {

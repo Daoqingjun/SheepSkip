@@ -143,7 +143,6 @@ internal fun RulesPage(
             else -> "请先停止录制后再编辑"
         }) else null
     androidx.activity.compose.BackHandler(enabled = learningPage) { onBack() }
-    var installedApps by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
 
     // 备份与恢复
     val backup = remember { RuleBackup(context) }
@@ -201,22 +200,7 @@ internal fun RulesPage(
         )
     }
 
-    LaunchedEffect(learningPage, if (learningPage) targetPackage else "") {
-        // 自定义规则页只在录制时需要当前应用名，不为页面转场枚举整机应用。
-        if (learningPage && targetPackage.isBlank()) return@LaunchedEffect
-        installedApps = withContext(Dispatchers.IO) {
-            val pm = context.packageManager
-            if (learningPage) {
-                val label = runCatching { pm.getApplicationLabel(pm.getApplicationInfo(targetPackage, 0)).toString() }
-                    .getOrDefault(targetPackage)
-                return@withContext listOf(targetPackage to label)
-            }
-            pm.getInstalledApplications(0)
-                .filter { pm.getLaunchIntentForPackage(it.packageName) != null }
-                .map { it.packageName to pm.getApplicationLabel(it).toString() }
-                .sortedBy { it.second }
-        }
-    }
+    // 录制目标和覆盖列表只复用应用页缓存。缓存不可用时显示包名，不访问包管理器。
 
     fun reloadAll() {
         val learnedList = store.loadLearnedRules()
@@ -432,7 +416,7 @@ internal fun RulesPage(
             item {
                 LSCard {
                     SettingRow(title = "连续录制", subtitle = if (recording) {
-                        val who = installedApps.firstOrNull { it.first == targetPackage }?.second ?: targetPackage
+                        val who = AppsListHolder.base.firstOrNull { it.pkg == targetPackage }?.name ?: targetPackage
                         "录制中 · $who · 已录 $recordedCount 条"
                     } else "正常点击演示，自动采集节点并按顺序生成草稿；不截屏、不代点", trailing = {
                         val control = SkipService.instance?.learning
@@ -578,7 +562,7 @@ internal fun RulesPage(
         RuleLibraryDialog(
             counts = stats.byApp,
             settings = settings,
-            nameOf = remember(installedApps) { installedApps.toMap() },
+            nameOf = remember(AppsListHolder.base) { AppsListHolder.base.associate { it.pkg to it.name } },
             onDismiss = { showLibraryDialog = false },
             onChanged = { reloadAll() }
         )

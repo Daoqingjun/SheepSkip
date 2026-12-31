@@ -69,7 +69,7 @@ object KeepAliveDiagnostics {
             append("前台服务: ${KeepAliveService.running} · 守护已连接: ${KeepAliveRuntime.guardConnected}\n")
             append("前台服务最近错误: ${KeepAliveService.failureMessage ?: "无"}\n")
             append("自动恢复预算: ${A11yRestore.recoverySnapshot()}\n")
-            append("特权守护: ${com.sheepskip.app.priv.PrivilegedKeepAlive.connected} · ADB通道: ${com.sheepskip.app.priv.AdbConnectionClient.isConnected()} · Shizuku: ${com.sheepskip.app.priv.Privilege.shizukuState()}\n")
+            append("特权守护: ${com.sheepskip.app.priv.PrivilegedKeepAlive.connected} · ADB通道: ${com.sheepskip.app.priv.PrivilegeService.adbAvailable()} · Shizuku: ${com.sheepskip.app.priv.Privilege.shizukuState()}\n")
             append("系统运行时长: ${SystemClock.elapsedRealtime()}ms\n")
             append("电池豁免: ${context.getSystemService(android.os.PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName)}\n")
             append("后台受限: ${if (Build.VERSION.SDK_INT >= 28) am?.isBackgroundRestricted else "unknown"}\n")

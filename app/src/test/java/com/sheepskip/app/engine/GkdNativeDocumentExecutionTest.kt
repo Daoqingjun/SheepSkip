@@ -46,7 +46,7 @@ class GkdNativeDocumentExecutionTest {
         assertEquals(0, ForegroundRuleSnapshot(TopActivity("app.absent"), false, summary).currentRules.size)
     }
 
-    @Test fun promotedBuiltinNeverRunsBesideAnExistingOrDisabledLocalIdentity() {
+    @Test fun promotedBuiltinYieldsOnlyToAnEnabledLocalCopy() {
         fun document(id: Long, action: String) = GkdRuleDocument.load(GkdRuleDocument.parse("""{
           id:$id,name:'test',version:1,apps:[{id:'app.test',groups:[{key:1,name:'开屏广告',rules:[{
             key:0,action:'$action',matches:'[text="跳过"]',_sheepskip:{id:'promoted:id',source:'LEARNED',category:'SPLASH',type:'splash'}
@@ -58,7 +58,31 @@ class GkdNativeDocumentExecutionTest {
             nativeDocuments=docs).summary("app.test").appIdToRules["app.test"].orEmpty()
         assertEquals(1,rules(listOf(builtin),true).size)
         assertEquals("clickNode",rules(listOf(builtin,local),true).single().rule.action)
-        assertTrue(rules(listOf(builtin,local),false).isEmpty())
+        assertEquals("clickCenter",rules(listOf(builtin,local),false).single().rule.action)
+        assertEquals("clickCenter",rules(listOf(local,builtin),false).single().rule.action)
+        val differentId = GkdRuleDocument.load(GkdRuleDocument.parse(local.document.toString()
+            .replace("promoted:id", "user:other")))
+        assertEquals(2, rules(listOf(builtin,differentId),true).size)
+        val sameDefinition = GkdRuleDocument.load(GkdRuleDocument.parse(differentId.document.toString()
+            .replace("clickNode", "clickCenter")))
+        assertEquals(GkdRuleDocument.LOCAL_ID, rules(listOf(builtin,sameDefinition),true).single().subsItem.id)
+        assertEquals(GkdRuleDocument.BUILTIN_ID, rules(listOf(sameDefinition,builtin),false).single().subsItem.id)
+    }
+
+    @Test fun differentPageAndPrerequisiteStepsCannotBeDeduplicatedBySelector() {
+        fun doc(id: Long, page: String, extra: String = "") = GkdRuleDocument.load(GkdRuleDocument.parse("""{
+            id:$id,name:'test',version:1,apps:[{id:'app.test',groups:[{key:1,name:'开屏广告',activityIds:['$page'],
+            rules:[{key:1,matches:'[text="跳过"]',action:'clickCenter'}$extra]}]}]}"""))
+        val local = doc(GkdRuleDocument.LOCAL_ID, ".Splash")
+        fun graph(builtin: GkdRuleDocument.Loaded) = GkdExecutionCatalog(emptyList(), emptyList(),
+            RuleRuntime(now={10000L}), {null}, {_,_ -> true}, nativeDocuments=listOf(local,builtin))
+            .summary("app.test").appIdToRules.getValue("app.test")
+        assertEquals(2, graph(doc(GkdRuleDocument.BUILTIN_ID, ".Home")).size)
+        val chain = graph(doc(GkdRuleDocument.BUILTIN_ID, ".Splash",
+            """,{key:2,preKeys:[1],matches:'[text="关闭"]'}"""))
+        assertEquals(3, chain.size)
+        val last = chain.single { it.key == 2 }
+        assertEquals(GkdRuleDocument.BUILTIN_ID, last.executionDependencies().single().subsItem.id)
     }
 
     @Test fun persistedNativeObjectsReachExecutionWithoutRuleReconstruction() {

@@ -69,6 +69,10 @@ object AutomationRuntime {
     val active: Boolean get() = session?.effective == true && status.value.connected
     internal fun contextForScreen(): Context? = session?.takeIf { it.effective }?.context
 
+    private fun recoveryChannelAvailable(): Boolean =
+        BinderPrivilege.serverState.value?.lifecycleBinder?.isBinderAlive == true ||
+            Privilege.shizukuReady()
+
     fun initialize(context: Context) {
         if (app != null) return
         app = context.applicationContext
@@ -78,11 +82,13 @@ object AutomationRuntime {
             AutomationConnection.enableHiddenApiAccess()
             BinderPrivilege.serverState.collect { info ->
                 val current = session
-                if (current != null && info?.lifecycleBinder !== current.connection.server.lifecycleBinder) {
-                    writeIntent(context, true, false)
-                    stop("特权连接已断开；请重新启动", keepSelected = true) {
+                if (current?.effective == true && info?.lifecycleBinder !== current.connection.server.lifecycleBinder) {
+                    // Losing a connection is not a user OFF command. Close the old owner first.
+                    stop("特权连接已断开；等待通道恢复", keepSelected = true) {
                         KeepAliveRuntime.syncGuard()
-                        KeepAliveService.sync(context, false)
+                        retainForegroundForAdbRecovery(context)
+                        // A replacement Binder may have arrived while the close was still busy.
+                        checkEvent(context, "channel_connected")
                     }
                     return@collect
                 }
@@ -109,7 +115,6 @@ object AutomationRuntime {
     }
 
     private fun selectAutomationChannel(context: Context, explicit: Boolean): Privilege.Channel {
-        if (AdbConnectionClient.isConnected()) return Privilege.Channel.ADB
         if (Privilege.shizukuReady()) return Privilege.Channel.SHIZUKU
         val prefs = context.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE)
         if (!explicit) return if (Privilege.liveRootServer() != null) Privilege.Channel.ROOT else Privilege.Channel.NONE
@@ -160,11 +165,23 @@ object AutomationRuntime {
         A11yRestore.ensureExempt(context)
     }
 
-    fun start(contextArg: Context, explicit: Boolean = true, done: (Boolean) -> Unit = {}) {
+    fun startFromHome(context: Context, done: (Boolean) -> Unit) {
+        val request = generation.get()
+        PrivilegeService.resumeFromHome(context) { ok, connection ->
+            if (request != generation.get() || !isSelected(context)) { done(false); return@resumeFromHome }
+            if (!ok) {
+                status.value = Status(message = "原特权通道未就绪，请在特权服务中检查授权和连接")
+                done(false)
+            } else start(context, home = connection, done = done)
+        }
+    }
+
+    internal fun start(contextArg: Context, explicit: Boolean = true, home: PrivilegeService.HomeConnection? = null,
+        done: (Boolean) -> Unit = {}) {
         val context = contextArg.applicationContext
         initialize(context)
         if (Build.VERSION.SDK_INT < 26) { status.value = Status(message = "自动化需要 Android 8 或更高版本"); done(false); return }
-        val privilegeTicket = if (explicit) PrivilegeService.beginStart(context) else
+        val privilegeTicket = home?.ticket ?: if (explicit) PrivilegeService.beginStart(context) else
             PrivilegeService.setupTicket(context) ?: run { done(false); return }
         val ticket = generation.get()
         scope.launch {
@@ -178,8 +195,13 @@ object AutomationRuntime {
                     recoveryExhausted = false
                 } else if (recoveryPending != null || recoveryExhausted) return@withLock false
                 PureCompanionController.onForegroundChanged(context, null)
-                if (!explicit && (!selected || !desired(context))) return@withLock false
+                if (!explicit && (!selected || !desired(context) || A11yRestore.isExplicitOff(context))) return@withLock false
                 if (ScopedServiceController.blocks(context)) return@withLock false
+                if (!explicit && !recoveryChannelAvailable()) {
+                    status.value = Status(message = "特权通道暂不可用，等待通道恢复")
+                    KeepAliveDiagnostics.record(context, "automation_recovery", "waiting_channel", "deferred")
+                    return@withLock false
+                }
                 if (!explicit && !A11yRestore.acquireAutomaticRecovery(context, "automation_connect")) {
                     status.value = Status(message = "自动恢复已限流；可手动启动重试")
                     return@withLock false
@@ -193,12 +215,16 @@ object AutomationRuntime {
                 var modeCommitted = false
                 var accessibilitySuspended = false
                 try {
-                    if (explicit) prepareExplicitRoot(context)
+                    if (explicit && (home == null || home.channel == Privilege.Channel.ROOT && !SkipService.canWriteSecure(context)))
+                        prepareExplicitRoot(context)
                     checkStartPermissions(context)
                     AutomationConnection.enableHiddenApiAccess()
                     runCatching { BinderPrivilege.connectReadyServer() }
+                    var startedChannel = Privilege.Channel.NONE
                     val server = runCatching { BinderPrivilege.getServerInfo() }.getOrNull() ?: run {
+                        check(home == null) { "恢复的特权服务已断开" }
                         val channel = selectAutomationChannel(context, explicit)
+                        startedChannel = channel
                         check(channel != Privilege.Channel.NONE) { "没有可用特权通道；请连接 ADB、Shizuku，或允许 Root 授权" }
                         KeepAliveDiagnostics.record(context, "automation_start", "channel_${channel.name.lowercase()}", "starting")
                         check(explicit || PrivilegeService.setupTicket(context) != null) { "特权通道已停止" }
@@ -213,13 +239,13 @@ object AutomationRuntime {
                         }
                     }
                     check(ticket == generation.get() && PrivilegeService.isCurrent(privilegeTicket)) { "启动已取消" }
+                    check(home == null || home.owner === server.lifecycleBinder && home.owner.isBinderAlive) { "恢复的特权服务已改变" }
                     check(BinderPrivilege.checkServerPermission("android.permission.RETRIEVE_WINDOW_CONTENT") == PackageManager.PERMISSION_GRANTED) {
                         "特权服务缺少读取界面权限"
                     }
                     check(BinderPrivilege.checkServerPermission("android.permission.INJECT_EVENTS") == PackageManager.PERMISSION_GRANTED) {
                         "特权服务缺少输入权限，请检查系统调试安全设置"
                     }
-                    check(!AutomationConnection.isOccupied()) { "系统自动化通道已被其他应用占用，请先停止对方的自动化" }
                     val repo = (context as SkipApp).repo
                     if (!repo.loaded) repo.loadBlocking()
                     val runtimeSettings = Settings(context)
@@ -251,7 +277,10 @@ object AutomationRuntime {
                     check(ticket == generation.get() && PrivilegeService.isCurrent(privilegeTicket)) { "启动已取消" }
                     cancelConnectionRecovery()
                     recoveryExhausted = false
-                    A11yRestore.recordExplicitEnable(context, true)
+                    if (explicit && startedChannel != Privilege.Channel.NONE)
+                        PrivilegeService.rememberChannel(context, privilegeTicket, startedChannel)
+                    if (explicit) A11yRestore.recordExplicitEnable(context, true)
+                    else KeepAliveDiagnostics.record(context, "automation_recovery", "connected", "observed")
                     status.value = Status(connected = true, matching = candidate.canMatch(), message = "自动化已连接")
                     AppState.serviceRunning.value = true
                     candidate.store.publishRuleHits()
@@ -280,6 +309,12 @@ object AutomationRuntime {
                             recoveryExhausted = true
                             cancelConnectionRecovery()
                             KeepAliveService.sync(context, false)
+                        } else if (!explicit && !recoveryChannelAvailable()) {
+                            // The channel can disappear after the preflight; wait for new evidence.
+                            cancelConnectionRecovery()
+                            status.value = Status(message = "特权通道暂不可用，等待通道恢复")
+                            KeepAliveDiagnostics.record(context, "automation_recovery", "waiting_channel", "connect_interrupted")
+                            retainForegroundForAdbRecovery(context)
                         } else if (AutomationRecoveryPolicy.isConnectionTimeout(error)) {
                             // Keep the user's ON intent; each retry builds a fresh connection/client.
                             scheduleConnectionRecovery(context, ticket, error)
@@ -323,11 +358,12 @@ object AutomationRuntime {
                 KeepAliveDiagnostics.record(context, "automation_stop_phase", message, "connection_closed")
                 current?.host?.awaitClosed()
                 KeepAliveDiagnostics.record(context, "automation_stop_phase", message, "host_drained")
+                if (generation.get() != ticket) return@withLock
                 if (!keepSelected) writeIntent(context, false, false)
                 status.value = Status(message = message)
                 AppState.serviceRunning.value = !selected && SkipService.instance != null
             }
-            main.post { done() }
+            main.post { if (generation.get() == ticket && session == null && !status.value.busy) done() }
         }
     }
 
@@ -346,6 +382,12 @@ object AutomationRuntime {
         }
     }
 
+    private fun retainForegroundForAdbRecovery(context: Context) {
+        val waitingForAdb = KeepAliveService.running && isSelected(context) && desired(context) &&
+            !A11yRestore.isExplicitOff(context) && PrivilegeService.hasAdbRecoveryIntent(context)
+        KeepAliveService.sync(context, waitingForAdb)
+    }
+
     fun checkEvent(context: Context, reason: String) {
         if (!isSelected(context) || ScopedServiceController.blocks(context)) return
         initialize(context)
@@ -357,9 +399,19 @@ object AutomationRuntime {
             recoveryPolicy.reset()
             recoveryExhausted = false
         }
-        if (!active && !status.value.busy && !recoveryExhausted && (bootReady || reason == "app_start" || reason == "channel_connected" ||
-                reason == "activity_resume" || reason == "foreground_service" || reason == "guard_restart"))
-            start(context, explicit = false)
+        val wake = reason == "screen_on" || reason == "user_present" || reason == "user_unlocked"
+        val recoveryEvent = bootReady || wake || reason == "app_start" || reason == "channel_connected" ||
+            reason == "root_server_connected" || reason == "activity_resume" || reason == "foreground_service" ||
+            reason == "guard_restart"
+        if (!recoveryEvent || status.value.busy) return
+        if (!recoveryChannelAvailable()) {
+            val ticket = generation.get()
+            PrivilegeService.recoverAdb(context, reason) {
+                generation.get() == ticket && isSelected(context) && desired(context) &&
+                    !A11yRestore.isExplicitOff(context) && !ScopedServiceController.blocks(context)
+            }
+        }
+        if (!active && !recoveryExhausted) start(context, explicit = false)
     }
 
     fun reloadCurrentRules() {
@@ -480,11 +532,12 @@ object AutomationRuntime {
                     }
                 }
                 if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED && canObserve()) host.operation(event)
-                else if (canMatch()) host.event(event, cls?.takeIf { pkg != null && isActivity(pkg, it) })
+                else if (canMatch()) host.event(event, cls?.takeIf { pkg != null && isActivity(pkg, it) }, current)
             }
         }, onFailure = { RunLog.w("AUTOMATION ingress: ${it.message}") },
             contentScope = { com.sheepskip.app.engine.GkdServiceEventScope(it.windowId,
-                if (Build.VERSION.SDK_INT >= 33) it.displayId else android.view.Display.DEFAULT_DISPLAY) })
+                if (Build.VERSION.SDK_INT >= 33) it.displayId else android.view.Display.DEFAULT_DISPLAY) },
+            onTrace = { event, id, reason, replacement -> host.traceEvent(event, id, reason, replacement) })
 
         private fun manualLogging() = settings.runLogEnabled || com.sheepskip.app.data.LogArchives.status.value.active
         private fun canObserve() = effective && session === this && interactive && maskReady &&

@@ -774,12 +774,10 @@ class RuleRepository(private val context: Context) {
     @Volatile
     var userDisabled: ((String, String) -> Boolean)? = null
 
-    fun isDisabledFor(pkg: String, rule: Rule): Boolean =
-        isDisabledFor(pkg, rule.id) || rule.legacyDisableId?.let { isDisabledFor(pkg, it) } == true ||
-            rule.historyDisableAlias?.let { isDisabledFor(pkg, it) } == true
+    internal fun blockedByBrand(pkg: String, rule: Rule) = isBrandDisabled(disabledIds, pkg, rule)
 
-    private fun isDisabledFor(pkg: String, ruleId: String): Boolean =
-        userDisabled?.invoke(pkg, ruleId) == true || matchesBrandDisabledId(disabledIds, pkg, ruleId)
+    fun isDisabledFor(pkg: String, rule: Rule): Boolean = blockedByBrand(pkg, rule) ||
+        userDisabled?.let { disabled -> rule.disabledBy(pkg, disabled) } == true
 
     private fun applyDisabledRuleIds() {
         if (disabledIds.isEmpty()) return
@@ -1027,13 +1025,16 @@ class RuleRepository(private val context: Context) {
     }
 
     companion object {
-        private const val SHORT_DRAMA_PROMPT = "[text=\"上滑继续观看短剧\" || text=\"上滑继续观看剧集\" || text=\"上滑继续看短剧\" || desc=\"上滑继续观看短剧\" || desc=\"上滑继续观看剧集\" || desc=\"上滑继续看短剧\"][visibleToUser=true]"
+        internal const val SHORT_DRAMA_PROMPT = "[text=\"上滑继续观看短剧\" || text=\"上滑继续观看剧集\" || text=\"上滑继续看短剧\" || desc=\"上滑继续观看短剧\" || desc=\"上滑继续观看剧集\" || desc=\"上滑继续看短剧\"][visibleToUser=true]"
         private val SHORT_DRAMA_LEGACY_PROMPTS = setOf(
             "[text=\"上滑继续观看短剧\"][visibleToUser=true]",
             "[text=\"上滑继续观看短剧\" || text=\"上滑继续观看剧集\" || desc=\"上滑继续观看短剧\" || desc=\"上滑继续观看剧集\"][visibleToUser=true]",
         )
 
-        /** Patch only the known 667 Hongguo prompt in memory; keep guards, upstream text and the five-second branch. */
+        private const val SHORT_DRAMA_HIDDEN = """[text="选集" || text^="合集"][visibleToUser=false]"""
+        private const val SHORT_DRAMA_VISIBLE = """[text="选集" || text*="剧评"][visibleToUser=true]"""
+
+        /** 仅在内存适配主源红果的已知选择器，保留订阅原文、动作和计时。 */
         internal fun shortDramaSubscription(raw: RawSubscription): RawSubscription {
             if (raw.id != 667L) return raw
             var changed = false
@@ -1042,10 +1043,21 @@ class RuleRepository(private val context: Context) {
                 val groups = app.groups.map { group ->
                     if (group.key != 1 || group.name != "功能类-[上滑]继续看短剧") return@map group
                     val rules = group.rules.map { rule ->
-                        if (rule.key == 1 && rule.swipeArg != null &&
-                            (rule.action == null || rule.action == "swipe") &&
-                            rule.matches?.singleOrNull() in SHORT_DRAMA_LEGACY_PROMPTS)
-                            rule.copy(matches = listOf(SHORT_DRAMA_PROMPT)) else rule
+                        val match = rule.matches?.singleOrNull()
+                        val excludes = rule.excludeMatches.orEmpty()
+                        when {
+                            rule.swipeArg == null || (rule.action != null && rule.action != "swipe") -> rule
+                            rule.key == 1 && match in SHORT_DRAMA_LEGACY_PROMPTS ->
+                                rule.copy(matches = listOf(SHORT_DRAMA_PROMPT))
+                            // 小游戏广告可能没有可读内容。仅剔除「我的」分类标签，补认播放器可见的选集描述。
+                            rule.key == 2 && match == SHORT_DRAMA_HIDDEN && SHORT_DRAMA_VISIBLE in excludes ->
+                                rule.copy(
+                                    matches = listOf(SHORT_DRAMA_HIDDEN + """[text!="合集" || vid!="ao_"]"""),
+                                    // desc 无快速索引，单独按 vid 找入口，保留原排除项的文字快查。
+                                    excludeMatches = listOf("""[vid="i_3"][visibleToUser=true][desc^="选集 ·"]""") + excludes,
+                                )
+                            else -> rule
+                        }
                     }
                     if (rules.indices.all { rules[it] === group.rules[it] }) group else {
                         changed = true

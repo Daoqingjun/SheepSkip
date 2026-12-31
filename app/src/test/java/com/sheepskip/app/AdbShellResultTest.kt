@@ -199,7 +199,7 @@ class AdbShellResultTest {
         assertTrue(submit.indexOf("!AdbDiscovery.hasLocalNetworkPermission(this)") < submit.indexOf("pairingInFlight.compareAndSet"))
         assertTrue(submit.contains("finish(keepResult = true)"))
         assertTrue(submit.indexOf("discovery?.stop()") < submit.indexOf("PrivilegeService.startAdb(this)"))
-        assertTrue(pair.substringAfter("fun start(ctx: Context)").substringBefore("fun stop(ctx:")
+        assertTrue(pair.substringAfter("fun start(ctx: Context,").substringBefore("fun stop(ctx:")
             .contains("!AdbDiscovery.hasLocalNetworkPermission(ctx)"))
     }
 
@@ -233,8 +233,11 @@ class AdbShellResultTest {
         assertTrue(settings.contains("fun needsNetworkConfirmation("))
         assertTrue(settings.contains("\"adb_wifi_enabled\""))
         assertTrue(settings.contains("Settings.Global.putInt(context.contentResolver, \"adb_wifi_enabled\", 1)"))
-        assertFalse(settings.contains("putInt(context.contentResolver, \"adb_wifi_enabled\", 0)"))
+        val writesOff = settings.substringAfter("fun restoreOff(").substringBefore("fun requestNetworkConfirmation(")
+        assertTrue(writesOff.contains("putInt(context.contentResolver, \"adb_wifi_enabled\", 0)"))
+        assertTrue(writesOff.contains("enabled(context) == false"))
         assertFalse(settings.contains("allowWirelessDebugging("))
+        assertFalse(settings.contains("adb_allowed_connection_time"))
         val page = File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText()
         assertTrue(page.contains("fun AdbNetworkTrustDialog("))
         assertTrue(page.contains("系统的网络信任弹窗"))
@@ -314,6 +317,78 @@ class AdbShellResultTest {
         assertEquals(fallback, settings.requestNetworkConfirmation(false, true) { throw SecurityException() })
         assertEquals(com.sheepskip.app.priv.WirelessDebuggingSettings.NetworkRequest.READY,
             settings.requestNetworkConfirmation(true, false) { fail("已开启不得重写"); true })
+    }
+
+    @Test
+    fun automaticRecoveryOnlyRequestsWirelessEnableWithOptInWssAndWifi() {
+        val settings = com.sheepskip.app.priv.WirelessDebuggingSettings
+        val connect = com.sheepskip.app.priv.WirelessDebuggingSettings.RecoveryAction.CONNECT
+        val request = com.sheepskip.app.priv.WirelessDebuggingSettings.RecoveryAction.REQUEST_ENABLE
+        val wait = com.sheepskip.app.priv.WirelessDebuggingSettings.RecoveryAction.WAIT
+        assertEquals(connect, settings.recoveryAction(true, false, false, false))
+        assertEquals(wait, settings.recoveryAction(false, false, true, true))
+        assertEquals(wait, settings.recoveryAction(false, true, false, true))
+        assertEquals(wait, settings.recoveryAction(false, true, true, false))
+        assertEquals(request, settings.recoveryAction(false, true, true, true))
+    }
+
+    @Test
+    fun automaticAdbRecoveryReusesPriorAuthorizationAndRechecksCancellation() {
+        val service = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+        val recover = service.substringAfter("internal fun recoverAdb(").substringBefore("private val adbMain")
+        val prepare = recover.indexOf("WirelessDebuggingSettings.prepareRecovery(")
+        assertTrue(prepare > 0)
+        listOf("!stillNeeded()", "!hasAdbRecoveryIntent(context)", "!AdbKey.hasStoredIdentity(context)",
+            "isInteractive != true", "isKeyguardLocked != false", "!AdbDiscovery.hasLocalNetworkPermission(context)")
+            .forEach { assertTrue(recover.substring(0, prepare).contains(it)) }
+        assertTrue(service.contains("reuseOnly = recovery != null || adbPrefs(app).getBoolean(\"paired\", false), allowed = ::current"))
+        assertTrue(service.contains("if (!current() || !adbStarting)"))
+        assertTrue(service.contains("complete(null, \"ADB 启动已取消\")"))
+        assertTrue(service.substringAfter("fun stopAdb()").contains("putBoolean(\"last_start_adb\", false)"))
+        val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        val gate = runtime.substringAfter("PrivilegeService.recoverAdb(context, reason)").substringBefore("if (!active")
+        listOf("generation.get() == ticket", "isSelected(context)", "desired(context)",
+            "!A11yRestore.isExplicitOff(context)", "!ScopedServiceController.blocks(context)")
+            .forEach { assertTrue(gate.contains(it)) }
+    }
+
+    @Test
+    fun wirelessAdbHandsOffToLiveShellBinderAndRestoresOnlyItsTemporaryEnable() {
+        val service = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+        val start = service.substringAfter("private fun startAdb(").substringBefore("private fun stopLocalAdbServer(")
+        val complete = start.substringAfter("fun complete(").substringBefore("adbTimeout = Runnable")
+        assertTrue(start.contains("adbRestoreWireless = request == WirelessDebuggingSettings.NetworkRequest.REQUESTED"))
+        assertTrue(start.contains("if (wirelessWasEnabled == true && savedPort in 1..65535)"))
+        assertTrue(start.contains("if (!result.ok && port == null)"))
+        assertTrue(start.contains("if (!cached && !attemptedPorts.add(endpoint.port)) return"))
+        assertTrue(start.contains("if (current() && !connecting && discoveredEndpoints.none { it.port !in attemptedPorts })"))
+        assertTrue(start.contains("first.error == AdbConnectionClient.SHELL_INCOMPLETE"))
+        assertTrue(start.contains("check(existing == null)"))
+        assertTrue(start.contains("it?.uid == 2000 && it.lifecycleBinder.isBinderAlive"))
+        assertTrue(complete.indexOf("AdbConnectionClient.close()") < complete.indexOf("restoreWirelessAfterAdb(app)"))
+        assertTrue(complete.contains("BinderPrivilege.serverState.value?.lifecycleBinder === it.lifecycleBinder"))
+        assertTrue(service.substringAfter("fun stopAdb()").contains("restoreWirelessAfterAdb(context)"))
+        val restore = service.substringAfter("private fun restoreWirelessAfterAdb(").substringBefore("private fun stopAdbDiscovery(")
+        assertTrue(restore.contains("if (!adbRestoreWireless) { done(true); return }"))
+        assertTrue(restore.contains("WirelessDebuggingSettings.restoreOffAfterStartup(context, adbMain)"))
+        val settings = File("src/main/java/com/sheepskip/app/priv/WirelessDebuggingSettings.kt").readText()
+        assertTrue(settings.contains("done(enabled(context) == false || restoreOff(context))"))
+        val exec = File("src/main/java/com/sheepskip/app/priv/Privilege.kt").readText()
+            .substringAfter("fun exec(\n").substringBefore("// ---------------- Shizuku")
+        assertTrue(exec.contains("Channel.ADB -> PrivilegeService.localAdbServer()"))
+        assertTrue(exec.contains("BinderPrivilege.startCommand("))
+        assertFalse(exec.contains("AdbConnectionClient.exec("))
+    }
+
+    @Test
+    fun pairingReleasesWirelessOnlyWhenThePairingFlowOpenedIt() {
+        val pair = File("src/main/java/com/sheepskip/app/priv/AdbPairService.kt").readText()
+        val restore = pair.substringAfter("private fun restorePairingWireless()").substringBefore("private fun release()")
+        assertTrue(restore.contains("if (!restoreWireless) return true"))
+        assertTrue(restore.contains("WirelessDebuggingSettings.restoreOff(this)"))
+        assertTrue(pair.substringAfter("private fun release()").substringBefore("private fun finish(").contains("restorePairingWireless()"))
+        val page = File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText()
+        assertEquals(1, Regex("AdbPairService.start\\(context, restoreWireless = true\\)").findAll(page).count())
     }
 
     private fun decode(bytes: ByteArray) = AdbConnectionClient.decodeShell(ByteArrayInputStream(bytes))

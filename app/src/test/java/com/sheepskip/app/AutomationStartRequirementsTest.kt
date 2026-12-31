@@ -1,11 +1,47 @@
 package com.sheepskip.app
 
 import com.sheepskip.app.priv.AutomationStartRequirements
+import com.sheepskip.app.priv.registerAutomationClient
 import java.io.File
 import org.junit.Assert.*
 import org.junit.Test
 
 class AutomationStartRequirementsTest {
+    @Test fun registrationUsesActualSystemResultAndCanSucceedAfterRelease() {
+        var attempts = 0
+        val conflict = IllegalStateException("UiAutomationService android.os.BinderProxy@12already registered!")
+        val wrapped = java.lang.reflect.InvocationTargetException(conflict)
+        for (error in listOf(conflict, wrapped)) {
+            val reported = runCatching { registerAutomationClient { attempts++; throw error } }.exceptionOrNull()!!
+            assertSame(error, reported.cause)
+            assertTrue(reported.message.orEmpty().contains("一次只能连接一个服务"))
+            assertFalse(reported.message.orEmpty().contains("其他应用"))
+        }
+        assertEquals(2, attempts)
+        registerAutomationClient { attempts++ }
+        assertEquals(3, attempts)
+    }
+
+    @Test fun unrelatedRegistrationFailuresStayDistinctFromOccupancy() {
+        for (error in listOf(SecurityException("UiAutomationService already registered"),
+            IllegalStateException("Service already registered"), IllegalStateException("UiAutomationService not registered!"),
+            java.util.concurrent.TimeoutException("UiAutomation connection timed out"))) {
+            val actual = runCatching { registerAutomationClient { throw error } }.exceptionOrNull()
+            assertSame(error, actual)
+        }
+    }
+
+    @Test fun ordinaryServiceDumpsCannotVetoAutomationOrGrantClientOwnership() {
+        val dir = File("src/main/java/com/sheepskip/app/priv")
+        val bridge = dir.resolve("AutomationConnection.kt").readText()
+        assertFalse(bridge.contains("binder.dump("))
+        assertFalse(dir.resolve("AutomationRuntime.kt").readText().contains("AutomationConnection.isOccupied()"))
+        val register = bridge.indexOf("registerAutomationClient { invoke { register.invoke(")
+        assertTrue(register in 0 until bridge.indexOf("client = target"))
+        assertTrue(register < bridge.indexOf("registered = true"))
+        assertTrue(bridge.contains("val old = client ?: return"))
+    }
+
     @Test fun permissionChecksRespectActualApiBoundaries() {
         assertNotNull(AutomationStartRequirements.permissionError(25, true))
         assertNotNull(AutomationStartRequirements.permissionError(37, false))
@@ -23,7 +59,8 @@ class AutomationStartRequirementsTest {
         val commit = start.indexOf("writeIntent(context, true, true)")
         assertTrue(commit > 0)
         for (check in listOf("checkStartPermissions(context)", "android.permission.RETRIEVE_WINDOW_CONTENT",
-            "android.permission.INJECT_EVENTS", "KeepAliveService.awaitReady(context, retryFailed = explicit)", "candidate.prepare()"))
+            "android.permission.INJECT_EVENTS", "candidate.connection.connect(candidate::event)",
+            "KeepAliveService.awaitReady(context, retryFailed = explicit)", "candidate.prepare()"))
             assertTrue(check, start.indexOf(check) in 0 until commit)
         assertTrue(commit < start.indexOf("suspendForAutomation()"))
         assertTrue(start.indexOf("candidate.begin()") < start.indexOf("A11yRestore.recordExplicitEnable(context, true)"))

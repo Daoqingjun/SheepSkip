@@ -798,11 +798,27 @@ private fun MainScreenContent(
         val mainPage = addRulePkg == null && !showLearning && detailApp == null && !showCustom && !showSources && !showSplashLabels && !showReleaseNotes && !showAiAssistant &&
             !showCompanionScope && !showScopedService && !showDiagnostics && !showHomeFaq &&
             statementKind == null && !settingsNestedPage
+        androidx.compose.runtime.SideEffect {
+            com.sheepskip.app.data.LastCrash.destination = when {
+                addRulePkg != null -> "add_rule"
+                detailApp != null -> "app_detail"
+                snapshotAt != null -> "snapshot"
+                showLearning -> "learning"
+                showCustom -> "custom_rules"
+                showSources -> "sources"
+                showSplashLabels -> "splash_labels"
+                !mainPage -> "subpage"
+                else -> tabs[tab].label
+            }
+        }
         if (mainPage) {
             FloatingNavBar(
                 tabs = tabs,
                 current = tab,
-                onSelect = { tab = it },
+                onSelect = {
+                    com.sheepskip.app.data.LastCrash.destination = "opening_${tabs[it].label}"
+                    tab = it
+                },
                 /*
                  * 用 contentHaze（内容层）而不是背景层（2026-11-22 用户反馈「顶部和悬浮岛
                  * 不是同一种材质、有割裂」）。两处现在糊的都是同一层内容 → 质感一致，

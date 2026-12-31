@@ -102,7 +102,7 @@ class EngineSchedulingIntegrationTest {
         val ingress = service.substringAfter("override fun onAccessibilityEvent(")
             .substringBefore("private fun handleEventSource(")
         assertTrue(ingress.contains("RunLog.sampleEvent("))
-        assertTrue(ingress.contains("e.enqueueNativeEvent(event)"))
+        assertTrue(ingress.contains("e.enqueueNativeEvent(event, callbackId)"))
     }
 
     @Test fun unifiedSplashHasNoParallelShallowNetdiskOrTextRuntimeHandoff() {
@@ -499,7 +499,9 @@ class EngineSchedulingIntegrationTest {
             .substringBefore("val groupsByType =")
         assertTrue(groups.contains("repo.gkdByApp[pkg].orEmpty()"))
         assertTrue(groups.contains("repo.auxByApp[pkg].orEmpty()"))
-        assertTrue(groups.contains(".groupBy { it.nativeSourceKey to it.groupName }"))
+        assertTrue(groups.contains(".groupBy { it.nativeSourceKey to it.switchGroup }"))
+        assertTrue(groups.contains("settings.isRuleEnabled(pkg, it, repo)"))
+        assertTrue(groups.contains("settings.isRuleEnabled(pkg, rule, repo)"))
         assertTrue(groups.contains("settings.setAuxGroupEnabled(pkg, source, name, on)"))
         assertFalse(groups.contains("globalSplashRules"))
         val category = detail.substringAfter("if (usable) {").substringBefore("AnimatedVisibility(visible = tExpanded)")
@@ -511,7 +513,11 @@ class EngineSchedulingIntegrationTest {
         assertTrue(hits.contains("hitStatsByGroup(pkg, allHits, repo.gkdByApp[pkg].orEmpty())"))
         assertFalse(hits.contains("globalSplashRules"))
         assertTrue(detail.contains("repo.typesFor("))
-        assertTrue(detail.contains("val totalCount = maxOf(types[t.key] ?: 0, tGroups.sumOf { it.third.size } + tCustom.size)"))
+        assertTrue(detail.contains("val count = tGroups.size + tCustom.size"))
+        assertTrue(detail.contains("val enabledCount = tGroups.count { isGroupOn(it.third) } + tCustom.count { isCustomOn(it) }"))
+        assertTrue(detail.contains("val groupOn = isGroupOn(rs)"))
+        assertTrue(detail.contains("val ruleOn = isCustomOn(rule)"))
+        assertTrue(detail.contains("val hasContent = expandable || (types[t.key] ?: 0) > 0"))
     }
 
     @Test fun fixedPackageExclusionsDoNotBlockDedicatedRulesOrTheirControls() {

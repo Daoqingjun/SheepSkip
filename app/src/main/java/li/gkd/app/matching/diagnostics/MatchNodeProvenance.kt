@@ -125,6 +125,16 @@ data class MatchWindowEvent(
     val eventId: Long? = null,
     val text: List<String> = emptyList(),
     val contentDescription: String? = null,
+    val callbackUptimeMillis: Long? = null,
+)
+
+@Serializable
+data class MatchServiceConfig(
+    val eventTypes: Int,
+    val flags: Int,
+    val notificationTimeoutMillis: Long,
+    val feedbackType: Int,
+    val packageCount: Int?,
 )
 
 @Serializable
@@ -170,6 +180,7 @@ fun MatchTrace.isKeyTrace(): Boolean =
 /** Failures and foreground/service evidence survive successful query and node traffic. */
 fun MatchTrace.isBoundaryTrace(): Boolean =
     serviceConnection != null ||
+        serviceConfig != null ||
         pageObservation != null ||
         taskObservation != null ||
         rejectedWindow != null ||
@@ -201,7 +212,9 @@ private val successfulOperationOutcomes =
     setOf("returned", "null", "false", "matched", "not_matched", "success")
 
 private val keyOperationNames =
-    setOf("Query", "Action", "RootWait", "SourceWait", "NodeRead:Root", "NodeRead:Source")
+    setOf("Query", "Action", "RootWait", "SourceWait", "NodeRead:Root", "NodeRead:Source",
+        "AutomationActions.tap", "PrivilegedTouch.tap", "AccessibilityService.dispatchGesture",
+        "GestureCallbackWait", "AccessibilityNodeInfo.performAction:CLICK", "AccessibilityNodeInfo.performAction:LONG_CLICK")
 private val keyEntrySources = setOf("root_read", "source_read")
 
 fun MatchTrace.isQueryFault(): Boolean =

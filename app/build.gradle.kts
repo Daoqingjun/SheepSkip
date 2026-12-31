@@ -51,12 +51,12 @@ android {
          * 就是版本号分不清导致的。
          */
         // 末位号跨月、跨中版本连续递增，仅升级大版本时从 1 开始。
-        versionCode = 2026122705
-        versionName = "2.6.204"
+        versionCode = 2027010103
+        versionName = "2.6.219"
         // 用户确认的待发布原文可先内置，不改写仍在线上的版本清单。
         buildConfigField("String", "BUNDLED_RELEASE_NOTES", groovy.json.JsonOutput.toJson(
             rootProject.file("update/sheepskip-next-notes.txt").readText().trim()))
-        // 仅填写平台给本包名/签名审批的值；缺失时停止厂商岛派发，不伪装业务。
+        // 小米 APP_ID 为可选平台配置，不阻断 XA 式本地通知；vivo 仍仅用本包获批场景。
         val xiaomiFocusAppId = providers.gradleProperty("SHEEPSKIP_XIAOMI_FOCUS_APP_ID").orElse("").get().trim()
         val vivoAtomicScene = providers.gradleProperty("SHEEPSKIP_VIVO_ATOMIC_SCENE").orElse("").get().trim()
         buildConfigField("String", "XIAOMI_FOCUS_APP_ID", groovy.json.JsonOutput.toJson(xiaomiFocusAppId))

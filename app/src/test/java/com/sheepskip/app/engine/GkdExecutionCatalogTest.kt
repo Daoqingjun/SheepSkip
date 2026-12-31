@@ -196,12 +196,25 @@ class GkdExecutionCatalogTest {
     @Test fun contentGateRunsBeforeEventOwnershipAndNodeReads() {
         val host = File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
         val ingress = host.substringAfter("fun event(event: AccessibilityEvent").substringBefore("private val operationSlot")
-        assertTrue(ingress.indexOf("acceptsContentEvent(") in 0 until ingress.indexOf("event.toA11yEvent("))
+        assertTrue(ingress.indexOf("acceptsContentEvent(") in 0 until ingress.indexOf("val owned = A11yEvent("))
+        assertTrue(ingress.indexOf("val owned = A11yEvent(") in 0 until ingress.indexOf("current.defer(owned)"))
         val consume = host.substringAfter("private suspend fun consumeEvent(").substringBefore("private suspend fun <T> readNode(")
         assertTrue(consume.indexOf("contentAdmission(") in 0 until consume.indexOf("requestRoot(byEvent = true"))
         assertTrue(consume.indexOf("!available") in 0 until consume.indexOf("event.takeSource()"))
         assertTrue("the consumer must honor current snapshot corrections", consume.contains(
             "admission == GkdContentAdmission.MATCH else demand == true"))
+    }
+
+    @Test fun sourceDispatchUsesThePageConfirmedByUpdate() {
+        val source = File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
+            .substringAfter("private suspend fun consumeEvent(").substringBefore("private suspend fun <T> readNode(")
+        val accepted = source.substringAfter("val value = update()").substringBefore("confirmedWindow(")
+        assertTrue(accepted.contains("PageNode(input.page, node, event.diagnosticEventId,"))
+        assertTrue(accepted.contains("MatchEventKind.Content") && accepted.contains("event.sourceTimeMillis else 0L"))
+        assertTrue(accepted.contains("context.priorityInterrupt.sourceArrived()"))
+        val dispatch = source.substringAfter("confirmedWindow(").substringBefore("request(byEvent = true")
+        assertFalse(dispatch.contains("input.page !== start.first"))
+        assertTrue(dispatch.contains("input.page !== queryPage") && dispatch.contains("epoch !== sourceEpoch"))
     }
 
     @Test fun emptyContentShortcutMustNotHideAConfigurationChange() {
@@ -378,6 +391,34 @@ class GkdExecutionCatalogTest {
         assertTrue(graph.summary("app.off").globalRules.isEmpty())
         assertEquals(listOf("[text=\"skip\"]"), loaded.subscription.globalGroups.single().rules.single().anyMatches)
         assertNotNull(graph.identities[rule])
+    }
+
+    @Test fun customLabelsCannotBypassNativePageAppTimeOrActionLimits() {
+        val loaded = GkdNativeLoader.load("""{id:667,name:'test',version:1,globalGroups:[
+            {key:0,name:'开屏广告-全局',matchTime:10000,actionMaximum:1,resetMatch:'app',
+             apps:[{id:'app.test',activityIds:['.Splash'],excludeActivityIds:['.SplashPay']},
+                   {id:'app.excluded',enable:false}],
+             rules:[{key:0,anyMatches:['[text="跳过"]']}]}]}""")
+        var now = 1000L
+        val runtime = RuleRuntime(now = { now })
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.global, runtime,
+            { null }, { pkg, _ -> pkg != "app.off" }, customSplashLabels = setOf("关闭"))
+        val rule = graph.definitions.globalRules.single()
+        assertTrue(rule.matchActivity("app.test", "app.test.Splash"))
+        assertFalse(rule.matchActivity("app.test", "app.test.Home"))
+        assertFalse(rule.matchActivity("app.test", "app.test.SplashPay"))
+        assertFalse(rule.matchActivity("app.excluded"))
+        assertTrue(graph.summary("app.off").globalRules.isEmpty())
+        rule.resetState(now)
+        assertEquals(RuleStatus.Ready, rule.status)
+        now += 10001L
+        assertEquals(RuleStatus.MatchTimeout, rule.status)
+        rule.resetState(now)
+        rule.trigger()
+        assertEquals(RuleStatus.ActionLimitReached, rule.status)
+        rule.onActivityTransition(now + 1000L, previouslyMatched = true)
+        assertEquals(RuleStatus.ActionLimitReached, rule.status)
+        assertEquals(listOf("[text=\"跳过\"]"), loaded.subscription.globalGroups.single().rules.single().anyMatches)
     }
 
     @Test fun crossSourceSameNameGroupsBothSurviveInExecutionCatalog() {

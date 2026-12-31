@@ -51,6 +51,26 @@ internal object PrivilegedTouch {
         notifyInputChanged()
     }
 
+    /** Explicit Shizuku start shares the input bootstrap lock, even before accessibility is enabled. */
+    internal suspend fun prepareShizukuServer(context: Context, uid: Int, authorized: () -> Boolean): PrivilegeServerInfo? {
+        if (Build.VERSION.SDK_INT < 26 || (uid != 0 && uid != 2000)) return null
+        return startLock.withLock {
+            if (!authorized()) return@withLock null
+            AutomationConnection.enableHiddenApiAccess()
+            runCatching { BinderPrivilege.connectReadyServer() }
+            val existing = BinderPrivilege.serverState.value?.takeIf { it.lifecycleBinder.isBinderAlive }
+            val server = existing ?: run {
+                if (!authorized()) return@withLock null
+                Privilege.exec(context, Privilege.Channel.SHIZUKU, BinderPrivilege.nativeStarterCommand, 15_000L)
+                runCatching { BinderPrivilege.connectReadyServer() }
+                withTimeoutOrNull(5_000L) {
+                    BinderPrivilege.serverState.first { it?.lifecycleBinder?.isBinderAlive == true }
+                }
+            }
+            server?.takeIf { it.uid == uid && it.lifecycleBinder.isBinderAlive && authorized() }
+        }
+    }
+
     /** Lifecycle/channel event only. No input, permission popup, polling or root discovery. */
     fun prepare(context: Context, channel: Privilege.Channel, expectedTicket: Long? = null) {
         if (Build.VERSION.SDK_INT < 26 || channel == Privilege.Channel.NONE) return
@@ -89,6 +109,26 @@ internal object PrivilegedTouch {
                     if (enabled && ticket == generation) refresh(BinderPrivilege.getServerInfo())
                 }.onFailure { RunLog.w("PRIV_TOUCH start failed: ${it.javaClass.simpleName}") }
             }
+        }
+    }
+
+    /** Rebuild the input client even if the same server survived the home switch. */
+    internal fun recheckFromHome(context: Context, ticket: Long, owner: android.os.IBinder, done: (Boolean) -> Unit) {
+        initialize(context)
+        scope.launch {
+            val ok = runCatching {
+                startLock.withLock {
+                    synchronized(this@PrivilegedTouch) {
+                        val server = BinderPrivilege.serverState.value
+                        if (!PrivilegeService.isCurrent(ticket) || server == null || server.lifecycleBinder !== owner ||
+                            !owner.isBinderAlive) return@synchronized false
+                        enabled = true
+                        refresh(server)
+                        available && ready?.server?.lifecycleBinder === owner
+                    }
+                }
+            }.getOrDefault(false)
+            withContext(Dispatchers.Main) { done(ok) }
         }
     }
 

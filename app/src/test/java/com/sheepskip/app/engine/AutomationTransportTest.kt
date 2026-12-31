@@ -108,6 +108,69 @@ class AutomationTransportTest {
         assertFalse(receiver.contains("addAction(\"com.sheepskip.app."))
     }
 
+    @Test fun serverLossPreservesIntentAndRechecksTheChannelAfterClosing() {
+        val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        val loss = runtime.substringAfter("BinderPrivilege.serverState.collect { info ->")
+            .substringBefore("if (info != null")
+        assertFalse("Unexpected disconnect must not clear the user's ON intent", loss.contains("writeIntent("))
+        assertFalse(loss.contains("recordExplicitDisable"))
+        assertTrue(loss.contains("stop("))
+        assertTrue(loss.contains("keepSelected = true"))
+        assertTrue("A replacement arriving during close must be checked again",
+            loss.indexOf("checkEvent(context, \"channel_connected\")") > loss.indexOf("KeepAliveService.sync(context, false)"))
+    }
+
+    @Test fun automaticReconnectWaitsForALiveChannelBeforeSpendingTheBudget() {
+        val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        val start = runtime.substringAfter("fun start(").substringBefore("fun stop(")
+        val gate = start.indexOf("if (!explicit && !recoveryChannelAvailable())")
+        assertTrue("No channel must wait rather than fail and latch recovery", gate >= 0)
+        assertTrue(gate < start.indexOf("A11yRestore.acquireAutomaticRecovery"))
+        val waiting = start.substring(gate).substringBefore("A11yRestore.acquireAutomaticRecovery")
+        assertFalse(waiting.contains("writeIntent("))
+        assertFalse(waiting.contains("recoveryExhausted = true"))
+        val availability = runtime.substringAfter("private fun recoveryChannelAvailable()").substringBefore("fun initialize(")
+        assertTrue(availability.contains("lifecycleBinder?.isBinderAlive == true"))
+        assertFalse(availability.contains("AdbConnectionClient.isConnected()"))
+        assertTrue(availability.contains("Privilege.shizukuReady()"))
+        assertFalse(availability.contains("Privilege.exec("))
+        assertFalse(availability.contains("startAdb("))
+        assertTrue(start.contains("!desired(context) || A11yRestore.isExplicitOff(context)"))
+    }
+
+    @Test fun supersededCloseCannotPublishOrRunItsRecoveryCallback() {
+        val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        val stop = runtime.substringAfter("fun stop(").substringBefore("fun disableByUser(")
+        val drained = stop.substringAfter("current?.host?.awaitClosed()")
+        assertTrue(drained.indexOf("if (generation.get() != ticket) return@withLock") >= 0)
+        assertTrue(drained.indexOf("if (generation.get() != ticket) return@withLock") <
+            drained.indexOf("if (!keepSelected)"))
+        assertTrue(stop.contains("main.post { if (generation.get() == ticket && session == null && !status.value.busy) done() }"))
+    }
+
+    @Test fun wakeAndChannelReadinessCanRecoverWithoutOverridingUserOff() {
+        val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        val check = runtime.substringAfter("fun checkEvent(").substringBefore("fun reloadCurrentRules(")
+        for (reason in listOf("screen_on", "user_present", "user_unlocked", "root_server_connected"))
+            assertTrue("Missing recovery event: $reason", check.contains("reason == \"$reason\""))
+        assertTrue(check.indexOf("A11yRestore.isExplicitOff(context)") < check.indexOf("start(context, explicit = false)"))
+        assertTrue(check.indexOf("ScopedServiceController.blocks(context)") < check.indexOf("start(context, explicit = false)"))
+        assertTrue(check.contains("!recoveryExhausted"))
+        assertTrue(runtime.contains("if (explicit) A11yRestore.recordExplicitEnable(context, true)"))
+    }
+
+    @Test fun channelLostDuringAutomaticConnectWaitsWithoutLatchingFailure() {
+        val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+        val failure = runtime.substringAfter("} catch (error: Exception) {").substringBefore("fun stop(")
+        val waiting = failure.substringAfter("else if (!explicit && !recoveryChannelAvailable()) {")
+            .substringBefore("} else")
+        assertTrue(waiting.contains("waiting_channel"))
+        assertFalse(waiting.contains("recoveryExhausted = true"))
+        assertFalse(waiting.contains("writeIntent("))
+        assertTrue(failure.indexOf("KeepAliveService.causedStartFailure(error)") <
+            failure.indexOf("else if (!explicit && !recoveryChannelAvailable())"))
+    }
+
     @Test fun connectionTimeoutDuringAutomaticRecoveryNeverBecomesUserDisable() {
         val runtime = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText().replace("\r\n", "\n")
         val failure = runtime.substringAfter("} catch (error: Exception) {").substringBefore("fun stop(")

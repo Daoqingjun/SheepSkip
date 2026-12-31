@@ -22,38 +22,31 @@ fun <N : Any> matchRuleSelectorsExplained(
     query: (N, Selector) -> N?,
     observer: RuleSelectorDiagnostics<N>,
     rootExclusions: Boolean = false,
-    exclusionQuery: (N, Selector) -> N? = query,
     batchTextExclusions: Boolean = false,
     selectorOverride: li.gkd.app.matching.query.RuleSelectorOverride? = null,
-    exclusionCandidateQuery: ((N, Selector) -> N?)? = null,
+    excludeMatches: List<Selector> = li.gkd.app.matching.query.textExclusionQueries(
+        selectorOverride?.excludeMatches ?: rule.excludeMatches, batchTextExclusions && !rule.matchOptions.fastQuery),
+    excludeAllMatches: List<Selector> = li.gkd.app.matching.query.textExclusionQueries(rule.excludeAllMatches, batchTextExclusions && !rule.matchOptions.fastQuery),
 ): N? =
     matchRuleSelectorsUsing(
         rule.matchRoot,
         rule.anyMatches,
         selectorOverride?.matches ?: rule.matches,
-        li.gkd.app.matching.query.textExclusionQueries(rule.excludeMatches, batchTextExclusions && !rootExclusions && !rule.matchOptions.fastQuery),
-        li.gkd.app.matching.query.textExclusionQueries(rule.excludeAllMatches, batchTextExclusions && !rootExclusions && !rule.matchOptions.fastQuery),
+        excludeMatches,
+        excludeAllMatches,
         node,
         root,
         { target, selector, group, index ->
             observer.begin(selector, "$group[$index]")
             var completed = false
             try {
-                val result =
-                    if (group == "excludeMatchesCandidates" || group == "excludeAllMatchesCandidates")
-                        exclusionCandidateQuery?.invoke(target, selector)
-                    else if ((rootExclusions || (batchTextExclusions && !rule.matchOptions.fastQuery)) &&
-                        (group == "excludeMatches" || group == "excludeAllMatches"))
-                        exclusionQuery(target, selector)
-                    else query(target, selector)
-                result.also { completed = true }
+                query(target, selector).also { completed = true }
             } finally {
                 if (!completed) observer.interrupted()
             }
         },
         observer::outcome,
         if (rootExclusions) root else null,
-        precheckExclusions = rootExclusions && !rule.matchOptions.fastQuery && exclusionCandidateQuery != null,
     )
 
 @Serializable

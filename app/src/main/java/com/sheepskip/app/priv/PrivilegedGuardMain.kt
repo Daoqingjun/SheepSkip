@@ -11,28 +11,73 @@ import java.io.PrintWriter
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+// Only forward a stage and exception type. Raw process output can contain private paths.
+internal fun guardFailure(stage: String, error: Throwable): String {
+    val cause = error.cause ?: error
+    val errno = Regex("\\b(EADDRINUSE|EACCES|EPERM|ECONNREFUSED|ENOENT|ETIMEDOUT)\\b")
+        .find(cause.message.orEmpty())?.value
+    return "$stage:${cause.javaClass.simpleName}" + (errno?.let { ":$it" } ?: "")
+}
+
+internal fun guardLaunchDetail(output: String, error: String?): String {
+    val marker = Regex("GUARD (?:ready|[a-z_]{1,24}:[A-Za-z0-9_]{1,60}(?::E[A-Z]{1,20})?)")
+    return output.lineSequence().firstOrNull { marker.matches(it) }?.removePrefix("GUARD ")
+        ?: when (error) {
+            "root_server_unavailable", "root_setup_cancelled" -> error
+            null -> "no_reply"
+            else -> "command_error"
+        }
+}
+
 /** app_process entry, only entered under an externally authorized shell/root identity. */
 object PrivilegedGuardMain {
+    private fun fail(detail: String): Nothing {
+        println("GUARD $detail")
+        System.out.flush()
+        kotlin.system.exitProcess(1)
+    }
+
+    private inline fun <T> initializing(stage: String, action: () -> T): T = try {
+        action()
+    } catch (e: Exception) {
+        fail(guardFailure(stage, e))
+    }
+
     @JvmStatic fun main(args: Array<String>) {
         if (args.size < 2 || args[0] != "com.sheepskip.app") return
         val uid = args[1].toIntOrNull() ?: return
-        if (android.os.Process.myUid() !in listOf(0, 2000)) return
+        if (android.os.Process.myUid() !in listOf(0, 2000)) fail("identity:Rejected")
         if (args.getOrNull(2) == "bootstrap") {
-            val cp = System.getenv("CLASSPATH") ?: return
-            val child = ProcessBuilder("/system/bin/app_process", "/system/bin",
-                PrivilegedGuardMain::class.java.name, args[0], args[1])
-                .apply { environment()["CLASSPATH"] = cp; redirectError(java.io.File("/dev/null")) }.start()
+            val cp = System.getenv("CLASSPATH") ?: fail("bootstrap:MissingClasspath")
+            val child = initializing("spawn") {
+                ProcessBuilder("/system/bin/app_process", "/system/bin",
+                    PrivilegedGuardMain::class.java.name, args[0], args[1])
+                    .apply { environment()["CLASSPATH"] = cp; redirectErrorStream(true) }.start()
+            }
+            // Ignore runtime warnings before READY. Never relay raw stderr to the app.
             val reader = BufferedReader(InputStreamReader(child.inputStream))
-            // Client command timeout bounds bootstrap; child has no periodic output.
-            if (reader.readLine() == "READY") kotlin.system.exitProcess(0)
-            kotlin.system.exitProcess(1)
+            initializing("bootstrap") {
+                while (true) {
+                    val line = reader.readLine() ?: fail("bootstrap:ChildEOF")
+                    if (line == "READY") {
+                        println("GUARD ready")
+                        System.out.flush()
+                        kotlin.system.exitProcess(0)
+                    }
+                    if (line.startsWith("GUARD ")) fail(guardLaunchDetail(line, null))
+                }
+            }
         }
-        val server = runCatching { LocalServerSocket("sheepskip.guard.$uid") }.getOrNull() ?: return
-        @Suppress("DEPRECATION")
-        Looper.prepareMainLooper()
-        val threadClass = Class.forName("android.app.ActivityThread")
-        val thread = threadClass.getMethod("systemMain").invoke(null)
-        val context = threadClass.getMethod("getSystemContext").invoke(thread) as Context
+        val user = uid / 100000
+        if (user != 0) fail("profile:UnsupportedUser")
+        val server = initializing("listen") { LocalServerSocket("sheepskip.guard.$uid") }
+        val context = initializing("context") {
+            @Suppress("DEPRECATION")
+            Looper.prepareMainLooper()
+            val threadClass = Class.forName("android.app.ActivityThread")
+            val thread = threadClass.getMethod("systemMain").invoke(null)
+            threadClass.getMethod("getSystemContext").invoke(thread) as Context
+        }
         val handler = Handler(Looper.myLooper()!!)
         val desired = AtomicBoolean(false)
         val ownerConnected = AtomicBoolean(false)
@@ -44,7 +89,6 @@ object PrivilegedGuardMain {
             while (restartTimes.isNotEmpty() && now - restartTimes.first > 60_000L) restartTimes.removeFirst()
             if (restartTimes.size >= 3) false else { restartTimes.addLast(now); true }
         }
-        val user = uid / 100000
         fun repair() {
             // While the owner lives it arbitrates user intent and all writes.
             if (!desired.get() || ownerConnected.get()) return
@@ -65,13 +109,12 @@ object PrivilegedGuardMain {
                 }, 1_000L)
             }
         }
-        // SettingsProvider reads are per system context user. Non-owner profiles are rejected
-        // rather than accidentally repairing user 0 from another Android user.
-        if (user != 0) { server.close(); return }
-        context.contentResolver.registerContentObserver(Settings.Secure.getUriFor(
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), false, observer)
-        context.contentResolver.registerContentObserver(Settings.Secure.getUriFor(
-            Settings.Secure.ACCESSIBILITY_ENABLED), false, observer)
+        initializing("observer") {
+            context.contentResolver.registerContentObserver(Settings.Secure.getUriFor(
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), false, observer)
+            context.contentResolver.registerContentObserver(Settings.Secure.getUriFor(
+                Settings.Secure.ACCESSIBILITY_ENABLED), false, observer)
+        }
         var frameworkBinder: IBinder? = null
         var frameworkDeath: IBinder.DeathRecipient? = null
         var frameworkGeneration = 0L

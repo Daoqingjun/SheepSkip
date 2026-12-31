@@ -197,13 +197,21 @@ internal object GlobalSplashPolicy {
         hasLauncherEntry && group.matchSystemApp != false && group.matchAnyApp != false &&
             group.apps.orEmpty().none { it.id == pkg } && pkg !in excludedByAppGroup
 
-    /** 用户关键词按字面包含匹配，原生选择器转义；不把它当正则或 GKD 表达式执行。 */
+    /** 自定义词只扩展全局开屏的按钮文案，仍须有同窗口的广告证据。 */
     fun customLabelSelector(labels: Set<String>): String? {
         val normalized = labels.mapNotNull(::normalizeCustomLabel).distinct().sorted()
         if (normalized.isEmpty()) return null
         val pattern = "(?isu).*(?:" + normalized.joinToString("|") { Regex.escape(it) } + ").*"
         val literal = kotlinx.serialization.json.JsonPrimitive(pattern).toString()
-        return "[childCount=0][visibleToUser=true][text~=$literal || desc~=$literal]"
+        val target = "[childCount=0][visibleToUser=true][text~=$literal || desc~=$literal]"
+        fun exact(values: Set<String>) = kotlinx.serialization.json.JsonPrimitive(
+            "(?iu)^(?:" + values.sorted().joinToString("|") { Regex.escape(it) } + ")$").toString()
+        val badge = exact(adBadges)
+        val layer = exact(adLayerIds - "fl_ad_container")
+        // @ 始终保留按钮为动作目标；广告标识/容器只提供上下文，不成为点击目标。
+        return "($target[text*=\"广告\" || text*=\"廣告\" || desc*=\"广告\" || desc*=\"廣告\"]) || " +
+            "([visibleToUser=true][vid~=$layer] >n @$target) || " +
+            "([visibleToUser=true][text~=$badge || desc~=$badge] <<n [parent=null] >n @$target)"
     }
 
     enum class Evidence { TEXT, VIEW_ID, UNLABELED }

@@ -10,12 +10,14 @@ class UpdateCheckerTest {
     @get:Rule val temp = TemporaryFolder()
     private val pkg = "com.sheepskip.app"
 
-    @Test fun officialReleaseUsesTwoMirrorsThenOriginalAndGithubDirect() {
+    private val share = "https://tsing.lanzoup.com/b00oebuqna?pwd=3an2#3an2"
+
+    @Test fun officialReleaseUsesLanzouBeforeGithubAndRetainsOriginalFallback() {
         val version = "2.5.261212.108"
         val original = "https://www.daoqing.fun:2053/upload/sheepskip-$version.apk"
         val github = "https://github.com/Daoqingjun/SheepSkip/releases/download/v$version/SheepSkip-$version.apk"
         val result = UpdateChecker.Result(true, true, "", version, 1, original)
-        assertEquals(listOf("https://gh-proxy.com/$github", "https://ghfast.top/$github", original, github),
+        assertEquals(listOf(share, "https://gh-proxy.com/$github", "https://ghfast.top/$github", github, original),
             UpdateChecker.downloadSources(result).map { it.url })
         assertEquals(listOf("https://custom.example/app.apk"), UpdateChecker.downloadSources(
             result.copy(url = "https://custom.example/app.apk")).map { it.url })
@@ -26,8 +28,16 @@ class UpdateCheckerTest {
         val result = UpdateChecker.Result(true,true,"",version,1,
             "https://www.daoqing.fun:2053/upload/sheepskip-$version.apk")
         val github = "https://github.com/Daoqingjun/SheepSkip/releases/download/v$version/SheepSkip-$version.apk"
-        assertEquals(listOf("https://gh-proxy.com/$github","https://ghfast.top/$github",result.url,github),
-            UpdateChecker.downloadSources(result).map { it.url })
+        val sources = UpdateChecker.downloadSources(result.copy(githubUrl = github))
+        assertEquals(listOf(share,"https://gh-proxy.com/$github","https://ghfast.top/$github",github,result.url),
+            sources.map { it.url })
+        assertEquals("蓝奏云（免 App 下载）", sources.first().label)
+        val routes = UpdateRouteMemory()
+        routes.succeeded("apk", "wifi", github)
+        assertEquals(listOf(share,github), routes.ordered("apk", "wifi", sources).take(2).map { it.url })
+        routes.succeeded("apk", "wifi", result.url)
+        assertEquals(sources, routes.ordered("apk", "wifi", sources))
+        assertEquals(share, UpdateChecker.downloadSources(result.copy(url = github)).first().url)
         val manifest = UpdateChecker.manifestSources(UpdateChecker.DEFAULT_UPDATE_URL)
         assertEquals(4,manifest.size)
         assertEquals(manifest.size,manifest.map { it.url }.distinct().size)
@@ -43,6 +53,16 @@ class UpdateCheckerTest {
         assertTrue(fallback.ok)
         assertEquals(manifest.take(2).map { it.url },attempted)
         assertFalse(UpdateChecker.firstSuccessful(manifest) { UpdateChecker.Result(false,false,"失败") }.ok)
+    }
+
+    @Test fun lanzouOnlySelectsTheRequestedReleaseAndHttpsCdn() {
+        assertTrue(LanzouUpdate.script("2.6.204").contains("羊跳跳-2.6.204-正式版.apk"))
+        assertThrows(IllegalArgumentException::class.java) { LanzouUpdate.script("2.6.204' + alert(1)") }
+        assertTrue(LanzouUpdate.isApkLink("https://m512.lanosso.com:446/file.apk?x=1"))
+        for (url in listOf(share, "http://m512.lanosso.com/file", "https://m512.lanosso.com.example/file",
+            "https://example.org@x.lanosso.com/file", "https://x.lanosso.com:22/file", "file:///tmp/foo")) {
+            assertFalse(url, LanzouUpdate.isApkLink(url))
+        }
     }
 
     @Test fun successfulRouteIsOnlyRememberedBrieflyForTheSameNetworkAndPurpose() {

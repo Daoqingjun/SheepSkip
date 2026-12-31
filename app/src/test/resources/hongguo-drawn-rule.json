@@ -1,0 +1,30 @@
+{
+  "id": -2026120401,
+  "name": "历史自绘页面选择器回放测试",
+  "version": 1,
+  "apps": [{
+    "id": "com.phoenix.read",
+    "groups": [{
+      "key": 2026122701,
+      "name": "功能类-自绘短剧广告上滑（实验）",
+      "enable": false,
+      "activityIds": ["com.dragon.read.component.shortvideo.impl.ShortSeriesActivity"],
+      "rules": [{
+        "key": 1,
+        "name": "brand_hongguo_drawn_ad_swipe",
+        "matches": ["@[vid=\"i7c\"][visibleToUser=true] > FrameLayout[childCount=1] > FrameLayout[childCount=1] > [vid=\"ayj\"][visibleToUser=true] > FrameLayout[childCount=2][getChild(1).name=\"android.view.ViewGroup\"][getChild(1).childCount=0][getChild(1).text=null][getChild(1).desc=null][getChild(1).visibleToUser=true] > ViewGroup[childCount=2][getChild(1).name=\"android.widget.ImageView\"][getChild(1).childCount=0][getChild(1).text=null][getChild(1).desc=null][getChild(1).visibleToUser=true] > ViewGroup[childCount=4] > FrameLayout[visibleToUser=true] > FrameLayout[childCount=1] > TextureView[visibleToUser=true]"],
+        "fastQuery": true,
+        "action": "swipe",
+        "actionMaximum": 1,
+        "actionCd": 1000,
+        "resetMatch": "activity",
+        "swipeArg": {
+          "start": {"x": "screenWidth/2", "y": "screenHeight * 0.7"},
+          "end": {"x": "screenWidth/2", "y": "screenHeight * 0.3"},
+          "duration": 200
+        },
+        "_sheepskip": {"id": "brand_hongguo_drawn_ad_swipe", "source": "GKD", "category": "INAPP", "type": "feature"}
+      }]
+    }]
+  }]
+}

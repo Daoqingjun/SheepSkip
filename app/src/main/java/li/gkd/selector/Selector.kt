@@ -17,6 +17,7 @@ public class Selector
 internal constructor(
     private val expression: SelectorExpression,
     private val sourceMap: SelectorSourceMap?,
+    private val androidCandidates: List<FastQuery>? = null,
 ) {
     private val program = SelectorProgram.compile(expression, sourceMap)
 
@@ -51,49 +52,48 @@ internal constructor(
     }
 
     internal val fastQueries: List<FastQuery>
-        get() = program.fastQueryList
+        get() = androidCandidates ?: program.fastQueryList
 
-    /** Narrow, node-local candidates for positive-only exclusion checks, never absence proofs. */
-    @PublishedApi
-    internal val existenceTextQueries: List<FastQuery.Text>? by lazy {
+    /** Android's text lookup includes standard content descriptions. Keep the exact predicate
+     * on a separate instance so cached selectors and non-Android adapters remain unchanged. */
+    internal fun withAndroidTextCandidate(value: String): Selector {
+        require(value.isNotBlank())
+        return Selector(expression, sourceMap, listOf(FastQuery.Text(value, CompareOperator.Include)))
+    }
+
+    /** Only node-local, literal text vetoes may share a traversal. */
+    internal fun isLocalTextExclusion(): Boolean {
         val pending = ArrayDeque<SelectorExpression>()
         pending.addLast(expression)
-        val result = linkedSetOf<FastQuery.Text>()
         while (pending.isNotEmpty()) {
             when (val branch = pending.removeLast()) {
                 is LogicalSelectorExpression -> {
-                    if (branch.operator != LogicalOperator.Or) return@lazy null
-                    // Preserve left-to-right term order; every branch must be node-local.
+                    if (branch.operator != LogicalOperator.Or) return false
                     pending.addLast(branch.right)
                     pending.addLast(branch.left)
                 }
                 is UnitSelectorExpression -> {
-                    if (branch.relations.isNotEmpty() || branch.propertySelectors.size != 1) return@lazy null
-                    var queries: List<FastQuery.Text>? = null
+                    if (branch.relations.isNotEmpty() || branch.propertySelectors.size != 1) return false
+                    var hasText = false
                     for (filter in branch.propertySelectors.single().filters) {
-                        if (
-                            filter is ComparisonExpression && filter.operator == CompareOperator.Equal &&
-                                (filter.left as? ValueExpression.Identifier)?.name == "visibleToUser" &&
-                                (filter.right as? ValueExpression.BooleanLiteral)?.value == true
-                        ) continue
-                        if (queries != null) return@lazy null
-                        val comparisons = filter.collectOrFastQueryExpressions() ?: return@lazy null
-                        queries = comparisons.map { comparison ->
-                            if (
-                                comparison.operator != CompareOperator.Equal ||
-                                    (comparison.left as? ValueExpression.Identifier)?.name != "text"
-                            ) return@lazy null
-                            val value = (comparison.right as? ValueExpression.StringLiteral)?.value
-                                ?.takeIf { it.isNotEmpty() } ?: return@lazy null
-                            FastQuery.Text(value, CompareOperator.Equal)
+                        if (filter is ComparisonExpression && filter.operator == CompareOperator.Equal &&
+                            (filter.left as? ValueExpression.Identifier)?.name == "visibleToUser" &&
+                            (filter.right as? ValueExpression.BooleanLiteral)?.value == true) continue
+                        if (hasText) return false
+                        val terms = filter.collectOrFastQueryExpressions() ?: return false
+                        hasText = terms.isNotEmpty() && terms.all {
+                            it.operator == CompareOperator.Equal &&
+                                (it.left as? ValueExpression.Identifier)?.name == "text" &&
+                                !(it.right as? ValueExpression.StringLiteral)?.value.isNullOrEmpty()
                         }
+                        if (!hasText) return false
                     }
-                    result.addAll(queries ?: return@lazy null)
+                    if (!hasText) return false
                 }
-                else -> return@lazy null
+                else -> return false
             }
         }
-        result.toList().takeIf { it.isNotEmpty() }
+        return true
     }
 
     /** Candidate filters extracted by the engine; an empty list means none are available. */

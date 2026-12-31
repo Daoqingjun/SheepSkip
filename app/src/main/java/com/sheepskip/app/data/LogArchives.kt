@@ -93,7 +93,9 @@ internal object LogArchives {
     private val io = Mutex()
     private val lock = Any()
     private var owner: MatchCoordinator? = null
-    private var sessionOwner: MatchCoordinator? = null
+    @Volatile private var sessionOwner: MatchCoordinator? = null
+    // The callback can arrive before the engine is ready. Never construct a host to trace it.
+    internal val callbackDiagnostics get() = sessionOwner?.diagnostics?.takeIf { it.enabled && status.value.active }
     private var session: String? = null
     private var retrySave: (suspend () -> Unit)? = null
     private var busy = false

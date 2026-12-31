@@ -28,6 +28,14 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import com.sheepskip.app.engine.GkdServiceEventQueue
+import li.gkd.app.matching.diagnostics.MatchEventBatch
+import li.gkd.app.matching.diagnostics.MatchServiceConfig
+import li.gkd.app.matching.diagnostics.MatchStage
+import li.gkd.app.matching.diagnostics.MatchWindowEvent
+
+internal fun AccessibilityServiceInfo.diagnosticConfig() = MatchServiceConfig(
+    eventTypes, flags, notificationTimeout, feedbackType, packageNames?.size)
 
 /**
  * 羊跳跳无障碍服务: 监听窗口事件, 驱动规则引擎。
@@ -1015,7 +1023,17 @@ open class SkipService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         val receivedUptime = android.os.SystemClock.uptimeMillis()
         try {
-            dispatchAccessibilityEvent(event, receivedUptime)
+            // Local metadata only. The queue reuses this ID, including after a content merge.
+            val callbackId = LogArchives.callbackDiagnostics?.let { diagnostics ->
+                val id = GkdServiceEventQueue.nextEventId()
+                diagnostics.record(0, MatchStage.Root, "callback_received", entrySource = "service_callback",
+                    windowEvent = MatchWindowEvent(event.eventType, event.windowId, event.contentChangeTypes,
+                        if (Build.VERSION.SDK_INT >= 28) event.windowChanges else null,
+                        event.eventTime, event.packageName?.toString(), event.className?.toString(),
+                        eventId = id, callbackUptimeMillis = receivedUptime))
+                id
+            }
+            dispatchAccessibilityEvent(event, receivedUptime, callbackId)
         } finally {
             val cost = android.os.SystemClock.uptimeMillis() - receivedUptime
             if (cost >= 32L && RunLog.isEnabled()) {
@@ -1028,7 +1046,12 @@ open class SkipService : AccessibilityService() {
         }
     }
 
-    private fun dispatchAccessibilityEvent(event: AccessibilityEvent, receivedUptime: Long) {
+    private fun dispatchAccessibilityEvent(event: AccessibilityEvent, receivedUptime: Long, callbackId: Long?) {
+        fun filtered(reason: String) {
+            if (callbackId == null) return
+            LogArchives.callbackDiagnostics?.record(0, MatchStage.Root, reason, entrySource = "callback_filter",
+                eventBatch = MatchEventBatch(listOf(callbackId), null))
+        }
         val evPkg = event.packageName?.toString()
         val t = event.eventType
         // 只诊断目标应用的单击；入口闸门前不读取控件或页面文字。
@@ -1052,9 +1075,9 @@ open class SkipService : AccessibilityService() {
                     else -> "received"
                 })
         }
-        if (instance !== this) return
-        if (signatureRejected) return
-        if (com.sheepskip.app.priv.AutomationRuntime.selected) return
+        if (instance !== this) return filtered("stale_instance")
+        if (signatureRejected) return filtered("signature_rejected")
+        if (com.sheepskip.app.priv.AutomationRuntime.selected) return filtered("automation_selected")
         val windowEvent = t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || t == AccessibilityEvent.TYPE_WINDOWS_CHANGED
         val markPageEvent = t == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             t == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED || t == AccessibilityEvent.TYPE_VIEW_SCROLLED
@@ -1103,7 +1126,7 @@ open class SkipService : AccessibilityService() {
             setPaymentQuiet(true)
         }
         val keyboard = engine?.isKeyboardEvent(evPkg, event.recordCount, event.action, event.isFullScreen) == true
-        if (keyboard && (windowEvent || t == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)) return
+        if (keyboard && (windowEvent || t == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)) return filtered("keyboard")
         if (windowEvent) eventGeneration++
         if (sleeping || !screenWorkAllowed) {
             // 窗口事件仅触发实态对账；锁屏/AOD也会投递，不能据此认定屏幕亮着。
@@ -1118,7 +1141,7 @@ open class SkipService : AccessibilityService() {
                     )
                 }
             }
-            return
+            return filtered("screen_blocked")
         }
         /*
          * 自己界面的事件直接丢（对齐 GKD 的 OwnAppEvent 早退）。
@@ -1131,7 +1154,7 @@ open class SkipService : AccessibilityService() {
          */
         if (evPkg == packageName &&
             event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-        ) return
+        ) return filtered("own_app")
         // 正常启动在途时不重复构建；上一次确实失败才由真实事件补建。
         ensureEngine()
         /*
@@ -1156,7 +1179,7 @@ open class SkipService : AccessibilityService() {
                     }
                 } }
             }
-            return
+            return filtered("silent")
         }
         /*
          * 支付场景先降权, 再决定要不要把事件交给引擎。
@@ -1169,7 +1192,7 @@ open class SkipService : AccessibilityService() {
             val c = event.className?.toString()
             // 即便厂商把软键盘上报成全屏，也不能用它解除现有支付保护或覆盖已确认的启动页。
             val selectedIme = engine?.isSelectedInputMethod(p) == true
-            if ((paymentQuiet || paymentResumePending) && selectedIme) return
+            if ((paymentQuiet || paymentResumePending) && selectedIme) return filtered("payment_ime")
             if (!selectedIme) {
                 val page = paymentPage(p, c, packageName)
                 val eventWindowId = event.windowId
@@ -1197,14 +1220,14 @@ open class SkipService : AccessibilityService() {
             }
         }
         // 静默期间不处理任何事件 —— 只靠窗口状态事件判断何时离开
-        if ((paymentQuiet || paymentResumePending) && !manualInputRequested()) return
+        if ((paymentQuiet || paymentResumePending) && !manualInputRequested()) return filtered("payment_blocked")
         val e = engine ?: run {
             val now = System.currentTimeMillis()
             if (now - engineNullAt > 30_000L) {
                 engineNullAt = now
                 RunLog.i("DROP engine=null pkg=$evPkg type=$t")
             }
-            return
+            return filtered("engine_pending")
         }
         if (e.profiling) RunLog.i("EVT type=$t pkg=$evPkg cls=${event.className}")
         /*
@@ -1219,7 +1242,7 @@ open class SkipService : AccessibilityService() {
             t != AccessibilityEvent.TYPE_TOUCH_INTERACTION_START &&
             t != AccessibilityEvent.TYPE_VIEW_SCROLLED &&
             t != AccessibilityEvent.TYPE_VIEW_LONG_CLICKED
-        ) return
+        ) return filtered("unsupported_type")
         /*
          * 自己界面里的高频事件一律不进引擎。
          *
@@ -1232,7 +1255,7 @@ open class SkipService : AccessibilityService() {
          */
         if (event.packageName?.toString() == packageName &&
             event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-        ) return
+        ) return filtered("own_app")
         // 事件 source 直点已停用：广告期 37 条 EVTDIAG 全是
         // children=0 visible=false rect=0，这条根同样拿不到节点，
         // 留着只会多一次 IPC 与日志噪音。诊断方法保留在 handleEventSource 里备查。
@@ -1250,12 +1273,13 @@ open class SkipService : AccessibilityService() {
                 // 即使只有桌面窗口移除且包名为空，也要核对当前应用；不从事件猜包名。
                 learning.windowChanged()
             }
-            e.enqueueNativeEvent(event) { pkg, cls ->
+            e.enqueueNativeEvent(event, callbackId) { pkg, cls ->
                 // Lookup runs on the bounded engine queue, never on the service main thread.
                 cls?.takeIf { pkg != null && isDeclaredActivity(pkg, it) }
-            }
+            }?.let { filtered(it) }
             return
         }
+        filtered("outside_native_queue")
         when (event.eventType) {
             /*
              * 三个「会去抓树」的入口统一投到引擎线程（2026-11-18 ANR 修复）。
@@ -1954,6 +1978,9 @@ open class SkipService : AccessibilityService() {
                 RunLog.i("EVENT mask pending: serviceInfo=null sleeping=$sleeping paymentQuiet=$paymentQuiet")
                 return false
             }
+            val diagnostics = LogArchives.callbackDiagnostics
+            diagnostics?.record(0, MatchStage.Root, "service_config_observed", entrySource = "service_config",
+                serviceConfig = info.diagnosticConfig())
             val fullFlags = AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
                 AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
@@ -1989,6 +2016,8 @@ open class SkipService : AccessibilityService() {
                 info.flags = flags
                 info.notificationTimeout = timeout
                 serviceInfo = info
+                diagnostics?.record(0, MatchStage.Root, "service_config_submitted", entrySource = "service_config",
+                    serviceConfig = info.diagnosticConfig())
                 RunLog.i("EVENT mask applied sleeping=$sleeping paymentQuiet=$paymentQuiet " +
                     "was=$wasTypes want=$want timeoutMs=$timeout")
             }

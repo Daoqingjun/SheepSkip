@@ -57,6 +57,75 @@ class GkdNativePrimaryTest {
         calls
     }
 
+    private fun mixedSources(mainOutcome: String, auxOrder: Int = -10, splash: Boolean = false,
+        mainEnabled: Boolean = true, global: Boolean = false): List<String> = runBlocking {
+        val name = if (splash) "开屏广告-test" else "分段广告-test"
+        fun load(source: String, order: Int, options: String = ""): GkdNativeLoader.Loaded {
+            val group = """{key:17,name:'$name',rules:[{key:0,order:$order,${options}matches:'[text="ad"]'}]}"""
+            val scope = if (global) "globalGroups:[$group]" else "apps:[{id:'app.test',groups:[$group]}]"
+            return GkdNativeLoader.load("""{id:667,name:'test',version:1,$scope}""", source)
+        }
+        val main = load("gkd", 0, when (mainOutcome) {
+            "wait" -> "actionDelay:500,"
+            "pending" -> "matchDelay:20000,"
+            else -> ""
+        })
+        // Same subscription ID and group key, different source slots. Even a negative order cannot preempt main.
+        val aux = load("aux:custom", auxOrder)
+        val graph = GkdExecutionCatalog(listOf(RuleRepository.SourceSubscription("main", main.subscription),
+            RuleRepository.SourceSubscription("aux:custom", aux.subscription)),
+            listOf(main, aux).flatMap { it.byApp.values.flatten() + it.global },
+            RuleRuntime(now = { now }), { null }, { _, r -> mainEnabled || r.nativeSourceKey != null })
+        val page = ForegroundRuleSnapshot(TopActivity("app.test"), false, graph.summary("app.test"))
+        fun slot(rule: ResolvedRule) = if (graph.identities.getValue(rule).nativeSourceKey == null) "main" else "aux"
+        if (mainOutcome == "cooldown") page.currentRules.single { slot(it) == "main" }.trigger()
+        val trace = mutableListOf<String>()
+        val nodes = object : RuleQueryNodes<Int> {
+            override suspend fun root() = 1
+            override fun appId(node: Int) = "app.test"
+            override suspend fun refresh(node: Int) = node
+            override suspend fun match(rule: ResolvedRule, node: Int): Int? {
+                trace.add("${slot(rule)}@$node")
+                if (slot(rule) == "aux") return node
+                return when (mainOutcome) {
+                    "incomplete" -> throw MatchQueryIncomplete(MatchQueryIncompleteReason.ChildUnavailable)
+                    "miss" -> null
+                    "root" -> node.takeIf { it == 1 }
+                    else -> node
+                }
+            }
+            override suspend fun perform(rule: ResolvedRule, node: Int): ActionResult {
+                trace.add("click:${slot(rule)}")
+                return ActionResult("clickNode", mainOutcome != "failure")
+            }
+        }
+        queryGkdWithSupplements(MatchWork(1, MatchTimingPolicy(), MatchDiagnostics()) { true },
+            graph.tier(page, false), graph.tier(page, true), nodes, if (splash) null else 2,
+            { true }, { r, _, _ -> trace.add("delay:${slot(r)}") }, {}, { r, _, _ -> r.trigger() },
+            modelOf = { graph.identities[it] })
+        trace
+    }
+
+    @Test fun auxOrderCannotPreemptMainOrActAfterMain() {
+        for (order in listOf(-10, 10)) {
+            assertEquals(listOf("main@2", "click:main"), mixedSources("hit", order))
+            assertEquals(listOf("main@1", "click:main"), mixedSources("hit", order, splash = true))
+            assertEquals(listOf("main@1", "click:main"), mixedSources("hit", order, splash = true, global = true))
+        }
+    }
+
+    @Test fun auxiliaryWaitsForCompleteMainMissAndRespectsDisabledMain() {
+        assertEquals(listOf("main@2", "main@1", "click:main"), mixedSources("root"))
+        assertEquals(listOf("main@2", "main@1", "aux@2", "click:aux"), mixedSources("miss"))
+        assertEquals(listOf("main@1", "aux@1", "click:aux"), mixedSources("miss", splash = true))
+        assertEquals(listOf("aux@2", "click:aux"), mixedSources("hit", mainEnabled = false))
+        assertEquals(listOf("main@2"), mixedSources("incomplete"))
+        assertEquals(listOf("main@2", "click:main"), mixedSources("failure"))
+        assertEquals(listOf("main@2", "delay:main"), mixedSources("wait"))
+        assertEquals(listOf("delay:main"), mixedSources("pending"))
+        assertTrue(mixedSources("cooldown").isEmpty())
+    }
+
     @Test fun nativeForcedFollowUpDoesNotTurnIntoAnUnboundedNormalQuery() {
         assertTrue(runQuery(hit = true, forced = true).isEmpty())
         assertEquals(listOf("gkd"), runQuery("{forcedTime:20000,matches:'[text=\"ad\"]'}", hit = true, forced = true))
@@ -81,9 +150,10 @@ class GkdNativePrimaryTest {
 
     private fun articleMenuQuery(menuKey: Int? = 20, previousKey: Int? = 0,
         source: Int? = 2, rootAvailable: Boolean = true, rootPackage: String = "com.tencent.mm",
-        result: Boolean = true, optIn: Boolean = true, incompleteMenu: Boolean = false,
+        result: Boolean = true, incompleteMenu: Boolean = false,
         current: Boolean = true, forced: Boolean = false, followUpProps: String = "",
-        seedMenu: Boolean = false): List<Int> = runBlocking {
+        seedMenu: Boolean = false, refreshed: Int? = 3, menuAt: Int = 3,
+        trace: MutableList<String> = arrayListOf()): List<Int> = runBlocking {
         val loaded = GkdNativeLoader.load("""{id:667,name:'test',version:1,apps:[{id:'com.tencent.mm',groups:[
             {key:35,name:'分段广告-公众号文章广告',actionCd:1000,rules:[
                 {key:0,action:'clickCenter',matches:'[id="feedbackTagContainer"]',
@@ -100,19 +170,24 @@ class GkdNativePrimaryTest {
         previousKey?.let { key -> snapshot.currentRules.single { it.key == key }.trigger() }
         clock += 1500 // Entry is eligible again while its menu remains visible.
         val actions = arrayListOf<Int>()
-        val queryScopes = arrayListOf<Int>()
         val counts = snapshot.currentRules.associateWith { (it.executionIdentity as RuleExecutionState).actionCount.value }
         val nodes = object : RuleQueryNodes<Int> {
-            override suspend fun root(): Int? = if (rootAvailable) 1 else null
+            override suspend fun root(): Int? {
+                trace.add("root")
+                return if (rootAvailable) 1 else null
+            }
             override fun appId(node: Int) = if (node == 1) rootPackage else "com.tencent.mm"
-            override suspend fun refresh(node: Int) = node
+            override suspend fun refresh(node: Int): Int? {
+                trace.add("refresh:$node")
+                return refreshed
+            }
             override suspend fun match(rule: ResolvedRule, node: Int): Int? {
-                queryScopes.add(node)
+                trace.add("${rule.key}@$node")
                 if (incompleteMenu && rule.key == menuKey)
                     throw MatchQueryIncomplete(MatchQueryIncompleteReason.ChildUnavailable)
                 return when (rule.key) {
-                    0 -> if (node == 1 && menuKey == 25) null else 2
-                    menuKey -> if (node == 1) 3 else null // Menu is a sibling of the event subtree.
+                    0 -> if (menuKey == null) 2 else null
+                    menuKey -> if (node == menuAt) node else null
                     else -> null
                 }
             }
@@ -124,11 +199,7 @@ class GkdNativePrimaryTest {
         queryGkdWithSupplements(MatchWork(1, MatchTimingPolicy(), MatchDiagnostics()) { true },
             graph.tier(snapshot, false), graph.tier(snapshot, true), nodes, source,
             { current }, { _, _, _ -> }, {}, { rule, _, _ -> rule.trigger() }, forced = forced,
-            isWindowFlowRule = { rule -> optIn && graph.identities[rule]?.let {
-                InAppAdActionSafety.flow(it) == InAppAdActionSafety.Flow.ARTICLE
-            } == true })
-        if (optIn && menuKey != null && previousKey != null && actions.firstOrNull() != 0)
-            assertTrue(queryScopes.all { it == 1 })
+            modelOf = { graph.identities[it] })
         for ((rule, count) in counts) {
             assertEquals(count + if (result) actions.count { it == rule.key } else 0,                 (rule.executionIdentity as RuleExecutionState).actionCount.value)
         }
@@ -138,7 +209,7 @@ class GkdNativePrimaryTest {
     private fun wechatWindowFlow(packet: Boolean, seeded: Boolean = true,
         menuPresent: Boolean = true, actionResult: Boolean = true, actionDelay: Long = 0,
         failure: RuntimeException? = null, rootAvailable: Boolean = true, current: Boolean = true,
-        forced: Boolean = false, optIn: Boolean = true): Triple<List<Pair<Int,Int>>,List<Int>,List<RuleDelayKind>> = runBlocking {
+        forced: Boolean = false): Triple<List<Pair<Int,Int>>,List<Int>,List<RuleDelayKind>> = runBlocking {
         val group=if (packet) 5 else 0
         val groupName=if (packet) "功能类-自动领取红包" else "分段广告-朋友圈广告"
         val entry=if (packet) 1 else 0
@@ -181,28 +252,25 @@ class GkdNativePrimaryTest {
         queryGkdWithSupplements(MatchWork(1,MatchTimingPolicy(),MatchDiagnostics()) { true },
             graph.tier(snapshot,false),graph.tier(snapshot,true),nodes,2,
             {current},{_,kind,_ -> scheduled.add(kind)},{},{rule,_,_ -> rule.trigger()},
-            forced=forced,isWindowFlowRule={rule -> optIn && graph.identities[rule]?.let(::usesWindowFollowUps) == true})
+            forced=forced,modelOf={graph.identities[it]})
         assertEquals(before,snapshot.currentRules.map { it.parameters })
         Triple(queries,actions,scheduled)
     }
 
-    @Test fun momentsAndPacketMenusRunBeforeUnrelatedQueriesAndStopAfterOneAction() {
-        for (packet in listOf(false,true)) {
-            val menu=if (packet) 2 else 25
-            val entry=if (packet) 1 else 0
-            val baseline=wechatWindowFlow(packet,optIn=false)
-            assertEquals(listOf(99 to 2,entry to 2,menu to 2),baseline.first)
-            assertEquals(listOf(entry),baseline.second)
-            val result=wechatWindowFlow(packet)
+    @Test fun momentsKeepNativePriorityWhilePacketWindowHandlingIsIndependent() {
+        val moments = wechatWindowFlow(false)
+        assertEquals(listOf(99 to 2, 0 to 2, 25 to 2), moments.first)
+        assertEquals(listOf(0), moments.second)
+        val menu = 2
+        run {
+            val result=wechatWindowFlow(true)
             assertEquals(listOf(menu to 1),result.first)
             assertEquals(listOf(menu),result.second)
             assertTrue(result.third.isEmpty())
-            val failed=wechatWindowFlow(packet,actionResult=false)
+            val failed=wechatWindowFlow(true,actionResult=false)
             assertEquals(listOf(menu to 1),failed.first)
             assertEquals(listOf(menu),failed.second) // A failed submission still owns this cycle.
         }
-        val host=File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
-        assertTrue(host.contains("isWindowFlowRule = { rule -> catalog.identities[rule]?.let(::usesWindowFollowUps) == true }"))
     }
 
     @Test fun momentsAndPacketMenusPreservePrerequisitesAndEntryFallback() {
@@ -210,18 +278,24 @@ class GkdNativePrimaryTest {
             val entry=if (packet) 1 else 0
             val menu=if (packet) 2 else 25
             val unseeded=wechatWindowFlow(packet,seeded=false)
-            assertEquals(listOf(99 to 2,entry to 2),unseeded.first)
+            val entryQueries = listOf(99 to 2, entry to 2)
+            // Native GKD checks the next prerequisite after committing the entry action.
+            assertEquals(if (packet) entryQueries else entryQueries + (menu to 2), unseeded.first)
             assertEquals(listOf(entry),unseeded.second)
+            val rejected = wechatWindowFlow(packet, seeded = false, actionResult = false)
+            assertEquals(entryQueries, rejected.first)
+            assertEquals(listOf(entry), rejected.second)
             val absent=wechatWindowFlow(packet,menuPresent=false)
-            assertEquals(listOf(menu to 1,99 to 2,entry to 2),absent.first)
+            assertEquals(if (packet) listOf(menu to 1,99 to 2,entry to 2) else listOf(99 to 2,entry to 2,menu to 2),absent.first)
             assertEquals(listOf(entry),absent.second)
             assertTrue(wechatWindowFlow(packet,forced=true).first.isEmpty())
         }
     }
 
-    @Test fun momentsAndPacketMenuIncompleteDelayAndInvalidWindowsNeverFallThrough() {
-        for (packet in listOf(false,true)) {
-            val menu=if (packet) 2 else 25
+    @Test fun packetMenuIncompleteDelayAndInvalidWindowsNeverFallThrough() {
+        val packet = true
+        run {
+            val menu = 2
             val incomplete=wechatWindowFlow(packet,failure=MatchQueryIncomplete(MatchQueryIncompleteReason.ChildUnavailable))
             assertEquals(listOf(menu to 1),incomplete.first)
             assertTrue(incomplete.second.isEmpty())
@@ -304,7 +378,7 @@ class GkdNativePrimaryTest {
         assertTrue(exported.queryRecordings.single().plan.rootExclusions)
     }
 
-    @Test fun articlePositiveSearchCanUseEventSubtreeWithoutDroppingRootFallback() = runBlocking {
+    @Test fun articleLocalMissDoesNotForceAnotherWindowPass() = runBlocking {
         val loaded = GkdNativeLoader.load("""{id:667,name:'test',version:1,apps:[{id:'com.tencent.mm',groups:[
             {key:35,name:'分段广告-公众号文章广告',rules:[{key:0,matches:'[text="广告"]'}]}]}]}""")
         fun graph() = GkdExecutionCatalog(listOf(loaded.subscription),loaded.byApp.values.flatten(),
@@ -328,19 +402,205 @@ class GkdNativePrimaryTest {
             }
             queryGkdWithSupplements(MatchWork(1,MatchTimingPolicy(),MatchDiagnostics()) { true },
                 catalog.tier(snapshot,false),catalog.tier(snapshot,true),nodes,2,
-                { true },{ _,_,_ -> },{},{ rule,_,_ -> rule.trigger() },isWindowFlowRule={ true })
+                { true },{ _,_,_ -> },{},{ rule,_,_ -> rule.trigger() },modelOf={ catalog.identities[it] })
             return scopes to actions
         }
         assertEquals(listOf(2) to listOf(3),run(true))
-        assertEquals(listOf(2,1) to listOf(3),run(false))
+        assertEquals(listOf(2) to emptyList<Int>(),run(false))
     }
 
-    private fun articleEntryRule(selector: String = WechatArticleMatchAdaptation.ORIGINAL,
+    @Test fun articleEntryBurstRequiresFourDistinctRecentQueuedUpdatesInTheSameWindow() {
+        val page = Any()
+        val burst = ArticleEntryBurst(page, 1671, 10000L)
+        for (time in listOf(11750L, 11820L, 11900L, 11980L)) {
+            assertFalse(burst.shouldYield(Any(), 1671, true, time, 12000L))
+            assertFalse(burst.shouldYield(page, 1672, true, time, 12000L))
+            assertFalse(burst.shouldYield(page, 1671, false, time, 12000L))
+            assertFalse(burst.shouldYield(page, 1671, true, time, time - 1))
+        }
+        repeat(200) { assertFalse(burst.shouldYield(page, 1671, true, 11750L, 12000L)) }
+        for (time in listOf(11820L, 11900L, 11980L))
+            assertFalse(burst.shouldYield(page, 1671, true, time, 11999L))
+        assertFalse(burst.shouldYield(page, 1671, true, 11979L, 12000L))
+        assertTrue(burst.shouldYield(page, 1671, true, 11980L, 12000L))
+        assertFalse(burst.shouldYield(page, 1671, true, 11980L, 12001L))
+        for (time in 12500L..15000L step 100L)
+            assertFalse(burst.shouldYield(page, 1671, true, time, time))
+    }
+
+    @Test fun articleEntryBurstStopsOldReadsWithoutTurningCancellationIntoAMissOrSkippingVeto() {
+        val (_, rule) = articleEntryRule()
+        val root = ExclusionNode()
+        val source = root.add(ExclusionNode())
+        repeat(480) { source.add(ExclusionNode("正文")) }
+        val target = source.add(ExclusionNode())
+        target.add(ExclusionNode("广告"))
+        fun run(protected: Boolean, veto: Boolean, lateBurst: Boolean): ExclusionNode? {
+            val burst = ArticleEntryBurst(source, 1671, 0)
+            var checkingMenu = false
+            val adapter = object : ExclusionAdapter() {
+                override fun getAttr(target: Any, name: String): Any? =
+                    if (name == "bottom") 906 else super.getAttr(target, name)
+                override fun getChild(node: ExclusionNode, index: Int): ExclusionNode? {
+                    if (!checkingMenu && !protected) {
+                        val time = childReads * (if (lateBurst) 3L else 20L)
+                        if (burst.shouldYield(source, 1671, true, time, time))
+                            throw ArticleMenuHandoff.SourceReady(6299, "article_entry_superseded")
+                    }
+                    return super.getChild(node, index)
+                }
+            }
+            if (veto) root.add(ExclusionNode("与我无关"))
+            fun query(at: ExclusionNode, selector: li.gkd.selector.Selector) =
+                querySingleSelector(at, selector, { root }, adapter, rule.matchOptions, true)
+            try {
+                return matchRuleSelectors(rule, source, { checkingMenu = true; root }, ::query, rootExclusions = true)
+            } catch (ready: ArticleMenuHandoff.SourceReady) {
+                assertEquals(100, adapter.childReads)
+                assertFalse(checkingMenu)
+                throw ready
+            } finally {
+                if (veto) root.children.removeAt(root.children.lastIndex)
+            }
+        }
+        assertThrows(ArticleMenuHandoff.SourceReady::class.java) { run(false, false, false) }
+        assertSame(target, run(true, false, false))
+        assertNull(run(true, true, false))
+        assertNull(run(false, true, true))
+    }
+
+    @Test fun expiredMenuYieldsOnlyToNewerQueuedContentAndProtectsObservedCandidates() {
+        val page = Any()
+        fun turn() = ArticleMenuHandoff(page, 3451, 1000, 3000)
+        val tail = turn()
+        assertFalse(tail.canYieldLate(page, 3451, 1450, 3725, true, 3999))
+        assertTrue(tail.canYieldLate(page, 3451, 1450, 3725, true, 4000)) // root follow-up #48
+        assertTrue(tail.canYieldLate(page, 3451, 1088, 5147, true, 5148)) // refreshed #31
+        assertFalse(tail.canYieldLate(page, 3451, 1088, 1088, true, 4500))
+        assertFalse(tail.canYieldLate(page, 3451, 1088, 4501, true, 4500))
+        assertFalse(tail.canYieldLate(page, 3451, 1088, 4001, false, 4500))
+        assertFalse(tail.canYieldLate(Any(), 3451, 1088, 4001, true, 4500))
+        assertFalse(tail.canYieldLate(page, 3452, 1088, 4001, true, 4500))
+        assertFalse(tail.canYieldLate(page, 3451, 4001, 4200, true, 4500))
+        for (text in listOf("不感兴趣", "关闭此广告", "感谢你的反馈", "与我无关")) {
+            val observed = turn()
+            observed.observeText("广告")
+            assertTrue(observed.canYieldLate(page, 3451, 1088, 1147, true, 4161))
+            observed.observeText(StringBuilder(text))
+            assertFalse(observed.canYieldLate(page, 3451, 1088, 1147, true, 4161))
+        }
+    }
+
+    @Test fun articleHandoffRequiresQueuedContentAfterCommitInSamePageAndWindow() {
+        val page = Any()
+        val handoff = ArticleMenuHandoff(page, 24096, 1000L, 3000L)
+        assertFalse(handoff.accepts(page, 24096, 999L, true))
+        assertFalse(handoff.accepts(page, 24096, 1000L, true))
+        assertFalse(handoff.accepts(page, 24096, 1013L, false))
+        assertFalse(handoff.accepts(Any(), 24096, 1013L, true))
+        assertFalse(handoff.accepts(page, 24097, 1013L, true))
+        assertFalse(ArticleMenuHandoff(page, -1, 1000L, 3000L).accepts(page, -1, 1013L, true))
+        assertTrue(handoff.accepts(page, 24096, 1013L, true))
+    }
+
+    @Test fun articleHandoffSurvivesPreClickAndRootRunsUntilFirstNewSource() {
+        val page = Any()
+        val handoff = ArticleMenuHandoff(page, 453, 1000L, 3000L)
+        for ((oldWindow, id) in listOf(453 to 22963L, null to 23030L)) {
+            val next = checkNotNull(handoff.forQuery(page, 1010, oldWindow, 998))
+            next.beforeRead(page, 453, 999, true, 22958)
+            next.beforeRead(page, 453, 1012, false, id)
+            val ready = assertThrows(ArticleMenuHandoff.SourceReady::class.java) {
+                next.beforeRead(page, 453, 1012, true, id)
+            }
+            assertEquals(id, ready.eventId)
+            assertNull(next.forQuery(page, 1085, 453, 1012))
+        }
+        assertNull(handoff.forQuery(Any(), 1010, null, 0))
+        assertNull(handoff.forQuery(page, 1010, 454, 999))
+        assertNull(handoff.forQuery(page, 4000, null, 0))
+        assertFalse(handoff.accepts(page, 453, 4000, true))
+    }
+
+    @Test fun exclusionUsesOnlyCurrentRootAndNeverRetriesOrReusesStaleChildren() {
+        data class Root(val id: Int)
+        val old = Root(453)
+        val fresh = Root(453)
+        var reads = 0
+        val resets = mutableListOf<Root>()
+        fun resolve(cached: Root?, loaded: Root?) = requireExclusionRoot(old, cached, { reads++; loaded }) { resets.add(it) }
+        assertSame(old, resolve(old, null))
+        assertTrue(resets.isEmpty())
+        assertSame(fresh, resolve(fresh, null))
+        assertSame(fresh, resets.single())
+        assertEquals(0, reads)
+        assertSame(fresh, resolve(null, fresh))
+        assertEquals(1, reads)
+        val failure = assertThrows(MatchQueryIncomplete::class.java) { resolve(null, null) }
+        assertEquals(MatchQueryIncompleteReason.RootUnavailable, failure.reason)
+        assertEquals(2, reads)
+        assertEquals(2, resets.size)
+    }
+
+    @Test fun incompleteEntryYieldsOnlyToQueuedReplacementBeforeScanningBothMenus() = runBlocking {
+        var now = 10_000L
+        val pkg = "com.tencent.mm"
+        val loaded = GkdNativeLoader.load(File("src/main/assets/gkd.json5").readText())
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten(),
+            RuleRuntime(now = { now }), { null }, { _, _ -> true })
+        val group = graph.summary(pkg).appIdToRules.getValue(pkg).filter { it.g.group.key == 35 }
+        group.single { it.key == 0 }.trigger()
+        now += 60_000
+        val snapshot = ForegroundRuleSnapshot(TopActivity(pkg, "$pkg.plugin.webview.ui.tools.MMWebViewUI"), false,
+            RuleSummary(appIdToRules = mapOf(pkg to group)))
+        suspend fun run(queued: Boolean, incomplete: Boolean): List<Int> {
+            val scans = mutableListOf<Int>()
+            val nodes = object : RuleQueryNodes<Int> {
+                override suspend fun root() = 453
+                override fun appId(node: Int) = pkg
+                override suspend fun refresh(node: Int) = node
+                override suspend fun match(rule: ResolvedRule, node: Int): Int? {
+                    scans.add(checkNotNull(rule.key))
+                    if (rule.key == 0 && incomplete) throw MatchQueryIncomplete(MatchQueryIncompleteReason.ChildUnavailable)
+                    return null
+                }
+                override suspend fun perform(rule: ResolvedRule, node: Int): ActionResult = error("no target")
+            }
+            try {
+                queryGkdWithSupplements(MatchWork(4907, MatchTimingPolicy(), MatchDiagnostics()) { true }, snapshot,
+                    ForegroundRuleSnapshot(blockMatch = false), nodes, null, { true }, { _,_,_ -> }, {}, { _,_,_ -> },
+                    observed = { rule, reason, _, _ ->
+                        WechatArticleEntry.yieldIncomplete(reason, graph.identities[rule], rule, 22374) { queued }
+                    }, modelOf = { graph.identities[it] })
+            } catch (ready: ArticleMenuHandoff.SourceReady) {
+                assertTrue(queued && incomplete)
+                assertEquals(22374L, ready.eventId)
+            }
+            return scans
+        }
+        assertEquals(listOf(0,20,25), run(false, true))
+        assertEquals(listOf(0,20,25), run(true, false))
+        assertEquals(listOf(0), run(true, true))
+    }
+
+    @Test fun articleHandoffLeavesOtherStepsAndSubscriptionsAlone() {
+        val rule = articleEntryRule().first
+        val menu = rule.copy(key = 20)
+        assertTrue(ArticleMenuHandoff.isMenu(menu, listOf(0)))
+        assertTrue(ArticleMenuHandoff.isMenu(menu.copy(key = 25), listOf(0)))
+        assertFalse(ArticleMenuHandoff.isMenu(rule, listOf(0)))
+        assertFalse(ArticleMenuHandoff.isMenu(menu.copy(key = 50), listOf(25)))
+        assertFalse(ArticleMenuHandoff.isMenu(menu.copy(groupKey = 0), listOf(0)))
+        assertFalse(ArticleMenuHandoff.isMenu(menu.copy(nativeSubscriptionId = 666L), listOf(0)))
+        assertFalse(ArticleMenuHandoff.isMenu(menu, listOf(0, 25)))
+    }
+
+    private fun articleEntryRule(selector: String = WechatArticleEntry.ORIGINAL,
         subscriptionId: Long = 667L, group: Int = 35, key: Int = 0,
-        source: String = "gkd"): Pair<Rule, ResolvedRule> {
+        source: String = "gkd", extraExclusion: String = ""): Pair<Rule, ResolvedRule> {
         val loaded = GkdNativeLoader.load("""{id:$subscriptionId,name:'article',version:669,apps:[{id:'com.tencent.mm',groups:[
             {key:$group,name:'分段广告-公众号文章内广告',rules:[{key:$key,matches:${JsonPrimitive(selector)},
-                excludeMatches:'[text="不感兴趣" || text="与我无关" || text="感谢你的反馈"][visibleToUser=true]'}]}]}]}""", source)
+                excludeMatches:'[text="不感兴趣" || text="与我无关" || text="感谢你的反馈"][visibleToUser=true]'$extraExclusion}]}]}]}""", source)
         val model = loaded.byApp.getValue("com.tencent.mm").single()
         val graph = GkdExecutionCatalog(listOf(RuleRepository.SourceSubscription(loaded.sourceKey, loaded.subscription)),
             listOf(model), RuleRuntime(now = { now }), { null }, { _, _ -> true })
@@ -369,54 +629,154 @@ class GkdNativePrimaryTest {
         val page = articleEntrySnapshot(bottom,childCount,visible,text,veto,parentName)
         val adapter = com.sheepskip.app.ai.AiSnapshotAdapter(page)
         val root = page.nodes[0]
-        val override = WechatArticleMatchAdaptation.forRule(model,rule)
+        assertNull(ShortDramaPromptQuery.forRule(model,rule))
+        val override = checkNotNull(WechatArticleEntry.forRule(model,rule))
         fun query(at: com.sheepskip.app.ai.AiSnapshotNode, selector: li.gkd.selector.Selector) =
             querySingleSelector(at,selector,{root},adapter,rule.matchOptions,true)
-        if (mode == "normal") return matchRuleSelectors(rule,root,{root},::query,
-            rootExclusions=true,selectorOverride=override)?.id
+        if (mode == "normal") return matchRuleSelectors(rule,root,{root},::query,selectorOverride=override)?.id
         val diagnostics=MatchDiagnostics()
         val session=diagnostics.start(MatchTimingPolicy(),detailed=true,recordQueries=true,recordSystem=true)
         if (mode == "explained") return li.gkd.app.matching.diagnostics.matchRuleSelectorsExplained(
             rule,root,{root},::query,li.gkd.app.matching.diagnostics.RuleSelectorDiagnostics(
-                diagnostics,session.id,1,rule.matchIdentity()),rootExclusions=true,selectorOverride=override)?.id
+                diagnostics,session.id,1,rule.matchIdentity()),selectorOverride=override)?.id
         return li.gkd.app.matching.diagnostics.recordRuleQuery(rule,root,{root},adapter,diagnostics,
-            session,1,true,rootExclusions=true,selectorOverride=override).also {
+            session,1,true,selectorOverride=override).also {
                 val plan=diagnostics.export(session.id).queryRecordings.single().plan
-                assertEquals(WechatArticleMatchAdaptation.REASON,plan.selectorAdaptation)
+                assertEquals("sheepskip_article_direct_v1",plan.selectorAdaptation)
                 assertEquals(rule.matches.map { it.toString() },plan.sourceMatches)
-                assertEquals(listOf(checkNotNull(SelectorCache.compile(WechatArticleMatchAdaptation.STRUCTURAL)).toString()),plan.matches)
+                assertEquals(plan.sourceMatches,plan.matches)
+                assertFalse(plan.rootExclusions)
+                assertTrue(plan.excludeMatches.isEmpty())
+                assertEquals(1,rule.excludeMatches.size)
+                assertFalse(plan.exclusionTextCandidates || plan.uniqueTextCandidate || plan.precheckRootTextExclusions)
                 assertFalse(plan.fastQuery)
             }?.id
     }
 
-    @Test fun articleEntryStructuralAdaptationMatchesAtAndBeyondFormerPixelBoundaryInAllModes() {
-        val (model,rule)=articleEntryRule()
-        val original=rule.parameters
-        for (mode in listOf("normal","explained","recorded"))
-            for (bottom in listOf(615,1999,2000,2010,4000))
-                assertEquals("$mode bottom=$bottom",1,queryArticleEntry(model,rule,bottom,mode))
-        assertEquals(original,rule.parameters)
-        assertEquals(listOf(WechatArticleMatchAdaptation.ORIGINAL),rule.parameters.matches)
-    }
-
-    @Test fun articleEntryStructuralAdaptationRetainsTextVisibilityParentAndRootVetoes() {
-        val (model,rule)=articleEntryRule()
-        for (mode in listOf("normal","explained","recorded")) {
-            assertNull(queryArticleEntry(model,rule,2010,mode,visible=false))
-            assertNull(queryArticleEntry(model,rule,2010,mode,text="广告投放说明"))
-            assertNull(queryArticleEntry(model,rule,2010,mode,childCount=5))
-            assertNull(queryArticleEntry(model,rule,2010,mode,parentName="android.widget.TextView"))
-            for (veto in listOf("不感兴趣","与我无关","感谢你的反馈"))
-                assertNull(queryArticleEntry(model,rule,2010,mode,veto=veto))
+    @Test fun articleDirectEntrySkipsAllWindowReadsComparedWithNativeAndCachedVeto() {
+        val loaded = GkdNativeLoader.load(File("src/main/assets/gkd.json5").readText())
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten(),
+            RuleRuntime(now = { now }), { null }, { _, _ -> true })
+        val actions = graph.summary("com.tencent.mm").appIdToRules.getValue("com.tencent.mm")
+        val rule = actions.single { it.g.group.key == 35 && it.key == 0 }
+        val model = checkNotNull(graph.identities[rule])
+        assertEquals(listOf(rule), actions.filter { WechatArticleEntry.directEntry(graph.identities[it], it) })
+        assertNull(WechatArticleEntry.forRule(model.copy(nativeSourceKey="aux:seed-1"), rule))
+        val root = ExclusionNode()
+        val source = root.add(ExclusionNode())
+        repeat(177) { source.add(ExclusionNode("正文")) }
+        val target = source.add(ExclusionNode())
+        target.add(ExclusionNode("广告"))
+        repeat(10) {
+            val comments = root.add(ExclusionNode())
+            repeat(19) { comments.add(ExclusionNode("评论")) }
+        }
+        fun check(reuse: Boolean, expected: ExclusionNode?, expectedReads: Int) {
+            var veto: li.gkd.app.matching.query.WindowVetoReads<ExclusionNode>? = null
+            val local = li.gkd.app.matching.query.LocalQueryChildren(source, { a,b -> a == b }, { true }, { reuse })
+            val adapter = object : ExclusionAdapter() {
+                override fun getAttr(target: Any, name: String): Any? =
+                    if (name == "bottom") 906 else super.getAttr(target, name)
+                override fun getChild(node: ExclusionNode, index: Int): ExclusionNode? {
+                    local.lookup(node, index)?.let { return it }
+                    veto?.requestSiblings(node, index, node.children.size)
+                    return super.getChild(node, index)?.also { local.record(node, index, it) }
+                }
+            }
+            fun query(at: ExclusionNode, selector: li.gkd.selector.Selector) =
+                querySingleSelector(at, selector, { root }, adapter, rule.matchOptions, true)
+            val result = matchRuleSelectors(rule, source, {
+                local.startExclusion(null, root)
+                veto = li.gkd.app.matching.query.WindowVetoReads()
+                root
+            }, ::query, rootExclusions = true)
+            assertSame(expected, result)
+            assertEquals(11, checkNotNull(veto).hints) // Window root and ten comment threads.
+            assertEquals(expectedReads - 179, checkNotNull(veto).reads)
+            assertEquals(if (reuse) 179 else 0, local.hits)
+            assertEquals(expectedReads, adapter.childReads)
+            assertTrue(local.validResult())
+        }
+        fun checkDirect() {
+            val adapter = object : ExclusionAdapter() {
+                override fun getAttr(target: Any, name: String): Any? =
+                    if (name == "bottom") 906 else super.getAttr(target, name)
+            }
+            val result = matchRuleSelectors(rule, source, { error("unexpected window read") },
+                { at, selector -> querySingleSelector(at, selector, { root }, adapter, rule.matchOptions, true) },
+                rootExclusions = true, selectorOverride = WechatArticleEntry.forRule(model, rule))
+            assertSame(target, result)
+            assertEquals(179, adapter.childReads)
+        }
+        check(false, target, 559)
+        check(true, target, 380)
+        checkDirect()
+        for (label in listOf("不感兴趣", "与我无关", "感谢你的反馈")) {
+            root.add(ExclusionNode(label))
+            check(true, null, 381)
+            checkDirect()
+            root.children.removeAt(root.children.lastIndex)
         }
     }
 
-    @Test fun articleEntryStructuralAdaptationPropagatesIncompleteCancellationAndKeepsRootExclusions() {
+    @Test fun articleLocalReadsRejectExpiredChildrenChangedSourcesAndNewEvents() {
+        data class N(val id: Int)
+        val source = N(1)
+        val first = N(2)
+        val second = N(3)
+        var current = true
+        fun cache(same: Boolean = true, fresh: Boolean = true, previous: N? = N(0)) =
+            li.gkd.app.matching.query.LocalQueryChildren(source, { _,_ -> same }, { fresh }, { current }).apply {
+                record(source, 0, first)
+                record(first, 0, second)
+                assertNull(lookup(source, 0))
+                startExclusion(previous, N(0))
+            }
+        assertNull(cache(same=false).lookup(source.copy(), 0))
+        assertNull(cache(fresh=false).lookup(source, 0))
+        assertNull(cache(previous=N(7)).lookup(source, 0))
+        assertNull(cache().lookup(first.copy(), 0))
+        val local = cache()
+        assertSame(first, local.lookup(source.copy(), 0))
+        assertNull(local.lookup(source, 0))
+        assertSame(second, local.lookup(first, 0))
+        current = false
+        assertFalse(local.validResult())
+        assertNull(cache().lookup(source, 0))
+    }
+
+    @Test fun articleEntryUsesStrictNativeBottomLimitInAllModes() {
         val (model,rule)=articleEntryRule()
-        val page=articleEntrySnapshot(2010,veto="不感兴趣")
+        val original=rule.parameters
+        for (mode in listOf("normal","explained","recorded")) {
+            for (bottom in listOf(615,858,1999))
+                assertEquals("$mode bottom=$bottom",1,queryArticleEntry(model,rule,bottom,mode))
+            for (bottom in listOf(2000,2001,2284,4000))
+                assertNull("$mode bottom=$bottom",queryArticleEntry(model,rule,bottom,mode))
+        }
+        assertEquals(original,rule.parameters)
+        assertEquals(listOf(WechatArticleEntry.ORIGINAL),rule.parameters.matches)
+    }
+
+    @Test fun articleDirectEntryKeepsPositiveConditionsWithoutMenuVeto() {
+        val (model,rule)=articleEntryRule()
+        for (mode in listOf("normal","explained","recorded")) {
+            assertNull(queryArticleEntry(model,rule,1999,mode,visible=false))
+            assertNull(queryArticleEntry(model,rule,1999,mode,text="广告投放说明"))
+            assertNull(queryArticleEntry(model,rule,1999,mode,childCount=5))
+            assertNull(queryArticleEntry(model,rule,1999,mode,parentName="android.widget.TextView"))
+            for (veto in listOf("不感兴趣","与我无关","感谢你的反馈"))
+                assertEquals(1,queryArticleEntry(model,rule,1999,mode,veto=veto))
+        }
+    }
+
+    @Test fun otherArticleGroupsPropagateIncompleteCancellationAndKeepRootExclusions() {
+        val (model,rule)=articleEntryRule(group=36)
+        val page=articleEntrySnapshot(1999,veto="不感兴趣")
         val root=page.nodes[0]
         val local=page.nodes[1]
-        val override=checkNotNull(WechatArticleMatchAdaptation.forRule(model,rule))
+        val override=WechatArticleEntry.forRule(model,rule)
+        assertNull(override)
         val delegate=com.sheepskip.app.ai.AiSnapshotAdapter(page)
         for (mode in listOf("normal","explained","recorded")) {
             fun match(adapter: li.gkd.selector.NodeAdapter<com.sheepskip.app.ai.AiSnapshotNode>): com.sheepskip.app.ai.AiSnapshotNode? {
@@ -450,23 +810,34 @@ class GkdNativePrimaryTest {
             }
         }
         val source=File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
-        assertTrue(source.contains("val selectorOverride = model?.let { WechatArticleMatchAdaptation.forRule(it, rule) }"))
+        assertTrue(source.contains("val model = catalog.identities[rule]"))
+        assertTrue(source.contains("WechatArticleEntry.matches(model, rule)"))
         assertTrue(source.contains("selectorOverride = selectorOverride)"))
         val context=File("src/main/java/li/gkd/app/matching/query/A11yQueryContext.kt").readText()
         assertEquals(3,Regex("selectorOverride = selectorOverride").findAll(context).count())
     }
 
-    @Test fun articleEntryStructuralAdaptationNeverTouchesOtherSourcesDefinitionsOrUserRules() {
+    @Test fun articleDirectEntryDoesNotOverrideAnUpdatedSubscriptionWithExtraExclusions() {
+        val (model, rule) = articleEntryRule(extraExclusion = """,excludeAllMatches:'[text="新提示"]'""")
+        assertTrue(WechatArticleEntry.matches(model, rule))
+        assertFalse(WechatArticleEntry.directEntry(model, rule))
+        assertNull(WechatArticleEntry.forRule(model, rule))
+        val host = File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
+        assertTrue(host.contains("val selectorOverride = WechatArticleEntry.forRule(model, rule)"))
+        assertTrue(host.contains("if (adFlow != null && !WechatArticleEntry.directEntry(model, rule))"))
+    }
+
+    @Test fun articleEntryHandoffNeverTouchesOtherSourcesDefinitionsOrUserRules() {
         val (model,rule)=articleEntryRule()
-        assertNotNull(WechatArticleMatchAdaptation.forRule(model,rule))
+        assertTrue(WechatArticleEntry.matches(model,rule))
         for (other in listOf(model.copy(source=RuleSource.USER),model.copy(source=RuleSource.LEARNED),
             model.copy(nativeSourceKey="aux:seed-667"),model.copy(nativeSubscriptionId=1L),
             model.copy(groupKey=36),model.copy(key=20),model.copy(pkg="other.app")))
-            assertNull(WechatArticleMatchAdaptation.forRule(other,rule))
+            assertFalse(WechatArticleEntry.matches(other,rule))
         for ((m,r) in listOf(articleEntryRule(subscriptionId=1),articleEntryRule(group=36),
             articleEntryRule(key=20),articleEntryRule(selector="[text=\"广告\"]"),
-            articleEntryRule(selector=WechatArticleMatchAdaptation.STRUCTURAL)))
-            assertNull(WechatArticleMatchAdaptation.forRule(m,r))
+            articleEntryRule(selector=WechatArticleEntry.ORIGINAL.replace("[bottom<2000]", ""))))
+            assertFalse(WechatArticleEntry.matches(m,r))
         val native=File("src/main/assets/gkd.json5").readText()
         assertTrue(native.contains("bottom<2000")) // Never rewrite original source assets.
     }
@@ -477,13 +848,9 @@ class GkdNativePrimaryTest {
         val children = arrayListOf<ExclusionNode>()
         fun add(node: ExclusionNode): ExclusionNode { node.parent = this; children.add(node); return node }
     }
-    private class ExclusionAdapter : li.gkd.selector.NodeAdapter<ExclusionNode>() {
+    private open class ExclusionAdapter : li.gkd.selector.NodeAdapter<ExclusionNode>() {
         var childReads = 0
         var indexCalls = 0
-        val indexTerms = arrayListOf<String>()
-        val indexScopes = arrayListOf<ExclusionNode>()
-        var indexed = emptyList<ExclusionNode>()
-        var indexFailure: RuntimeException? = null
         var failChild = false
         override fun getName(node: ExclusionNode) = "android.view.View"
         override fun getChildCount(node: ExclusionNode) = node.children.size
@@ -504,228 +871,400 @@ class GkdNativePrimaryTest {
                 else -> null
             }
         }
-        override fun getFastQueryDescendants(node: ExclusionNode, queries: List<li.gkd.selector.FastQuery>) = sequence {
+        override fun getFastQueryDescendants(node: ExclusionNode, fastQueryList: List<li.gkd.selector.FastQuery>): Sequence<ExclusionNode> {
             indexCalls++
-            indexScopes.add(node)
-            val emitted = hashSetOf<ExclusionNode>()
-            for (query in queries) {
-                indexTerms.add(query.value)
-                indexFailure?.let { throw it }
-                for (candidate in indexed) {
-                    if ((candidate.text.orEmpty().contains(query.value,true) ||
-                            candidate.desc.orEmpty().contains(query.value,true)) && emitted.add(candidate)) yield(candidate)
+            return emptySequence()
+        }
+    }
+
+    @Test fun nextWebViewRechecksPathWithNativeSelectorAndFallsBackOnChanges() {
+        val page = Any()
+        fun tree(visible: Boolean, text: String = "广告"): Pair<ExclusionNode, ExclusionNode> {
+            val source = ExclusionNode()
+            repeat(205) { source.add(ExclusionNode()) }
+            var parent = source
+            repeat(12) { parent = parent.add(ExclusionNode()) }
+            return source to parent.add(ExclusionNode(text, visible = visible))
+        }
+        val (old, hidden) = tree(false)
+        val (model, rule) = articleEntryRule()
+        for (mode in listOf("normal", "explained", "recorded")) {
+            val hints = CandidatePaths(page, 3451, 1200)
+            hints.remember(old, hidden, { it.parent }, { it.parent?.children?.indexOf(it) })
+            assertTrue(hints.usable(page, 3451, 1201))
+            assertFalse(hints.usable(page, 3451, 1200))
+            assertFalse(hints.usable(Any(), 3451, 1201))
+            assertFalse(hints.usable(page, 3452, 1201))
+            fun run(source: ExclusionNode, fast: Boolean, bottom: Int = 656): Pair<ExclusionNode?, Int> {
+                val adapter = object : ExclusionAdapter() {
+                    override fun getAttr(target: Any, name: String): Any? =
+                        if (name == "bottom") bottom else super.getAttr(target, name)
+                    override fun getDescendants(node: ExclusionNode): Sequence<ExclusionNode> {
+                        val normal = super.getDescendants(node)
+                        return if (fast) hints.prioritize(node, normal, ::getChild) else normal
+                    }
+                }
+                fun query(at: ExclusionNode, selector: li.gkd.selector.Selector) =
+                    querySingleSelector(at, selector, { source }, adapter, rule.matchOptions, true)
+                val override = WechatArticleEntry.forRule(model, rule)
+                val diagnostics = MatchDiagnostics()
+                val session = diagnostics.start(MatchTimingPolicy(), detailed = true, recordQueries = true, recordSystem = true)
+                val hit = when (mode) {
+                    "normal" -> matchRuleSelectors(rule, source, { source }, ::query, selectorOverride = override)
+                    "explained" -> li.gkd.app.matching.diagnostics.matchRuleSelectorsExplained(rule, source, { source },
+                        ::query, li.gkd.app.matching.diagnostics.RuleSelectorDiagnostics(diagnostics, session.id, 1,
+                            rule.matchIdentity()), selectorOverride = override)
+                    else -> li.gkd.app.matching.diagnostics.recordRuleQuery(rule, source, { source }, adapter,
+                        diagnostics, session, 1, true, selectorOverride = override)
+                }
+                return hit to adapter.childReads
+            }
+            val (live, ad) = tree(true)
+            assertEquals(ad.parent to 218, run(live, false))
+            assertEquals(ad.parent to 13, run(live, true))
+            assertFalse(hints.fellBack)
+            assertNull(run(live, true, 2000).first)
+            assertTrue(hints.fellBack)
+            assertNull(run(tree(true, "广告投放").first, true).first)
+            val (changed, _) = tree(false)
+            val other = changed.add(ExclusionNode())
+            other.add(ExclusionNode("广告"))
+            assertSame(other, run(changed, true).first)
+            changed.children.removeAt(205)
+            assertSame(other, run(changed, true).first)
+        }
+    }
+
+    @Test fun candidatePathBoundsAndReadFailuresPreserveNormalTraversal() {
+        val paths = CandidatePaths(Any(), 1, 1)
+        paths.remember(0, 1, { it }, { 0 })
+        paths.remember(0, 1, { 0 }, { MAX_CHILD_SIZE })
+        assertEquals(0, paths.size)
+        for (i in 1..3) paths.remember(0, i, { 0 }, { it - 1 })
+        assertEquals(2, paths.size)
+        assertEquals(2, paths.prioritize(0, sequenceOf(9)) { _, index -> index + 1 }.first { it != 1 })
+        assertEquals(9, paths.prioritize(0, sequenceOf(9)) { _, _ -> 0 }.first())
+        assertEquals(9, paths.prioritize(0, sequenceOf(9)) { _, _ ->
+            throw MatchQueryIncomplete(MatchQueryIncompleteReason.ChildUnavailable) }.first())
+        assertThrows(CancellationException::class.java) {
+            paths.prioritize(0, sequenceOf(9)) { _, _ -> throw CancellationException() }.first()
+        }
+        assertThrows(MatchQueryIncomplete::class.java) {
+            paths.prioritize(0, sequence { throw MatchQueryIncomplete(MatchQueryIncompleteReason.ChildUnavailable) }) { _, _ -> null }.first()
+        }
+    }
+
+    @Test fun firstHitSkipsUnreadSiblingsButFullTraversalPreservesDepthOrderAndCycles() {
+        val root = ExclusionNode()
+        val first = root.add(ExclusionNode("first"))
+        val nested = first.add(ExclusionNode("nested"))
+        nested.children.add(root)
+        repeat(200) { root.add(ExclusionNode("body")) }
+        val adapter = ExclusionAdapter()
+        assertSame(first, adapter.querySelector(root, exclusionSelector("[text=\"first\"]")))
+        assertEquals(1, adapter.childReads)
+        adapter.childReads = 0
+        assertSame(nested, adapter.querySelector(root, exclusionSelector("[text=\"nested\"]")))
+        assertEquals(2, adapter.childReads)
+        adapter.childReads = 0
+        assertEquals(listOf(first, nested) + root.children.drop(1), adapter.getDescendants(root).toList())
+        assertEquals(203, adapter.childReads)
+    }
+
+    @Test fun articleMenuBundledRulesKeepVetoesAndScopeInAllModes() {
+        val loaded = GkdNativeLoader.load(File("src/main/assets/gkd.json5").readText())
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten() + loaded.global,
+            RuleRuntime(now = { now }), { null }, { _, _ -> true })
+        val rules = graph.summary("com.tencent.mm").appIdToRules.getValue("com.tencent.mm")
+        val menus = rules.filter { it.g.group.key == 35 && (it.key == 20 || it.key == 25) }
+        assertEquals(listOf(20, 25), menus.map { it.key })
+        for (rule in menus) {
+            assertEquals(listOf(0), rule.parameters.preKeys.toList())
+            assertFalse(rule.matchOptions.fastQuery)
+            val word = if (rule.key == 20) "关闭此广告" else "不感兴趣"
+            val root = ExclusionNode()
+            repeat(200) { root.add(ExclusionNode("body")) }
+            val menu = root.add(ExclusionNode(word))
+            for (mode in listOf("normal", "explained", "recorded")) {
+                val adapter = ExclusionAdapter()
+                fun match(): ExclusionNode? {
+                    val diagnostics = MatchDiagnostics()
+                    val session = diagnostics.start(MatchTimingPolicy(), detailed = true, recordQueries = true, recordSystem = true)
+                    if (mode == "recorded") return li.gkd.app.matching.diagnostics.recordRuleQuery(
+                        rule, root, { root }, adapter, diagnostics, session, 1, true, batchTextExclusions = true).also {
+                        val plan = diagnostics.export(session.id).queryRecordings.single().plan
+                        assertFalse(plan.uniqueTextCandidate || plan.exclusionTextCandidates || plan.precheckRootTextExclusions)
+                        assertFalse(plan.fastQuery)
+                    }
+                    val observer = li.gkd.app.matching.diagnostics.RuleSelectorDiagnostics<ExclusionNode>(
+                        diagnostics, session.id, 1, rule.matchIdentity())
+                    fun query(at: ExclusionNode, selector: li.gkd.selector.Selector) = querySingleSelector(
+                        at, selector, { root }, adapter, rule.matchOptions, true,
+                        observer.takeIf { mode == "explained" })
+                    return if (mode == "normal") matchRuleSelectors(rule, root, { root }, ::query,
+                        batchTextExclusions = true)
+                    else li.gkd.app.matching.diagnostics.matchRuleSelectorsExplained(rule, root, { root },
+                        ::query, observer, batchTextExclusions = true)
+                }
+                assertSame(mode, menu, match())
+                assertEquals(0, adapter.indexCalls)
+                assertEquals(mode, if (rule.key == 20) 201 else 402, adapter.childReads)
+                if (rule.key == 25) for (label in listOf("关闭此广告", "感谢你的反馈")) {
+                    val veto = root.add(ExclusionNode(label))
+                    assertNull(mode, match())
+                    root.children.remove(veto)
                 }
             }
         }
     }
-    @Test fun articleRootVetoRejectsBeforePositiveTraversalInRecordedQueries() {
-        val rule = catalog("""{matches:'[text="ad"]',excludeMatches:'[text="不感兴趣"][visibleToUser=true]'}""", emptyList())
+
+    @Test fun articleFeedbackKeepsLastStepThroughLateMenuAndQueuedEntryEvents() = runBlocking {
+        val pkg = "com.tencent.mm"
+        val loaded = GkdNativeLoader.load(File("src/main/assets/gkd.json5").readText())
+        var clock = now
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten(),
+            RuleRuntime(now = { clock }), { null }, { _, _ -> true })
+        val group = graph.summary(pkg).appIdToRules.getValue(pkg).filter { it.g.group.key == 35 }
+        val top = TopActivity(pkg, "$pkg.plugin.webview.ui.tools.MMWebViewUI")
+        val snapshot = ForegroundRuleSnapshot(top, false, RuleSummary(appIdToRules = mapOf(pkg to group)))
+        val actions = mutableListOf<Int>()
+        val queries = mutableListOf<Int>()
+        var visible = setOf<Int>()
+        var rootOnly = false
+        val nodes = object : RuleQueryNodes<Int> {
+            override suspend fun root(): Int {
+                check(rootOnly) { "no additional window traversal" }
+                return 1
+            }
+            override fun appId(node: Int) = pkg
+            override suspend fun refresh(node: Int) = node
+            override suspend fun match(rule: ResolvedRule, node: Int): Int? {
+                queries.add(checkNotNull(rule.key))
+                return node.takeIf { rule.key in visible }
+            }
+            override suspend fun perform(rule: ResolvedRule, node: Int): ActionResult {
+                actions.add(checkNotNull(rule.key))
+                if (rule.key == 25) clock += 2_200
+                return ActionResult("clickCenter", true)
+            }
+        }
+        val page = Any()
+        var feedback: ArticleFeedback? = null
+        val policy = MatchTimingPolicy()
+        suspend fun event(time: Long, labels: Set<Int>, sourceTime: Long = time) {
+            clock = time
+            visible = labels
+            queries.clear()
+            val deferred = feedback?.deferredEntry(snapshot, page, 3301, sourceTime, clock, policy.followUpWindowMillis) {
+                graph.identities[it]
+            }
+            val extra = if (rootOnly) snapshot else ForegroundRuleSnapshot(blockMatch = false)
+            queryGkdWithSupplements(MatchWork(time, policy, MatchDiagnostics()) { true },
+                snapshot, extra, nodes, if (rootOnly) null else 2, { true },
+                { _, _, _ -> fail("no new timer") }, {}, { rule, _, _ ->
+                    rule.trigger()
+                    feedback = ArticleFeedback.committed(graph.identities[rule], rule, page, 3301, clock)
+                }, deferredArticleEntry = deferred, modelOf = { graph.identities[it] })
+        }
+        event(now, setOf(0))
+        // Step 25 started while 0 was cooling, but the scan outlasted the entry cooldown.
+        event(now + 200, setOf(25))
+        assertEquals(listOf(0, 25), actions)
+        event(now + 2_468, setOf(0))
+        assertEquals(listOf(50), queries)
+        rootOnly = true
+        event(now + 2_550, setOf(0), sourceTime = 0)
+        assertEquals(listOf(50), queries) // No fall-through to a second copy in the supplement tier.
+        rootOnly = false
+        event(now + 2_683, setOf(0, 50))
+        assertEquals(listOf(0, 25, 50), actions)
+        event(now + 2_684, setOf(0), sourceTime = now + 2_522)
+        assertEquals(listOf(0, 25, 50), actions)
+        event(now + 2_835, setOf(0))
+        assertEquals(listOf(0, 25, 50, 0), actions)
+    }
+
+    @Test fun articleFeedbackRespectsPageWindowDeadlineAndEnabledMainRules() {
+        val pkg = "com.tencent.mm"
+        val loaded = GkdNativeLoader.load(File("src/main/assets/gkd.json5").readText())
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten(),
+            RuleRuntime(now = { now }), { null }, { _, _ -> true })
+        val group = graph.summary(pkg).appIdToRules.getValue(pkg).filter { it.g.group.key == 35 }
+        val top = TopActivity(pkg, "$pkg.plugin.webview.ui.tools.MMWebViewUI")
+        fun snapshot(rules: List<AppRule>) = ForegroundRuleSnapshot(top, false,
+            RuleSummary(appIdToRules = mapOf(pkg to rules)))
+        val all = snapshot(group)
+        val page = Any()
+        val menu = group.single { it.key == 25 }
+        val model = checkNotNull(graph.identities[menu])
+        val aux = model.copy(nativeSourceKey = "aux:seed-1")
+        assertNull(ArticleFeedback.committed(aux, menu, page, 3303, now))
+        assertNull(ArticleFeedback.committed(model, menu, page, -1, now))
+        val pending = checkNotNull(ArticleFeedback.committed(model, menu, page, 3303, now))
+        fun select(snapshot: ForegroundRuleSnapshot = all, token: Any = page, window: Int? = 3303,
+            elapsed: Long = 100, sourceTime: Long = 0, state: ArticleFeedback = pending) =
+            state.deferredEntry(snapshot, token, window, sourceTime, now + elapsed, 3000) { graph.identities[it] }
+        assertNull(select()) // No successful prerequisite yet.
+        menu.trigger()
+        val entry = group.single { it.key == 0 }
+        assertSame(entry, select(elapsed = 2999))
+        assertNull(select(token = Any()))
+        assertNull(select(window = 3304))
+        assertNull(select(window = null))
+        assertNull(select(elapsed = 3000))
+        val noLast = snapshot(group.filterNot { it.key == 50 })
+        assertNull(select(noLast))
+        val close = group.single { it.key == 20 }
+        val closed = checkNotNull(ArticleFeedback.committed(graph.identities[close], close, page, 3303, now))
+        assertSame(entry, select(sourceTime = now - 1, state = closed))
+        assertNull(select(sourceTime = now + 1, state = closed))
+        assertNull(select(state = closed))
+    }
+
+    @Test fun articleMenuBundledSecondStepMeasuresBothBranchesAndKeepsClosePriority() = runBlocking {
+        val pkg = "com.tencent.mm"
+        val loaded = GkdNativeLoader.load(File("src/main/assets/gkd.json5").readText())
+        suspend fun checkMenu(labels: List<String>, expected: Int?, expectedReads: Int) {
+            val root = ExclusionNode()
+            repeat(200) { root.add(ExclusionNode("body")) }
+            val buttons = labels.map { root.add(ExclusionNode(it)) }
+            val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten() + loaded.global,
+                RuleRuntime(now = { now }), { null }, { _, _ -> true })
+            val group = graph.summary(pkg).appIdToRules.getValue(pkg).filter { it.g.group.key == 35 }
+            group.single { it.key == 0 }.trigger()
+            val snapshot = ForegroundRuleSnapshot(TopActivity(pkg, "$pkg.plugin.webview.ui.tools.MMWebViewUI"), false,
+                RuleSummary(appIdToRules = mapOf(pkg to group.filter { it.key == 20 || it.key == 25 })))
+            val adapter = ExclusionAdapter()
+            val diagnostics = MatchDiagnostics()
+            val session = diagnostics.start(MatchTimingPolicy(), detailed = true, recordQueries = true, recordSystem = true)
+            val checked = arrayListOf<Int>()
+            val actions = arrayListOf<Int>()
+            val nodes = object : RuleQueryNodes<ExclusionNode> {
+                override suspend fun root() = root
+                override fun appId(node: ExclusionNode) = pkg
+                override suspend fun refresh(node: ExclusionNode) = node
+                override suspend fun match(rule: ResolvedRule, node: ExclusionNode): ExclusionNode? {
+                    assertSame(root, node)
+                    checked.add(checkNotNull(rule.key))
+                    return li.gkd.app.matching.diagnostics.recordRuleQuery(rule, node, { root }, adapter,
+                        diagnostics, session, 1, true, batchTextExclusions = rule.key == 25)
+                }
+                override suspend fun perform(rule: ResolvedRule, node: ExclusionNode): ActionResult {
+                    assertSame(buttons.first { it.text == if (rule.key == 20) "关闭此广告" else "不感兴趣" }, node)
+                    actions.add(checkNotNull(rule.key))
+                    return ActionResult("clickNode", true)
+                }
+            }
+            queryGkdWithSupplements(MatchWork(1, MatchTimingPolicy(), diagnostics) { true }, snapshot,
+                ForegroundRuleSnapshot(blockMatch = false), nodes, root, { true },
+                { _, _, _ -> fail("unexpected delay") }, {}, { rule, _, _ -> rule.trigger() },
+                modelOf = { graph.identities[it] })
+            assertEquals(if (expected == 20) listOf(20) else listOf(20, 25), checked)
+            assertEquals(listOfNotNull(expected), actions)
+            val headers = diagnostics.export(session.id).queryRecordings.map {
+                val evidence = li.gkd.app.matching.diagnostics.MatchQueryEvidence(it)
+                evidence.releaseDetails()
+                evidence.snapshot()
+            }
+            val summaries = li.gkd.app.matching.diagnostics.querySummarySections(headers)
+                .getValue("querySummaries").jsonArray
+            assertEquals(checked.size, summaries.size)
+            for (item in summaries) {
+                val summary = item.jsonObject
+                assertFalse(summary.getValue("detailsRetained").jsonPrimitive.boolean)
+                assertFalse("textCandidatePath" in summary || "positiveDurationNanos" in summary)
+            }
+            assertEquals(0, adapter.indexCalls)
+            assertEquals(labels.toString(), expectedReads, adapter.childReads)
+        }
+        val close = "关闭此广告"
+        val dislike = "不感兴趣"
+        checkMenu(listOf(close), 20, 201)
+        checkMenu(listOf(dislike), 25, 201 * 3)
+        checkMenu(listOf(dislike, close), 20, 202)
+        checkMenu(listOf(close, dislike), 20, 201)
+        checkMenu(listOf(dislike, "感谢你的反馈"), null, 202 + 201 + 202)
+    }
+
+    @Test fun rootScopedMenuVetoesShareOneCompleteTraversalInAllModes() {
+        val rule = catalog("""{matches:'[text="不感兴趣"][visibleToUser=true]',excludeMatches:['[text="感谢你的反馈"][visibleToUser=true]','[text="关闭此广告"][visibleToUser=true]']}""", emptyList())
             .summary("app.test").appIdToRules.getValue("app.test").single()
         val root = ExclusionNode()
         repeat(200) { root.add(ExclusionNode("body")) }
         val menu = root.add(ExclusionNode("不感兴趣"))
-        val adapter = ExclusionAdapter().apply { indexed = listOf(menu) }
-        val diagnostics = MatchDiagnostics()
-        val session = diagnostics.start(MatchTimingPolicy(), detailed = true, recordQueries = true, recordSystem = true)
-        assertNull(li.gkd.app.matching.diagnostics.recordRuleQuery(rule, root, { root }, adapter,
-            diagnostics, session, 1, true, rootExclusions = true, precheckRootTextExclusions = true))
-        assertEquals("a verified root veto must not enumerate the positive scope", 0, adapter.childReads)
-        assertEquals(listOf("不感兴趣"), adapter.indexTerms)
-        assertTrue(diagnostics.export(session.id).queryRecordings.single().plan.precheckRootTextExclusions)
-    }
-
-    private fun matchRootVeto(rule: ResolvedRule, source: ExclusionNode, root: ExclusionNode,
-        adapter: ExclusionAdapter, mode: String, enabled: Boolean = true, rootExclusions: Boolean = true): ExclusionNode? {
-        fun query(at: ExclusionNode, selector: li.gkd.selector.Selector) =
-            querySingleSelector(at, selector, { root }, adapter, rule.matchOptions, true)
-        fun excluded(at: ExclusionNode, selector: li.gkd.selector.Selector) =
-            querySingleSelector(at, selector, { root }, adapter, rule.matchOptions, true, existenceOnly = true)
-        val candidates: ((ExclusionNode, li.gkd.selector.Selector) -> ExclusionNode?)? =
-            if (!enabled) null else { at, selector -> queryTextExclusionCandidate(at, selector, adapter, rule.matchOptions) }
-        if (mode == "normal") return matchRuleSelectors(rule, source, { root }, ::query,
-            rootExclusions = rootExclusions, exclusionQuery = ::excluded, exclusionCandidateQuery = candidates)
-        val diagnostics = MatchDiagnostics()
-        val session = diagnostics.start(MatchTimingPolicy(), detailed = true, recordQueries = true, recordSystem = true)
-        if (mode == "explained") return li.gkd.app.matching.diagnostics.matchRuleSelectorsExplained(
-            rule, source, { root }, ::query, li.gkd.app.matching.diagnostics.RuleSelectorDiagnostics(
-                diagnostics, session.id, 1, rule.matchIdentity()), rootExclusions = rootExclusions,
-            exclusionQuery = ::excluded, exclusionCandidateQuery = candidates)
-        return li.gkd.app.matching.diagnostics.recordRuleQuery(rule, source, { root }, adapter,
-            diagnostics, session, 1, true, rootExclusions = rootExclusions, precheckRootTextExclusions = enabled).also {
-                val plan = diagnostics.export(session.id).queryRecordings.single().plan
-                assertEquals(enabled && rootExclusions && !rule.matchOptions.fastQuery, plan.precheckRootTextExclusions)
+        for (mode in listOf("normal", "explained", "recorded")) {
+            fun match(adapter: ExclusionAdapter): ExclusionNode? {
+                val diagnostics = MatchDiagnostics()
+                val session = diagnostics.start(MatchTimingPolicy(), recordQueries = true, recordSystem = true)
+                if (mode == "recorded") return li.gkd.app.matching.diagnostics.recordRuleQuery(
+                    rule, menu, { root }, adapter, diagnostics, session, 1, true,
+                    rootExclusions = true, batchTextExclusions = true).also {
+                        assertTrue(diagnostics.export(session.id).queryRecordings.single().plan.batchTextExclusions)
+                    }
+                fun query(at: ExclusionNode, selector: li.gkd.selector.Selector) =
+                    querySingleSelector(at, selector, { root }, adapter, rule.matchOptions, true)
+                return if (mode == "normal") matchRuleSelectors(rule, menu, { root }, ::query,
+                    rootExclusions = true, batchTextExclusions = true)
+                else li.gkd.app.matching.diagnostics.matchRuleSelectorsExplained(rule, menu, { root }, ::query,
+                    li.gkd.app.matching.diagnostics.RuleSelectorDiagnostics(diagnostics, session.id, 1, rule.matchIdentity()),
+                    rootExclusions = true, batchTextExclusions = true)
             }
-    }
-
-    @Test fun rootVetoPrecheckSkipsPositiveReadsInEveryModeAndBothExclusionGroups() {
-        for (group in listOf("excludeMatches", "excludeAllMatches")) {
-            val rule = catalog("""{matches:'[text="ad"]',$group:'[text="不感兴趣" || text="与我无关"][visibleToUser=true]'}""", emptyList())
-                .summary("app.test").appIdToRules.getValue("app.test").single()
-            val root = ExclusionNode()
-            val source = root.add(ExclusionNode())
-            repeat(200) { source.add(ExclusionNode("body")) }
-            val menu = root.add(ExclusionNode("不感兴趣"))
-            for (mode in listOf("normal", "explained", "recorded")) {
-                val original = ExclusionAdapter().apply { indexed = listOf(menu) }
-                assertNull(matchRootVeto(rule, source, root, original, mode, enabled = false))
-                assertEquals(200, original.childReads)
-                val optimized = ExclusionAdapter().apply { indexed = listOf(menu, menu) }
-                assertNull(matchRootVeto(rule, source, root, optimized, mode))
-                assertEquals(0, optimized.childReads)
-                assertEquals(listOf("不感兴趣"), optimized.indexTerms) // Stops before the second term.
-                assertSame(root, optimized.indexScopes.single())
+            val adapter = ExclusionAdapter()
+            assertSame(mode, menu, match(adapter))
+            assertEquals(mode, 0, adapter.indexCalls)
+            assertEquals(mode, 201, adapter.childReads)
+            for (label in listOf("关闭此广告", "感谢你的反馈")) {
+                val veto = root.add(ExclusionNode(label))
+                assertNull(mode, match(ExclusionAdapter()))
+                root.children.remove(veto)
             }
         }
     }
 
-    @Test fun rootVetoCandidateMissKeepsNativeFirstTargetAndCompleteRootExclusions() {
-        val rule = catalog("""{matches:'[text="ad"]',excludeMatches:'View[text="不感兴趣"][visibleToUser=true]'}""", emptyList())
-            .summary("app.test").appIdToRules.getValue("app.test").single()
-        val root = ExclusionNode()
-        val first = root.add(ExclusionNode("ad"))
-        val second = root.add(ExclusionNode("ad"))
-        val falseCandidates = listOf(root.add(ExclusionNode(desc = "不感兴趣")),
-            root.add(ExclusionNode("不感兴趣的正文")), root.add(ExclusionNode("不感兴趣", visible = false)))
-        for (mode in listOf("normal", "explained", "recorded")) {
-            for (indexed in listOf(emptyList(), falseCandidates, listOf(second) + falseCandidates)) {
-                val original = ExclusionAdapter().apply { this.indexed = indexed }
-                assertSame(first, matchRootVeto(rule, root, root, original, mode, enabled = false))
-                val optimized = ExclusionAdapter().apply { this.indexed = indexed }
-                assertSame(first, matchRootVeto(rule, root, root, optimized, mode))
-                assertEquals(original.childReads, optimized.childReads)
-                assertEquals(10, optimized.childReads) // Complete positive and negative traversals.
-                assertEquals(listOf("不感兴趣", "不感兴趣"), optimized.indexTerms)
+    @Test fun articleLocalMissDoesNotStartTheBrandTierOrReplayFromRoot() = runBlocking {
+        val pkg = "com.tencent.mm"
+        val loaded = GkdNativeLoader.load(File("src/main/assets/gkd.json5").readText())
+        val graph = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.values.flatten(),
+            RuleRuntime(now = { now }), { null }, { _, _ -> true })
+        val group = graph.summary(pkg).appIdToRules.getValue(pkg).filter { it.g.group.key == 35 }
+        group.single { it.key == 0 }.trigger()
+        val top = TopActivity(pkg, "$pkg.plugin.webview.ui.tools.MMWebViewUI")
+        fun snapshot(rules: List<ResolvedRule>) = ForegroundRuleSnapshot(top, false,
+            RuleSummary(appIdToRules = mapOf(pkg to group.filter { it in rules })))
+        val queries = mutableListOf<Pair<Int?,Int>>()
+        val nodes = object : RuleQueryNodes<Int> {
+            override suspend fun root(): Int = error("no same-event window fallback")
+            override fun appId(node: Int) = pkg
+            override suspend fun refresh(node: Int) = node + 1
+            override suspend fun match(rule: ResolvedRule, node: Int): Int? {
+                queries.add(rule.key to node)
+                return null
             }
-            val unindexedMenu = root.add(ExclusionNode("不感兴趣"))
-            val missing = ExclusionAdapter() // Empty platform candidates cannot prove the veto absent.
-            assertNull(matchRootVeto(rule, root, root, missing, mode))
-            assertTrue(missing.childReads > 0)
-            root.children.remove(unindexedMenu)
+            override suspend fun perform(rule: ResolvedRule, node: Int): ActionResult = error("no target")
         }
+        queryGkdWithSupplements(MatchWork(1, MatchTimingPolicy(), MatchDiagnostics()) { true },
+            snapshot(group.filter { it.key == 20 || it.key == 25 }), snapshot(group.filter { it.key == 20 }),
+            nodes, 7, { true }, { _,_,_ -> }, {}, { _,_,_ -> }, modelOf = { graph.identities[it] })
+        assertEquals(listOf(20 to 7, 25 to 8), queries)
     }
 
-    @Test fun rootVetoPrecheckNeverSuppressesIncompleteOrCancelledReads() {
-        val rule = catalog("""{matches:'[text="ad"]',excludeMatches:'[text="不感兴趣"]'}""", emptyList())
-            .summary("app.test").appIdToRules.getValue("app.test").single()
-        val root = ExclusionNode().apply { add(ExclusionNode("ad")) }
-        for (mode in listOf("normal", "explained", "recorded")) {
-            for (error in listOf(CancellationException("cancel"),
-                MatchNodeReadUnavailable(MatchNodeReadFailure.Timeout),
-                MatchQueryIncomplete(MatchQueryIncompleteReason.ChildUnavailable),
-                MatchQueryIncomplete(MatchQueryIncompleteReason.DescendantLimit))) {
-                val adapter = ExclusionAdapter().apply { indexFailure = error }
-                assertSame(error, assertThrows(error.javaClass) { matchRootVeto(rule, root, root, adapter, mode) })
-                assertEquals(0, adapter.childReads)
-            }
-            val incomplete = ExclusionAdapter().apply { failChild = true }
-            assertThrows(MatchQueryIncomplete::class.java) { matchRootVeto(rule, root, root, incomplete, mode) }
-            assertEquals(listOf("不感兴趣"), incomplete.indexTerms)
-        }
-    }
-
-    @Test fun rootVetoPrecheckIsOptInRootScopedAndRejectsUnsupportedSelectors() {
-        for (mode in listOf("normal", "explained", "recorded")) {
-            val root = ExclusionNode()
-            val source = root.add(ExclusionNode("ad"))
-            val menu = root.add(ExclusionNode("不感兴趣"))
-            val rule = catalog("""{matches:'[text="ad"]',excludeMatches:'[text="不感兴趣"]'}""", emptyList())
-                .summary("app.test").appIdToRules.getValue("app.test").single()
-            val local = ExclusionAdapter()
-            assertSame(source, matchRootVeto(rule, source, root, local, mode, rootExclusions = false))
-            assertTrue(local.indexScopes.isEmpty()) // Native local path does not opt into candidate queries.
-            val disabled = ExclusionAdapter().apply { indexed = listOf(menu) }
-            assertNull(matchRootVeto(rule, root, root, disabled, mode, enabled = false))
-            assertTrue(disabled.childReads > 0)
-            for (selector in listOf("""[desc="不感兴趣"]""", """[text*="不感兴趣"]""",
-                """[text="不感兴趣"] < View""", """!([text="不感兴趣"])""")) {
-                val unsupported = catalog("""{matches:'[text="ad"]',excludeMatches:${JsonPrimitive(selector)}}""", emptyList())
-                    .summary("app.test").appIdToRules.getValue("app.test").single()
-                val adapter = ExclusionAdapter().apply { indexed = listOf(menu) }
-                matchRootVeto(unsupported, root, root, adapter, mode)
-                assertTrue(adapter.indexTerms.isEmpty())
-                assertTrue(adapter.childReads > 0)
-            }
-        }
-    }
-
-    @Test fun rootVetoPrecheckDoesNotRetainEvidenceAcrossQueries() {
-        val rule = catalog("""{matches:'[text="ad"]',excludeMatches:'[text="不感兴趣"]'}""", emptyList())
-            .summary("app.test").appIdToRules.getValue("app.test").single()
-        for (mode in listOf("normal", "explained", "recorded")) {
-            val root = ExclusionNode()
-            val ad = root.add(ExclusionNode("ad"))
-            val menu = root.add(ExclusionNode("不感兴趣"))
-            val adapter = ExclusionAdapter().apply { indexed = listOf(menu) }
-            assertNull(matchRootVeto(rule, root, root, adapter, mode))
-            root.children.remove(menu)
-            adapter.indexed = emptyList()
-            assertSame(ad, matchRootVeto(rule, root, root, adapter, mode))
-            root.add(menu) // A previous candidate miss must not hide the newly visible veto.
-            assertNull(matchRootVeto(rule, root, root, adapter, mode))
-        }
-    }
-
-    @Test fun rootVetoPrecheckKeepsFastQueriesOnTheirOriginalPath() {
-        val rule = catalog("""{fastQuery:true,matches:'[text="ad"]',excludeMatches:'[text="不感兴趣"]'}""", emptyList())
-            .summary("app.test").appIdToRules.getValue("app.test").single()
-        val root = ExclusionNode()
-        val ad = root.add(ExclusionNode("ad"))
-        val menu = root.add(ExclusionNode("不感兴趣"))
-        for (mode in listOf("normal", "explained", "recorded")) {
-            val original = ExclusionAdapter().apply { indexed = listOf(ad, menu) }
-            assertNull(matchRootVeto(rule, root, root, original, mode, enabled = false))
-            val optimized = ExclusionAdapter().apply { indexed = listOf(ad, menu) }
-            assertNull(matchRootVeto(rule, root, root, optimized, mode))
-            assertEquals(original.indexTerms, optimized.indexTerms)
-            assertEquals("ad", optimized.indexTerms.first())
-            assertEquals(original.childReads, optimized.childReads)
-        }
-    }
-
-    @Test fun rootVetoCandidateMissIsRecordedAsNoVetoNotAsCompleteAbsence() {
-        val rule = catalog("""{matches:'[text="ad"]',excludeMatches:'[text="不感兴趣"]'}""", emptyList())
-            .summary("app.test").appIdToRules.getValue("app.test").single()
-        val root = ExclusionNode().apply { add(ExclusionNode("ad")); add(ExclusionNode("不感兴趣")) }
-        val adapter = ExclusionAdapter()
-        val diagnostics = MatchDiagnostics()
-        val session = diagnostics.start(MatchTimingPolicy(), detailed = true, recordQueries = true, recordSystem = true)
-        assertNull(li.gkd.app.matching.diagnostics.recordRuleQuery(rule, root, { root }, adapter,
-            diagnostics, session, 1, true, rootExclusions = true, precheckRootTextExclusions = true))
-        val capture = diagnostics.export(session.id)
-        val reasons = (capture.events + capture.keyEvents).map { it.reason }
-        assertTrue(reasons.contains("excludeMatchesCandidates[0]:no_veto"))
-        assertTrue(reasons.contains("matches[0]:hit"))
-        assertTrue(reasons.contains("excludeMatches[0]:hit"))
-        assertFalse(reasons.contains("excludeMatchesCandidates[0]:miss"))
-        assertTrue(adapter.childReads > 0)
-    }
-
-    @Test fun rootVetoCandidateChecksRootItselfAndRejectsWrongClassWithoutTraversal() {
-        val root = ExclusionNode("不感兴趣")
-        val adapter = ExclusionAdapter()
-        val options = li.gkd.selector.MatchOptions()
-        assertSame(root, queryTextExclusionCandidate(root, exclusionSelector("""[text="不感兴趣"]"""), adapter, options))
-        assertEquals(0, adapter.indexCalls)
-        val body = ExclusionNode()
-        val wrongClass = body.add(ExclusionNode("不感兴趣"))
-        val falseCandidate = ExclusionAdapter().apply { indexed = listOf(wrongClass, wrongClass) }
-        assertNull(queryTextExclusionCandidate(body, exclusionSelector("""TextView[text="不感兴趣"]"""), falseCandidate, options))
-        assertEquals(0, falseCandidate.childReads)
-        assertEquals(listOf("不感兴趣"), falseCandidate.indexTerms)
-    }
-
-    @Test fun rootVetoCandidateStrategyIsWiredWithoutChangingNativeQueriesOrSourceAssets() {
+    @Test fun articleHostSkipsSpeculativeIndexesButKeepsNativeOptionsAndVetoes() {
         val host = File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
-        assertTrue(host.contains("precheckRootTextExclusions = selectorOverride != null"))
-        assertTrue(host.contains("val selectorOverride = model?.let { WechatArticleMatchAdaptation.forRule(it, rule) }"))
+        assertFalse(host.contains("precheckRootTextExclusions = selectorOverride != null"))
+        assertFalse(host.contains("useMenuTextCandidate("))
+        assertTrue(host.contains("exclusionRoot = if (article) ::exclusionRoot else null"))
+        assertTrue(host.contains("requireExclusionRoot(context.rootCache.value,"))
+        assertTrue(host.contains("if (rootAllowed(input.rootEvidence)) queryRootNode() else null"))
+        assertFalse(host.contains("WechatArticleMatchAdaptation"))
         assertFalse(host.contains("precheckRootTextExclusions = article"))
         val context = File("src/main/java/li/gkd/app/matching/query/A11yQueryContext.kt").readText()
-        assertTrue(context.contains("precheckRootTextExclusions: Boolean = false"))
-        assertEquals(2, Regex(Regex.escape("exclusionCandidateQuery = if (!precheckRootTextExclusions)")).findAll(context).count())
-        assertTrue(context.contains("precheckRootTextExclusions = precheckRootTextExclusions"))
+        assertFalse(context.contains("precheckRootTextExclusions"))
+        assertFalse(context.contains("uniqueTextCandidate"))
+        assertFalse(context.contains("exclusionTextCandidates"))
+        assertTrue(context.contains("querySelfOrSelector(target, selector, rule.matchOptions)"))
         val matcher = File("src/main/java/li/gkd/app/matching/query/RuleSelectorMatcher.kt").readText()
-        assertTrue(matcher.contains("precheckExclusions = rootExclusions && !rule.matchOptions.fastQuery && exclusionCandidateQuery != null"))
-        assertTrue(matcher.contains("else \"no_veto\""))
+        assertFalse(matcher.contains("getFastQueryDescendants"))
+        assertFalse(matcher.contains("precheckExclusions"))
     }
 
     private fun exclusionSelector(raw: String = """[text="不感兴趣" || text="与我无关" || text="感谢你的反馈"][visibleToUser=true]""") =
@@ -741,87 +1280,65 @@ class GkdNativePrimaryTest {
         fun query(at: ExclusionNode, selector: li.gkd.selector.Selector) =
             querySingleSelector(at,selector,{root},adapter,rule.matchOptions,true)
         assertSame(ad,matchRuleSelectors(rule,root,{root},::query))
-        assertEquals(603,adapter.childReads) // original eager positive scan plus two complete exclusion scans
+        assertEquals(1 + 201 * 2,adapter.childReads) // first hit plus two complete exclusion scans
         adapter.childReads=0
         assertSame(ad,matchRuleSelectors(rule,root,{root},::query,batchTextExclusions=true))
-        assertEquals(402,adapter.childReads) // same positive pass; exclusions now share one complete scan
+        assertEquals(1 + 201,adapter.childReads) // same positive pass; exclusions now share one complete scan
         adapter.childReads=0
         val diagnostics=MatchDiagnostics()
         val session=diagnostics.start(MatchTimingPolicy(),detailed=true,recordQueries=true,recordSystem=true)
         assertSame(ad,li.gkd.app.matching.diagnostics.recordRuleQuery(rule,root,{root},adapter,
             diagnostics,session,1,true,batchTextExclusions=true))
-        assertEquals(402,adapter.childReads)
+        assertEquals(1 + 201,adapter.childReads)
         val plan=diagnostics.export(session.id).queryRecordings.single().plan
         assertTrue(plan.batchTextExclusions)
         assertEquals(1,plan.excludeMatches.size)
         assertEquals(2,rule.excludeMatches.size) // source subscription remains untouched
-        // Product opt-in must reach the real normal and recording query paths.
         val source=File("src/main/java/li/gkd/app/matching/query/A11yQueryContext.kt").readText()
-        assertTrue(source.contains("batchTextExclusions = batchTextExclusions"))
+        assertEquals(3, source.split("batchTextExclusions = batchTextExclusions,").size - 1)
+        val host = File("src/main/java/com/sheepskip/app/engine/GkdExecutionHost.kt").readText()
+        assertTrue(host.contains("batchTextExclusions = menu && model?.key == 25"))
+        assertTrue(host.contains("context.beforeChildRead = null"))
     }
 
     private fun matchArticleExclusions(rule: ResolvedRule, scope: ExclusionNode, root: ExclusionNode,
         adapter: ExclusionAdapter, mode: String, enabled: Boolean = true): ExclusionNode? {
         fun query(at: ExclusionNode, selector: li.gkd.selector.Selector) =
             querySingleSelector(at,selector,{root},adapter,rule.matchOptions,true)
-        fun excluded(at: ExclusionNode, selector: li.gkd.selector.Selector) =
-            querySingleSelector(at,selector,{root},adapter,rule.matchOptions,true,existenceOnly=true)
         if (mode == "normal") return matchRuleSelectors(rule,scope,{root},::query,
-            exclusionQuery=::excluded,batchTextExclusions=enabled)
+            batchTextExclusions=enabled)
         val diagnostics=MatchDiagnostics()
         val session=diagnostics.start(MatchTimingPolicy(),detailed=true,recordQueries=true,recordSystem=true)
         if (mode == "explained") return li.gkd.app.matching.diagnostics.matchRuleSelectorsExplained(
             rule,scope,{root},::query,li.gkd.app.matching.diagnostics.RuleSelectorDiagnostics(
                 diagnostics,session.id,1,rule.matchIdentity()),
-            exclusionQuery=::excluded,batchTextExclusions=enabled)
+            batchTextExclusions=enabled)
         return li.gkd.app.matching.diagnostics.recordRuleQuery(rule,scope,{root},adapter,
             diagnostics,session,1,true,batchTextExclusions=enabled).also {
             val plan=diagnostics.export(session.id).queryRecordings.single().plan
             assertFalse(plan.rootExclusions)
-            assertEquals(enabled && !rule.matchOptions.fastQuery,plan.exclusionTextCandidates)
+            assertFalse(plan.exclusionTextCandidates)
         }
     }
 
-    @Test fun articleBatchedExclusionCandidatesAvoidSiblingReadsInAllQueryModes() {
-        for (group in listOf("excludeMatches","excludeAllMatches")) {
-            val rule=catalog("""{matches:'[text="ad"]',$group:['[text="感谢你的反馈"][visibleToUser=true]','[text="关闭此广告"][visibleToUser=true]']}""",emptyList())
-                .summary("app.test").appIdToRules.getValue("app.test").single()
-            val root=ExclusionNode()
-            val source=root.add(ExclusionNode("ad"))
-            repeat(200) { source.add(ExclusionNode("正文")) }
-            val menu=source.add(ExclusionNode("关闭此广告"))
-            for (mode in listOf("normal","explained","recorded")) {
-                val old=ExclusionAdapter().apply { indexed=listOf(menu) }
-                assertNull(matchArticleExclusions(rule,source,root,old,mode,enabled=false))
-                assertEquals(402,old.childReads) // Two independent exclusion traversals.
-                assertEquals(0,old.indexCalls)
-                val optimized=ExclusionAdapter().apply { indexed=listOf(menu) }
-                assertNull(matchArticleExclusions(rule,source,root,optimized,mode))
-                assertEquals("verified veto skips sibling enumeration: $mode",0,optimized.childReads)
-                assertEquals(listOf("感谢你的反馈","关闭此广告"),optimized.indexTerms)
-            }
-        }
-    }
-
-    @Test fun articleBatchedExclusionCandidateMissKeepsCompleteTraversalAndFirstTarget() {
+    @Test fun articleBatchedExclusionKeepsCompleteTraversalAndFirstTarget() {
         val rule=catalog("""{matches:'[text="ad"]',excludeMatches:['[text="one"][visibleToUser=true]','[text="two"][visibleToUser=true]']}""",emptyList())
             .summary("app.test").appIdToRules.getValue("app.test").single()
         val root=ExclusionNode()
         val first=root.add(ExclusionNode("ad"))
-        val second=root.add(ExclusionNode("ad"))
-        val falseCandidates=listOf(root.add(ExclusionNode(desc="one")),
-            root.add(ExclusionNode("two body")),root.add(ExclusionNode("one",visible=false)))
+        root.add(ExclusionNode("ad"))
+        root.add(ExclusionNode(desc="one"))
+        root.add(ExclusionNode("two body"))
+        root.add(ExclusionNode("one", visible=false))
         for (mode in listOf("normal","explained","recorded")) {
-            for (candidates in listOf(emptyList(),falseCandidates,listOf(second)+falseCandidates)) {
-                val adapter=ExclusionAdapter().apply { indexed=candidates }
-                assertSame(first,matchArticleExclusions(rule,root,root,adapter,mode))
-                assertEquals(10,adapter.childReads) // Same eager positive pass and complete veto pass.
-                assertEquals(listOf("one","two"),adapter.indexTerms)
-            }
+            val adapter = ExclusionAdapter()
+            assertSame(first, matchArticleExclusions(rule, root, root, adapter, mode))
+            assertEquals(1 + 5, adapter.childReads)
+            assertEquals(0, adapter.indexCalls)
         }
     }
 
-    @Test fun articleBatchedExclusionCandidatesKeepFailuresAndScope() {
+    @Test fun articleBatchedExclusionsKeepFailuresAndScope() {
         val rule=catalog("""{matches:'[text="ad"]',excludeMatches:['[text="one"]','[text="two"]']}""",emptyList())
             .summary("app.test").appIdToRules.getValue("app.test").single()
         val root=ExclusionNode()
@@ -831,60 +1348,23 @@ class GkdNativePrimaryTest {
             val local=ExclusionAdapter()
             assertSame(source,matchArticleExclusions(rule,source,root,local,mode))
             assertEquals(1,local.childReads)
-            assertSame(source,local.indexScopes.single())
+            assertEquals(0, local.indexCalls)
             for (failure in listOf(CancellationException("cancel"),
                 MatchNodeReadUnavailable(MatchNodeReadFailure.Timeout),
                 MatchQueryIncomplete(MatchQueryIncompleteReason.ChildLimit),
                 MatchQueryIncomplete(MatchQueryIncompleteReason.DescendantLimit))) {
-                val adapter=ExclusionAdapter().apply { indexFailure=failure }
+                val adapter = object : ExclusionAdapter() {
+                    override fun getChild(node: ExclusionNode, index: Int): ExclusionNode? = throw failure
+                }
                 assertSame(failure,assertThrows(failure.javaClass) {
                     matchArticleExclusions(rule,source,root,adapter,mode)
                 })
-                assertEquals(0,adapter.childReads)
             }
             val incomplete=ExclusionAdapter().apply { failChild=true }
             assertThrows(MatchQueryIncomplete::class.java) {
                 matchArticleExclusions(rule,source,root,incomplete,mode)
             }
-            assertEquals(1,incomplete.indexCalls)
-        }
-    }
-
-    @Test fun literalOrExclusionCandidatesAreVerifiedDeduplicatedAndLazy() {
-        val selector=exclusionSelector("""([text="one"][visibleToUser=true]) || (([text="one"]) || (View[text="two"][visibleToUser=true]))""")
-        val root=ExclusionNode()
-        repeat(200) { root.add(ExclusionNode("body")) }
-        val menu=root.add(ExclusionNode("two"))
-        val adapter=ExclusionAdapter().apply { indexed=listOf(menu) }
-        assertSame(menu,querySingleSelector(root,selector,{root},adapter,li.gkd.selector.MatchOptions(),true,existenceOnly=true))
-        assertEquals(listOf("one","two"),adapter.indexTerms)
-        assertEquals(0,adapter.childReads)
-        val normal=ExclusionAdapter().apply { indexed=listOf(menu) }
-        assertSame(menu,querySingleSelector(root,selector,{root},normal,li.gkd.selector.MatchOptions(),true))
-        assertEquals(0,normal.indexCalls) // A positive target keeps its original DFS order.
-        assertEquals(201,normal.childReads)
-    }
-
-    @Test fun literalOrExclusionCandidatesStillValidateNodeClassAndVisibility() {
-        val root=ExclusionNode()
-        val wrongClass=root.add(ExclusionNode("two"))
-        val hidden=root.add(ExclusionNode("one",visible=false))
-        val selector=exclusionSelector("""([text="one"][visibleToUser=true]) || (TextView[text="two"][visibleToUser=true])""")
-        val adapter=ExclusionAdapter().apply { indexed=listOf(wrongClass,hidden) }
-        assertNull(querySingleSelector(root,selector,{root},adapter,li.gkd.selector.MatchOptions(),true,existenceOnly=true))
-        assertEquals(listOf("one","two"),adapter.indexTerms)
-        assertEquals(2,adapter.childReads)
-    }
-
-    @Test fun literalOrExclusionCandidatesRejectEveryUnsupportedBranch() {
-        val root=ExclusionNode().apply { add(ExclusionNode("body")) }
-        for (branch in listOf("[desc=\"two\"]","[text*=\"two\"]",
-            "[text=\"two\"][parent.text=null]","[text=\"two\"] < View",
-            "!([text=\"two\"])","([text=\"two\"]) && ([text=\"one\"])")) {
-            val adapter=ExclusionAdapter()
-            querySingleSelector(root,exclusionSelector("([text=\"one\"]) || ($branch)"),{root},
-                adapter,li.gkd.selector.MatchOptions(),true,existenceOnly=true)
-            assertEquals("all branches must be safe: $branch",0,adapter.indexCalls)
+            assertEquals(0,incomplete.indexCalls)
         }
     }
 
@@ -901,6 +1381,7 @@ class GkdNativePrimaryTest {
             assertEquals(rejected,querySingleSelector(root,combined,{root},adapter,li.gkd.selector.MatchOptions(),true)!=null)
         }
         for (raw in listOf("[text*=\"first\"]","[parent.text=\"first\"]",
+            "[visibleToUser=true]", "[text=\"\"]", "[text=\"first\" || desc=\"second\"]",
             "[text=\"first\"][index=1]","[text=\"first\"] < View")) {
             val unsupported=listOf(selectors[0],exclusionSelector(raw))
             assertSame(unsupported,textExclusionQueries(unsupported,true))
@@ -933,152 +1414,23 @@ class GkdNativePrimaryTest {
         }
     }
 
-    @Test fun existenceOnlyExclusionIndexFindsVerifiedMenuWithoutReadingItsSiblingTree() {
-        val root = ExclusionNode()
-        repeat(1000) { root.add(ExclusionNode("正文$it")) }
-        val menu = root.add(ExclusionNode("不感兴趣"))
-        val selector = exclusionSelector()
-        val adapter = ExclusionAdapter().apply { indexed = listOf(menu) }
-        val options = li.gkd.selector.MatchOptions(fastQuery=false)
-        assertSame(menu, querySingleSelector(root,selector,{ root },adapter,options,true))
-        assertTrue("native/default query retains its traversal", adapter.childReads >= 1001)
-        assertEquals(0,adapter.indexCalls)
-        adapter.childReads = 0
-        assertSame(menu, querySingleSelector(root,selector,{ root },adapter,options,true,existenceOnly=true))
-        assertEquals("only a verified positive index hit may skip traversal",0,adapter.childReads)
-        assertEquals(1,adapter.indexCalls)
-        assertEquals("a positive first word never queries later words",listOf("不感兴趣"),adapter.indexTerms)
-    }
-    @Test fun existenceOnlyExclusionIndexMissAndFalseCandidatesStillUseCompleteTraversal() {
-        val root = ExclusionNode()
-        val description = root.add(ExclusionNode(desc="不感兴趣"))
-        val substring = root.add(ExclusionNode("不感兴趣的正文"))
-        val hidden = root.add(ExclusionNode("不感兴趣",visible=false))
-        val menu = root.add(ExclusionNode("不感兴趣"))
-        val options = li.gkd.selector.MatchOptions()
-        for (candidates in listOf(emptyList(),listOf(description,substring,hidden))) {
-            val adapter = ExclusionAdapter().apply { indexed=candidates }
-            assertSame(menu,querySingleSelector(root,exclusionSelector(),{ root },adapter,options,true,existenceOnly=true))
-            assertTrue("index absence/false positives cannot establish absence",adapter.childReads >= 4)
-            assertEquals(1,adapter.indexCalls)
-            assertEquals(listOf("不感兴趣","与我无关","感谢你的反馈"),adapter.indexTerms)
-        }
-        root.children.remove(menu)
-        val absent = ExclusionAdapter()
-        assertNull(querySingleSelector(root,exclusionSelector(),{ root },absent,options,true,existenceOnly=true))
-        assertTrue(absent.childReads >= 3)
-    }
-    @Test fun existenceOnlyExclusionLiteralTermsAreLazyAndRespectLocalVisibilityFilters() {
-        val words = listOf("不感兴趣","与我无关","感谢你的反馈")
-        for ((index,word) in words.withIndex()) {
-            val root = ExclusionNode()
-            val menu = root.add(ExclusionNode(word))
-            for (source in listOf(
-                "[text=\"$word\"]", "[visibleToUser=true][text=\"$word\"]",
-                "View[text=\"不感兴趣\" || text=\"与我无关\" || text=\"感谢你的反馈\"][visibleToUser=true]")) {
-                val adapter = ExclusionAdapter().apply { indexed=listOf(menu) }
-                assertSame(menu,querySingleSelector(root,exclusionSelector(source),{ root },adapter,
-                    li.gkd.selector.MatchOptions(),true,existenceOnly=true))
-                assertEquals(0,adapter.childReads)
-                assertEquals(if (source.startsWith("View")) words.take(index+1) else listOf(word),adapter.indexTerms)
-            }
-        }
-    }
-    @Test fun existenceOnlyExclusionIndexDoesNotAccelerateNonlocalOrNonliteralSelectors() {
-        val root = ExclusionNode()
-        root.add(ExclusionNode("不感兴趣"))
-        val unsupported = listOf(
-            "[text^=\"不感\"]", "[text*=\"感兴趣\"]", "[text$=\"兴趣\"]", "[text~=\".*兴趣\"]",
-            "[text!=\"其他\"]", "[text=null]", "[text=\"\"]", "[desc=\"不感兴趣\"]",
-            "[text=\"不感兴趣\"] < [childCount=1]", "([text=\"不感兴趣\"]) || ([desc=\"其他\"])",
-            "!([text=\"不感兴趣\"])", "[text=\"不感兴趣\"][parent.text=null]",
-            "[text=\"不感兴趣\"][visibleToUser=false]", "[text=\"不感兴趣\"][text.length<10]")
-        for (raw in unsupported) {
-            val adapter = ExclusionAdapter()
-            querySingleSelector(root,exclusionSelector(raw),{ root },adapter,li.gkd.selector.MatchOptions(),true,existenceOnly=true)
-            assertEquals("unsupported selector retains original traversal: $raw",0,adapter.indexCalls)
-        }
-    }
-    @Test fun existenceOnlyExclusionNeverSwallowsCancellationTimeoutOrIncompleteReads() {
-        val root = ExclusionNode().apply { add(ExclusionNode("正文")) }
-        for (failure in listOf(CancellationException("cancelled"),
-            MatchNodeReadUnavailable(MatchNodeReadFailure.Timeout), IllegalStateException("index failed"))) {
-            val adapter = ExclusionAdapter().apply { indexFailure=failure }
-            val error = assertThrows(failure.javaClass) {
-                querySingleSelector(root,exclusionSelector(),{ root },adapter,li.gkd.selector.MatchOptions(),true,existenceOnly=true)
-            }
-            assertSame(failure,error)
-            assertEquals(0,adapter.childReads)
-        }
-        val incomplete = ExclusionAdapter().apply { failChild=true }
-        assertThrows(MatchQueryIncomplete::class.java) {
-            querySingleSelector(root,exclusionSelector(),{ root },incomplete,li.gkd.selector.MatchOptions(),true,existenceOnly=true)
-        }
-    }
-    @Test fun existenceOnlyExclusionKeepsSelfFirstAndDeduplicatesIndexCandidates() {
-        val selector = exclusionSelector()
-        val self = ExclusionNode("不感兴趣")
-        val selfAdapter = ExclusionAdapter()
-        assertSame(self,querySingleSelector(self,selector,{ self },selfAdapter,li.gkd.selector.MatchOptions(),true,existenceOnly=true))
-        assertEquals(0,selfAdapter.indexCalls)
-        val root = ExclusionNode()
-        val bad = root.add(ExclusionNode("不感兴趣的正文"))
-        val menu = root.add(ExclusionNode("不感兴趣"))
-        val adapter = ExclusionAdapter().apply { indexed=listOf(root,bad,bad,menu) }
-        assertSame(menu,querySingleSelector(root,selector,{ root },adapter,li.gkd.selector.MatchOptions(),true,existenceOnly=true))
-        assertEquals(0,adapter.childReads)
-        assertEquals(1,adapter.indexCalls)
-    }
-    @Test fun exclusionIndexRoutingPreservesPositiveTargetsAndDetailedRecording() {
-        for (listName in listOf("excludeMatches","excludeAllMatches")) {
-            val graph = catalog("""{matches:'[text="ad"]',$listName:'[text="不感兴趣"][visibleToUser=true]'}""",emptyList())
-            val rule = graph.summary("app.test").appIdToRules.getValue("app.test").single()
-            val root = ExclusionNode()
-            val source = root.add(ExclusionNode("ad"))
-            val menu = root.add(ExclusionNode("不感兴趣"))
-            val adapter = ExclusionAdapter().apply { indexed=listOf(menu) }
-            fun query(at: ExclusionNode, selector: li.gkd.selector.Selector) =
-                querySingleSelector(at,selector,{ root },adapter,rule.matchOptions,true)
-            var exclusionCalls = 0
-            fun excluded(at: ExclusionNode, selector: li.gkd.selector.Selector): ExclusionNode? {
-                assertSame(root,at)
-                exclusionCalls++
-                return querySingleSelector(at,selector,{ root },adapter,rule.matchOptions,true,existenceOnly=true)
-            }
-            assertSame(source,matchRuleSelectors(rule,source,{ root },::query,exclusionQuery=::excluded))
-            assertEquals(0,exclusionCalls)
-            assertEquals(0,adapter.indexCalls)
-            assertNull(matchRuleSelectors(rule,source,{ root },::query,rootExclusions=true,exclusionQuery=::excluded))
-            assertEquals(1,exclusionCalls)
-            assertEquals(1,adapter.indexCalls)
-            assertEquals(0,adapter.childReads)
-            val diagnostics = MatchDiagnostics()
-            val session = diagnostics.start(MatchTimingPolicy(),detailed=true,recordQueries=true,recordSystem=true)
-            assertNull(li.gkd.app.matching.diagnostics.recordRuleQuery(rule,source,{ root },adapter,
-                diagnostics,session,1,true,rootExclusions=true))
-            assertEquals(2,adapter.indexCalls)
-            assertEquals(0,adapter.childReads)
-            val recording = diagnostics.export(session.id).queryRecordings.single()
-            assertTrue(recording.plan.rootExclusions)
-            assertTrue(recording.plan.exclusionTextCandidates)
-            assertFalse("subscription fastQuery is not rewritten",recording.plan.fastQuery)
-            assertTrue("recording must include the actual index call",recording.calls.any {
-                it.operation == li.gkd.app.matching.diagnostics.MatchNodeOperation.Fast })
-            // Empty indexes must still inspect the complete root, also with recording enabled.
-            adapter.indexed=emptyList()
-            assertNull(li.gkd.app.matching.diagnostics.recordRuleQuery(rule,source,{ root },adapter,
-                diagnostics,session,2,true,rootExclusions=true))
-            assertTrue(adapter.childReads >= 2)
-        }
-    }
-    @Test fun articleMenuOutsideEventSubtreeWinsOverRepeatedEntry() {
-        assertEquals(listOf(20), articleMenuQuery())
-        assertEquals(listOf(20), articleMenuQuery(source = null))
+    @Test fun articleSourceIsUsedFirstThenRefreshedForEachEligibleRule() {
+        val trace = mutableListOf<String>()
+        assertEquals(listOf(20), articleMenuQuery(trace = trace))
+        assertEquals(listOf("0@2", "refresh:2", "20@3"), trace)
+        trace.clear()
+        assertEquals(listOf(25), articleMenuQuery(menuKey = 25, trace = trace))
+        assertEquals(listOf("0@2", "refresh:2", "20@3", "refresh:3", "25@3"), trace.take(5))
+        assertEquals(listOf(50), articleMenuQuery(menuKey = 50, previousKey = 25))
     }
 
-    @Test fun articleFeedbackAndReasonUseWindowRootAndStopAfterOneDispatch() {
-        assertEquals(listOf(25), articleMenuQuery(menuKey = 25))
-        assertEquals(listOf(50), articleMenuQuery(menuKey = 50, previousKey = 25))
+    @Test fun articleOnlyFallsBackWhenSourceIsMissingOrCannotRefresh() {
+        val trace = mutableListOf<String>()
+        assertEquals(listOf(20), articleMenuQuery(source = null, menuAt = 1, trace = trace))
+        assertEquals(listOf("root", "0@1", "root", "20@1"), trace)
+        trace.clear()
+        assertEquals(listOf(20), articleMenuQuery(refreshed = null, menuAt = 1, trace = trace))
+        assertEquals(listOf("0@2", "refresh:2", "root", "20@1"), trace)
     }
 
     @Test fun articleFollowUpMissStillAllowsOneProtectedEntry() {
@@ -1086,12 +1438,12 @@ class GkdNativePrimaryTest {
     }
 
     @Test fun articleMenuCannotBypassMissingPrerequisite() {
-        assertEquals(listOf(0), articleMenuQuery(previousKey = null))
+        assertTrue(articleMenuQuery(previousKey = null).isEmpty())
     }
 
     @Test fun articleMissingOrForeignRootCannotReplaySourceEntry() {
-        assertTrue(articleMenuQuery(rootAvailable = false).isEmpty())
-        assertTrue(articleMenuQuery(rootPackage = "foreign.app").isEmpty())
+        assertTrue(articleMenuQuery(source = null, menuAt = 1, rootAvailable = false).isEmpty())
+        assertTrue(articleMenuQuery(source = null, menuAt = 1, rootPackage = "foreign.app").isEmpty())
     }
 
     @Test fun articleFalseMenuActionDoesNotFallBackToEntry() {
@@ -1111,7 +1463,7 @@ class GkdNativePrimaryTest {
     }
 
     @Test fun articleDisabledFollowUpMaximumRemainsDisabled() {
-        assertEquals(listOf(0), articleMenuQuery(followUpProps = "actionMaximum:0,"))
+        assertTrue(articleMenuQuery(followUpProps = "actionMaximum:0,").isEmpty())
     }
 
     @Test fun articleStalePageAndExpiredForcedWindowCannotDispatch() {
@@ -1119,8 +1471,11 @@ class GkdNativePrimaryTest {
         assertTrue(articleMenuQuery(forced = true).isEmpty())
     }
 
-    @Test fun articleRoutingOptOutPreservesNativeSourceOrder() {
-        assertEquals(listOf(0), articleMenuQuery(optIn = false))
+    @Test fun articleSiblingRequiresAnIndependentRootQueryAfterALocalMiss() {
+        val trace = mutableListOf<String>()
+        assertTrue(articleMenuQuery(menuAt = 1, trace = trace).isEmpty())
+        assertFalse("root" in trace)
+        assertEquals(listOf(20), articleMenuQuery(source = null, menuAt = 1))
     }
 
     @Test fun supplementalDefinitionsKeepHistoricalIdsButUseNativeStateAndActions() {
@@ -1152,6 +1507,7 @@ class GkdNativePrimaryTest {
         val loaded = GkdRuleDocument.load(GkdRuleDocument.parse(File("src/main/assets/rules_brand.json").readText()), RuleSource.GKD)
         val nativeCount = loaded.subscription.apps.sumOf { a -> a.groups.sumOf { it.rules.size } }
         assertEquals(70, nativeCount)
+        assertTrue(loaded.models.none { it.id == "brand_hongguo_drawn_ad_swipe" })
         assertEquals(nativeCount, loaded.models.size)
         loaded.subscription.apps.forEach { a -> a.groups.forEach { assertNull(it.validationError) } }
         assertEquals(nativeCount, loaded.models.map { it.id }.distinct().size)
@@ -1270,7 +1626,7 @@ class GkdNativePrimaryTest {
         val service = File("src/main/java/com/sheepskip/app/SkipService.kt").readText()
         val nativeEntry = service.substring(service.indexOf("if (com.sheepskip.app.engine.GkdExecutionHost.READY_FOR_DEVICE"),
             service.indexOf("        when (event.eventType)", service.indexOf("if (com.sheepskip.app.engine.GkdExecutionHost.READY_FOR_DEVICE")))
-        assertTrue(nativeEntry.contains("e.enqueueNativeEvent(event)"))
+        assertTrue(nativeEntry.contains("e.enqueueNativeEvent(event, callbackId)"))
         assertFalse(nativeEntry.contains("e.post"))
     }
 

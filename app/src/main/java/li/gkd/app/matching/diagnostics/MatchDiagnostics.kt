@@ -121,6 +121,7 @@ data class MatchTrace(
     val taskObservation: MatchTaskObservation? = null,
     val eventBatch: MatchEventBatch? = null,
     val rejectedWindow: MatchRejectedWindow? = null,
+    val serviceConfig: MatchServiceConfig? = null,
 )
 
 @Serializable
@@ -336,7 +337,13 @@ class MatchDiagnostics(
                 followingFaultQueries--
             }
             if (queryRecordings.size == 2_000) {
-                if (queryRecordings.removeAt(0).detailsRetained) droppedQueryRecordings++
+                // Reserve at most 128 summary slots; never retain unbounded fault history.
+                val protected = queryRecordings.withIndex().filter { it.value.prioritySummary }
+                    .takeLast(128).mapTo(hashSetOf()) { it.index }
+                val victim = queryRecordings.indices.firstOrNull {
+                    it !in protected && queryRecordings[it].completed
+                } ?: 0
+                if (queryRecordings.removeAt(victim).detailsRetained) droppedQueryRecordings++
                 droppedQuerySummaries++
             }
             queryRecordings.add(evidence)
@@ -405,6 +412,9 @@ class MatchDiagnostics(
                 value.foreground?.foreground?.confirmed?.appId?.let(::observeApp)
                 runtime = value
                 runtimeCapturedAt = wallTime()
+                value.foreground?.serviceConfig?.let {
+                    record(0, MatchStage.Root, "service_config_observed", entrySource = "service_config", serviceConfig = it)
+                }
             }
         }
 
@@ -787,6 +797,7 @@ class MatchDiagnostics(
         taskObservation: MatchTaskObservation? = null,
         eventBatch: MatchEventBatch? = null,
         rejectedWindow: MatchRejectedWindow? = null,
+        serviceConfig: MatchServiceConfig? = null,
     ) {
         if (!enabled) return
         synchronized(lock) {
@@ -827,6 +838,7 @@ class MatchDiagnostics(
                     taskObservation,
                     eventBatch,
                     rejectedWindow,
+                    serviceConfig,
                 )
             retainKeyEvent(event)
             val dropped =

@@ -149,14 +149,17 @@ internal fun SplashLabelsPage(settings: Settings, isCurrent: Boolean, onBack: ()
                             Text("添加", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     }
-                    Spacer(Modifier.height(LsSpace.groupAfter))
-                    Text(
-                        inputError ?: feedback ?: "例如「关闭」「立即进入」等关键词，支持文案模糊适配，按钮文字包含关键词即可匹配。添加后自动保存到本机。",
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        fontSize = 12.sp, lineHeight = 18.sp,
-                        color = if (inputError != null || (feedback != null && saveFailed)) MaterialTheme.colorScheme.error
-                            else c.textSecondary
-                    )
+                    val message = inputError ?: feedback
+                    if (message != null) {
+                        Spacer(Modifier.height(LsSpace.groupAfter))
+                        Text(
+                            message,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            fontSize = 12.sp, lineHeight = 18.sp,
+                            color = if (inputError != null || saveFailed) MaterialTheme.colorScheme.error
+                                else c.textSecondary
+                        )
+                    }
                     Spacer(Modifier.height(LsSpace.groupAfter))
                     if (saved.isEmpty()) {
                         LSHorizontalDivider()

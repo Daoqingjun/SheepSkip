@@ -284,7 +284,7 @@ fun HomePage(
                         onCheckedChange = { on ->
                             if (automationMode) {
                                 authorizationPending = true
-                                if (on) com.sheepskip.app.priv.AutomationRuntime.start(context) { ok ->
+                                if (on) com.sheepskip.app.priv.AutomationRuntime.startFromHome(context) { ok ->
                                     authorizationPending = false; switchReset++
                                     if (!ok) android.widget.Toast.makeText(context,
                                         com.sheepskip.app.priv.AutomationRuntime.status.value.message, android.widget.Toast.LENGTH_LONG).show()
@@ -301,21 +301,14 @@ fun HomePage(
                                     if (!disabled) openAccessibilitySettings(context)
                                 }
                             } else {
-                                settings.silentMode = false
-                                SkipService.instance?.engine?.onSilentModeChanged()
-                                if (authorized != true) {
-                                    authorizationPending = true
-                                    A11yRestore.enableByUserAsync(context) { enabled ->
-                                        authorized = enabled
-                                        serviceBound = SkipService.instance != null
-                                        authorizationPending = false
-                                        // 重置 LSSwitch 的乐观状态，避免授权失败时滑块仍亮着。
-                                        switchReset += 1
-                                        if (!enabled) openAccessibilitySettings(context)
-                                    }
-                                } else if (!serviceBound) {
+                                authorizationPending = true
+                                val wasAuthorized = authorized == true
+                                A11yRestore.enableFromHome(context) { enabled ->
+                                    authorized = enabled
+                                    serviceBound = SkipService.instance != null
+                                    authorizationPending = false
                                     switchReset += 1
-                                    openAccessibilitySettings(context)
+                                    if (!enabled || wasAuthorized && !serviceBound) openAccessibilitySettings(context)
                                 }
                             }
                         }

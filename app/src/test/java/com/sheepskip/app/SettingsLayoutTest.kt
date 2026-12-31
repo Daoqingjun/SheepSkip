@@ -12,6 +12,36 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SettingsLayoutTest {
+    @Test fun recentsHidingAppliesDirectlyWithoutTaskLockConflictPrompt() {
+        val page = File("src/main/java/com/sheepskip/app/ui/pages/AboutPage.kt").readText()
+        val hiding = page.substringAfter("title = \"后台隐藏\"").substringBefore("title = \"特权服务\"")
+        assertTrue(hiding.contains("在最近任务隐藏羊跳跳，运行更无感"))
+        assertTrue(hiding.contains("updateRecents(hide)"))
+        assertFalse(page.contains("HIDE_RECENTS"))
+        assertFalse(page.contains("先解除最近任务锁定"))
+        assertFalse(page.contains("请先关闭隐藏"))
+        assertFalse(page.contains("与任务锁定二选一"))
+        val lock = page.substringAfter("title = \"最近任务锁定羊跳跳\"").substringBefore("rom.autostartPath")
+        assertTrue(lock.contains("选择「锁定」"))
+        assertFalse(lock.contains("if (hidden)"))
+        val update = page.substringAfter("fun updateRecents(hide: Boolean)").substringBefore("SectionHeader(\"保活运行\"")
+        assertTrue(update.contains("if (recentsBusy) return"))
+        assertTrue(update.contains("RecentsVisibility.update(app, settings, hide)"))
+        assertTrue(update.contains("系统未能更改最近任务显示"))
+    }
+
+    @Test fun recentsHidingHelpAndBackendDoNotInvalidateTaskLocking() {
+        val faq = File("src/main/java/com/sheepskip/app/ui/pages/FaqPage.kt").readText()
+        assertFalse(faq.contains("两者选一个"))
+        assertFalse(faq.contains("也就锁不了"))
+        assertTrue(faq.contains("找到羊跳跳卡片 → 下拉或长按卡片 → 锁定"))
+        val recents = File("src/main/java/com/sheepskip/app/data/RecentsVisibility.kt").readText()
+        assertFalse(recents.contains("锁定自然失效"))
+        assertTrue(recents.contains("tasks.forEach { it.setExcludeFromRecents(hide) }"))
+        assertTrue(recents.contains("if (!apply(context, hide)) return false"))
+        assertTrue(recents.contains("settings.hideFromRecents = hide"))
+    }
+
     @Test fun homeStatsShareMetricCardInsetsAndKeepTheSameMinimumHeight() {
         val components = File("src/main/java/com/sheepskip/app/ui/Components.kt").readText()
         val stat = components.substringAfter("fun StatTile(").substringBefore("fun SubMetric(")
@@ -290,7 +320,7 @@ class SettingsLayoutTest {
         assertTrue(service.contains("val timeout = NOTIFICATION_TIMEOUT_MS"))
         assertTrue(service.contains("private val NOTIFICATION_TIMEOUT_MS = 0L"))
         val mask = service.substringAfter("private fun applyEventMask(").substringBefore("val want =")
-        val dispatch = service.substringBefore("e.enqueueNativeEvent(event)")
+        val dispatch = service.substringBefore("e.enqueueNativeEvent(event, callbackId)")
             .substringAfterLast("if (com.sheepskip.app.engine.GkdExecutionHost.READY_FOR_DEVICE &&")
         assertTrue(dispatch.contains("TYPE_VIEW_CLICKED"))
         val engine = File("src/main/java/com/sheepskip/app/engine/RuleEngine.kt").readText()
@@ -367,9 +397,9 @@ class SettingsLayoutTest {
         assertTrue(detail.contains("tCustom.forEach { rule ->"))
         assertTrue(detail.contains("hitStatsByRule(pkg, allHits)"))
         assertTrue(detail.substringAfter("tCustom.forEach { rule ->").substringBefore("tGroups.forEach")
-            .contains("TypeHitHistory(customStats[rule.id])"))
-        assertTrue(detail.contains("settings.setRuleDisabled(pkg, it.id, !on)"))
-        assertTrue(detail.contains("if (on) settings.setGroupEnabled(pkg, it.groupName, true)"))
+            .contains("TypeHitHistory(customStats[rule.switchId])"))
+        assertTrue(detail.contains("settings.setRuleDisabled(pkg, it.switchId, !on)"))
+        assertTrue(detail.contains("if (on) settings.setGroupEnabled(pkg, it.switchGroup, true)"))
         val main=root.resolve("MainActivity.kt").readText()
         assertTrue(main.contains("manualPkg = addRulePkg"))
         assertTrue(main.contains("val mainPage = addRulePkg == null"))
@@ -962,7 +992,7 @@ class SettingsLayoutTest {
     @Test fun standbyRechecksAnonymousWindowRemovalAndDiscardsLateResults() {
         val root = File("src/main/java/com/sheepskip/app")
         val service = root.resolve("SkipService.kt").readText().substringAfter("if (e.waitingForApp != null && windowEvent")
-            .substringBefore("e.enqueueNativeEvent(event)")
+            .substringBefore("e.enqueueNativeEvent(event, callbackId)")
         assertTrue(service.contains("WINDOWS_CHANGE_REMOVED") && service.contains("learning.windowChanged()"))
         assertFalse(service.contains("evPkg != null") || service.contains("rootInActiveWindow"))
         val overlay = root.resolve("LearningControlOverlay.kt").readText()

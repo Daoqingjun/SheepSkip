@@ -1,12 +1,12 @@
 {
   "gkdId": 667,
-  "gkdVersion": 671,
+  "gkdVersion": 673,
   "gkdName": "id667的GKD订阅🚀",
   "gkdAuthor": "👻",
   "gkdSupportUri": "https://github.com/Lin-arm/GKD_subscription/issues/new/choose",
   "gkdUpdateUrl": "",
   "gkdCheckUpdateUrl": "./gkd.version.json5",
   "gkdSource": "linarm",
-  "builtAt": 1798369589979,
-  "ruleCount": 4111
+  "builtAt": 1798696530554,
+  "ruleCount": 4123
 }

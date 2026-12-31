@@ -23,7 +23,7 @@ class GkdContentQueryGateTest {
         val source = host.substringAfter("private suspend fun consumeEvent(")
             .substringBefore("private suspend fun <T> readNode(")
         assertTrue(source.indexOf("contentQueryGate.begin()") < source.indexOf("requestRoot(byEvent = true"))
-        assertTrue(source.indexOf("contentQueryGate.sourceRequested()") < source.indexOf("request(byEvent = true)", source.indexOf("contentQueryGate.sourceRequested()")))
+        assertTrue(source.indexOf("contentQueryGate.sourceRequested()") < source.indexOf("request(byEvent = true, eventId = event.diagnosticEventId)", source.indexOf("contentQueryGate.sourceRequested()")))
         assertTrue(source.indexOf("contentQueryGate.finish()") > source.indexOf("contentQueryGate.sourceRequested()"))
         assertFalse(host.contains("if (byEvent && contentQueryGate.rootAccepted(byEvent))"))
     }

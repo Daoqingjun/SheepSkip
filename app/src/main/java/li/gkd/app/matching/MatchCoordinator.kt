@@ -22,6 +22,7 @@ import li.gkd.app.matching.diagnostics.MatchDebugSnapshot
 import li.gkd.app.matching.diagnostics.MatchDiagnosticCapture
 import li.gkd.app.matching.diagnostics.MatchDiagnosticState
 import li.gkd.app.matching.diagnostics.MatchDiagnostics
+import li.gkd.app.matching.diagnostics.MatchEventBatch
 import li.gkd.app.matching.diagnostics.MatchStage
 import li.gkd.app.matching.diagnostics.MatchSystemRecorder
 import li.gkd.app.matching.diagnostics.diagnosticIndex
@@ -259,7 +260,7 @@ class MatchCoordinator(
                 .canCommit == true
         }
 
-    fun request(key: Any, block: suspend MatchWork.() -> Unit) =
+    fun request(key: Any, eventBatch: MatchEventBatch? = null, block: suspend MatchWork.() -> Unit) =
         synchronized(lock) {
             if (!owner.isActive) {
                 diagnostics.entry("coordinator", "engine_closed")
@@ -275,6 +276,7 @@ class MatchCoordinator(
                     taskId = taskId,
                     generation = machine.state.generation,
                     blockingRunId = machine.state.active?.id,
+                    eventBatch = eventBatch,
                 )
             dispatch(
                 MatchScheduleCommand(

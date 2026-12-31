@@ -420,9 +420,9 @@ fun toAppEntries(
         )
         val rules = (repo.gkdByApp[b.pkg].orEmpty() + repo.auxByApp[b.pkg].orEmpty().filterNot { it.isHiddenSubscriptionGroup } +
             learned.filter { it.pkg == b.pkg } + userRules.filter { it.pkg == b.pkg })
-            .distinctBy { it.id }
+            .distinctBy { it.switchId }
         val totalRules = rules.size
-        val enabledRules = rules.count { settings.isRuleGroupEnabled(b.pkg, it) && !settings.isRuleDisabled(b.pkg, it.id) }
+        val enabledRules = rules.count { settings.isRuleEnabled(b.pkg, it, repo) }
         AppEntry(
             pkg = b.pkg,
             name = b.name,

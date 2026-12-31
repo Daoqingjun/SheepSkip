@@ -18,6 +18,7 @@ class SkipApp : Application() {
         super.onCreate()
         // Secondary guard must not initialize repositories, migrations or the recovery ledger.
         if (KeepAliveDiagnostics.processName(this).endsWith(":guard")) return
+        com.sheepskip.app.data.LastCrash.install(this)
         KeepAliveDiagnostics.record(this, "process_created")
         // 页签未挂载时也记录包变化；只标记失效，实际扫描留到需要展示列表时。
         val packageFilter = android.content.IntentFilter().apply {

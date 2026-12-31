@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import android.content.pm.ServiceInfo
 import com.sheepskip.app.data.RunLog
 import kotlinx.coroutines.launch
@@ -25,6 +26,10 @@ internal fun refreshNotificationForPreference(key: String?, invalidateApps: () -
     if (key !in notificationCountKeys) invalidateApps()
     refresh()
 }
+
+internal fun shouldRestoreNotification(current: Boolean, wanted: Boolean, stopped: Boolean,
+                                       allowed: Boolean, dismissed: Boolean, present: Boolean): Boolean =
+    current && wanted && !stopped && allowed && (dismissed || !present)
 
 /** User-visible background work; FGS is not immortal or necessarily above an a11y binding. */
 class KeepAliveService : Service() {
@@ -75,6 +80,45 @@ class KeepAliveService : Service() {
             }
         } else publishStats()
     }
+    private val dismissalAction get() = "$packageName.KEEPALIVE_DISMISSED"
+    private var dismissalRegistered = false
+    private val dismissalReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != dismissalAction) return
+            main.removeCallbacks(repostDismissed)
+            main.postDelayed(repostDismissed, 350L)
+        }
+    }
+    private val repostDismissed = Runnable { checkNotification(dismissed = true) }
+
+    // A dismissed foreground notification does not imply a stopped service. Never start one here.
+    private fun checkNotification(dismissed: Boolean) {
+        val attempt = serviceAttempt ?: return
+        if (!running || instance !== this || !starts.isActive(attempt)) return
+        statsScope.launch {
+            val nm = getSystemService(NotificationManager::class.java)
+            val allowed = runCatching {
+                nm.areNotificationsEnabled() &&
+                    (Build.VERSION.SDK_INT < 26 || nm.getNotificationChannel(CHANNEL_ID)?.importance != NotificationManager.IMPORTANCE_NONE)
+            }.getOrDefault(false)
+            val present = !dismissed && allowed && runCatching {
+                nm.activeNotifications.any { it.id == NOTIFY_ID && it.tag == null }
+            }.getOrDefault(false)
+            main.post {
+                val current = instance === this@KeepAliveService && running && starts.isActive(attempt)
+                if (!current) return@post
+                val wanted = preferences.getBoolean("foreground_service", false) ||
+                    com.sheepskip.app.priv.AutomationRuntime.isSelected(this@KeepAliveService) ||
+                    com.sheepskip.app.priv.ScopedServiceController.needsForeground(this@KeepAliveService)
+                if (shouldRestoreNotification(current, wanted, A11yRestore.isExplicitOff(this@KeepAliveService),
+                        allowed, dismissed, present)) {
+                    lastStatsText = ""
+                    publishStats()
+                }
+            }
+        }
+    }
+
     private val dateReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action in setOf(Intent.ACTION_PACKAGE_ADDED, Intent.ACTION_PACKAGE_REMOVED, Intent.ACTION_PACKAGE_CHANGED)) {
@@ -115,6 +159,11 @@ class KeepAliveService : Service() {
             }
         }
         instance = this
+        runCatching {
+            ContextCompat.registerReceiver(this, dismissalReceiver, android.content.IntentFilter(dismissalAction),
+                ContextCompat.RECEIVER_NOT_EXPORTED)
+            dismissalRegistered = true
+        }.onFailure { RunLog.w("FGS dismissal receiver failed: ${it.javaClass.simpleName}") }
         val filter = android.content.IntentFilter().apply {
             addAction(Intent.ACTION_DATE_CHANGED); addAction(Intent.ACTION_TIME_CHANGED)
             addAction(Intent.ACTION_TIMEZONE_CHANGED)
@@ -175,7 +224,6 @@ class KeepAliveService : Service() {
         KeepAliveRuntime.syncGuard()
         KeepAliveDiagnostics.record(this, "fgs_started")
         RunLog.i("FGS keepalive foreground")
-        // 系统允许重建时恢复服务；不对通知清除做自动重发。
         return START_STICKY
     }
 
@@ -188,6 +236,8 @@ class KeepAliveService : Service() {
 
     override fun onDestroy() {
         main.removeCallbacks(updateStats)
+        main.removeCallbacks(repostDismissed)
+        if (dismissalRegistered) runCatching { unregisterReceiver(dismissalReceiver) }
         statsGeneration++
         statsScope.cancel()
         preferences.unregisterOnSharedPreferenceChangeListener(preferencesListener)
@@ -210,6 +260,9 @@ class KeepAliveService : Service() {
             .setContentIntent(PendingIntent.getActivity(
                 this, NOTIFY_ID, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE
+            ))
+            .setDeleteIntent(PendingIntent.getBroadcast(
+                this, NOTIFY_ID, Intent(dismissalAction).setPackage(packageName), PendingIntent.FLAG_IMMUTABLE
             ))
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
@@ -245,6 +298,13 @@ class KeepAliveService : Service() {
     companion object {
         @Volatile private var instance: KeepAliveService? = null
         fun refreshStats() { instance?.let { service -> service.main.post { service.queueStats() } } }
+        fun onAccessibilityBound(context: Context) {
+            lifecycle.post {
+                if (SkipService.instance != null && !com.sheepskip.app.priv.AutomationRuntime.isSelected(context) &&
+                    context.getSharedPreferences("sheepskip_settings", Context.MODE_PRIVATE).getBoolean("foreground_service", false) &&
+                    !A11yRestore.isExplicitOff(context)) sync(context, true)
+            }
+        }
         private val starts = ForegroundStartState()
         private val lifecycle = android.os.Handler(android.os.Looper.getMainLooper())
         private const val ATTEMPT_ID = "foreground_start_attempt"
@@ -325,6 +385,8 @@ class KeepAliveService : Service() {
                         if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
                         else context.startService(intent)
                     }.onFailure { RunLog.w("FGS guard request failed", it) }
+                } else if (running) {
+                    instance?.checkNotification(dismissed = false)
                 } else requestStart(context, retryFailed)
             } else {
                 starts.stop()

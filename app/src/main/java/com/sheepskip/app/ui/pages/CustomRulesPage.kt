@@ -138,7 +138,7 @@ internal fun CustomRulesPage(settings: Settings, repo: RuleRepository, store: St
                     LSCard {
                         val revision = settings.revision.intValue
                         val single = rule.pkg.isNotBlank() && !rule.groupName.startsWith("多步录制-")
-                        val checked = remember(revision, rule.pkg, rule.id) { !settings.isRuleDisabled(rule.pkg, rule.id) }
+                        val checked = remember(revision, rule.pkg, rule.id) { !settings.isRuleDisabled(rule.pkg, rule.switchId) }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(customRuleTitle(rule.note.ifBlank { rule.groupName.ifBlank { "自定义规则" } }),

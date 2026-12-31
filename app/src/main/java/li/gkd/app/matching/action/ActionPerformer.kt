@@ -106,10 +106,12 @@ sealed class ActionPerformer(val action: String) {
                             checkGkdActionGuard()
                             currentCoroutineContext()[com.sheepskip.app.engine.AutomationActions]?.let { transport ->
                                 if (route == com.sheepskip.app.engine.TapRoute.GESTURE) return@run false
-                                return@run transport.tap(x, y, durationMillis)
+                                return@run observeActionOperation("AutomationActions.tap") { transport.tap(x, y, durationMillis) }
                             }
                             if (route != com.sheepskip.app.engine.TapRoute.GESTURE) {
-                                com.sheepskip.app.priv.PrivilegedTouch.tap(x, y, durationMillis)?.let { return@run it }
+                                observeActionOperation("PrivilegedTouch.tap") {
+                                    com.sheepskip.app.priv.PrivilegedTouch.tap(x, y, durationMillis)
+                                }?.let { return@run it }
                                 if (route == com.sheepskip.app.engine.TapRoute.PRIVILEGED) return@run false
                             }
                             val service = a11yGestureFallback() ?: return@run false

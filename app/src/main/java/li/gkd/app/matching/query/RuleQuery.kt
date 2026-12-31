@@ -139,6 +139,7 @@ suspend fun <N : Any> queryRules(
         }
         if (rule.status != RuleStatus.Ready || !isCurrent()) {
             work.trace(MatchStage.Rule, "action_precondition_changed", rule)
+            observed?.invoke(rule, "action_precondition_changed", false, null)
             return
         }
         work.ensureCurrent()

@@ -3,16 +3,16 @@ package com.sheepskip.app.data
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** 未配置厂商接入时允许普通通知回退；不把 ColorOS 当成 HyperOS。 */
+/** 小米按 XA 本地通知路径尝试；vivo 未配置厂商接入时保持普通通知回退。 */
 internal object FluidCloudPolicy {
     const val BANNER_HINT = "应用未入驻该生态开发者，系统会降级为通知横幅"
     const val BANNER_HINT_MS = 5_000L
     fun usesBanner(xiaomi: Boolean, vivo: Boolean, manufacturer: String, brand: String,
-        xiaomiConfigured: Boolean, vivoConfigured: Boolean): Boolean = when {
-        xiaomi -> !xiaomiConfigured
+        vivoConfigured: Boolean): Boolean = when {
+        xiaomi -> false
         vivo -> !vivoConfigured
         else -> listOf(manufacturer, brand).any {
-            it.lowercase() in setOf("xiaomi", "redmi", "poco", "vivo", "iqoo")
+            it.lowercase() in setOf("vivo", "iqoo")
         }
     }
     fun countText(today: Int) = "今日已跳${today.coerceAtLeast(0)}次"
@@ -25,25 +25,23 @@ internal data class HyperOsNotificationSupport(
     val supportsIsland: Boolean? = null,
     val canShowFocus: Boolean? = null,
 ) {
-    fun hint(configured: Boolean): String? {
+    fun hint(): String? {
         if (!isXiaomiSystem) return null
-        val device = when {
-            focusProtocol == 1 -> "当前系统不支持超级岛模板"
-            focusProtocol == 2 -> "当前系统仅支持焦点通知"
-            supportsIsland == false -> "设备报告不支持超级岛"
+        return when {
+            focusProtocol == 1 -> "系统报告不支持超级岛模板，仍将提交实时通知请求"
+            focusProtocol == 2 -> "系统报告仅支持焦点通知，实际展示由系统决定"
+            supportsIsland == false -> "设备报告不支持超级岛，实际展示由系统决定"
             canShowFocus == false -> "系统未允许焦点通知，请检查通知设置"
-            focusProtocol == null || supportsIsland == null || canShowFocus == null -> "未能确认超级岛能力或焦点通知权限"
+            focusProtocol == null || supportsIsland == null || canShowFocus == null -> "未能确认超级岛能力或焦点通知权限，仍将提交实时通知请求"
             else -> null
         }
-        if (!configured && includeIsland) return listOfNotNull(device, "尚未配置小米平台 APP_ID 或完成准入，改用普通通知").joinToString("。")
-        return device
     }
 
-    // An unknown probe must not disable a ROM that can consume the XA template.
+    // Like XA, probes are diagnostic only; the ROM decides whether to consume the template.
     val useFocusTemplate: Boolean
-        get() = isXiaomiSystem && (focusProtocol == null || focusProtocol >= 2)
+        get() = isXiaomiSystem
     val includeIsland: Boolean
-        get() = useFocusTemplate && supportsIsland != false && focusProtocol != 2
+        get() = isXiaomiSystem
 }
 
 internal object HyperOsNotification {
@@ -67,11 +65,9 @@ internal object HyperOsNotification {
                 put("business", "sheepskip_action_tip")
                 put("timeout", maxOf(1, (durationSeconds + 59) / 60))
                 put("updatable", true)
-                put("reopen", "reopen")
-                // 直接展示岛摘要；无权限时不退化为普通横幅。
-                put("filterWhenNoPermission", true)
-                put("islandFirstFloat", false)
-                put("enableFloat", false)
+                // Match XA's first/update presentation and leave fallback to the system.
+                put("islandFirstFloat", true)
+                put("enableFloat", true)
                 put("ticker", content.take(16))
                 put("tickerPic", "miui.focus.pic_ticker")
                 put("aodTitle", shortTitle)

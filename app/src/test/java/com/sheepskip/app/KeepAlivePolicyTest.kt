@@ -1,11 +1,102 @@
 package com.sheepskip.app
 
 import com.sheepskip.app.priv.BrandSetup
+import com.sheepskip.app.priv.Privilege.Channel
+import com.sheepskip.app.priv.homePrivilegeChannel
+import com.sheepskip.app.priv.homeInputReady
+import com.sheepskip.app.priv.guardFailure
+import com.sheepskip.app.priv.guardLaunchDetail
 import java.io.File
 import org.junit.Assert.*
 import org.junit.Test
 
 class KeepAlivePolicyTest {
+    @Test fun homeResumeUsesLastSuccessfulRouteAfterProcessLoss() {
+        for (channel in listOf(Channel.ADB, Channel.ROOT, Channel.SHIZUKU)) {
+            assertEquals(channel, homePrivilegeChannel(false, null, channel.name, true, true))
+            assertEquals(Channel.NONE, homePrivilegeChannel(true, null, channel.name, true, true))
+        }
+        // A uid0 Shizuku server can initially be reported as Root by the Binder observer.
+        assertEquals(Channel.SHIZUKU, homePrivilegeChannel(false, "Root", "SHIZUKU", false, true))
+        assertEquals(Channel.SHIZUKU, homePrivilegeChannel(false, "Shizuku", null, false, true))
+        assertEquals(Channel.ADB, homePrivilegeChannel(false, "ADB", null, false, true))
+    }
+
+    @Test fun homeResumeMigrates218WithoutTreatingPairingOrWssAsANewGrant() {
+        assertEquals(Channel.ROOT, homePrivilegeChannel(false, null, null, false, true))
+        assertEquals(Channel.ADB, homePrivilegeChannel(false, null, null, true, true))
+        assertEquals(Channel.NONE, homePrivilegeChannel(false, null, null, false, false))
+        assertEquals(Channel.NONE, homePrivilegeChannel(false, null, "NONE", false, true))
+        assertEquals(Channel.NONE, homePrivilegeChannel(false, null, "unknown", true, true))
+        assertEquals(Channel.NONE, homePrivilegeChannel(true, "ADB", "ADB", true, true))
+    }
+
+    @Test fun homeResumeNeedsInputOnTheSameLiveOwnerAndCurrentIntent() {
+        val owner = Any()
+        assertTrue(homeInputReady(true, owner, owner, true, true))
+        assertFalse(homeInputReady(false, owner, owner, true, true))
+        assertFalse(homeInputReady(true, owner, Any(), true, true))
+        assertFalse(homeInputReady(true, owner, null, true, true))
+        assertFalse(homeInputReady(true, owner, owner, false, true))
+        assertFalse(homeInputReady(true, owner, owner, true, false))
+    }
+
+    @Test fun homeSwitchRechecksBothModesWithoutChangingBackgroundStartPolicy() {
+        val base = File("src/main/java/com/sheepskip/app")
+        val home = base.resolve("ui/pages/HomePage.kt").readText()
+        assertTrue(home.contains("A11yRestore.enableFromHome(context)"))
+        assertTrue(home.contains("AutomationRuntime.startFromHome(context)"))
+        val normal = base.resolve("A11yRestore.kt").readText().substringAfter("fun enableFromHome(").substringBefore("fun disableByUserAsync(")
+        assertTrue(normal.indexOf("PrivilegeService.resumeFromHome(") in 0 until normal.indexOf("enableByUserAsync(app)"))
+        val auto = base.resolve("priv/AutomationRuntime.kt").readText().substringAfter("fun startFromHome(")
+        assertTrue(auto.contains("PrivilegeService.resumeFromHome("))
+        assertTrue(auto.contains("home.owner === server.lifecycleBinder"))
+        assertTrue(auto.indexOf("check(home == null)") in 0 until auto.indexOf("val channel = selectAutomationChannel"))
+        val resume = base.resolve("priv/PrivilegeService.kt").readText().substringAfter("fun resumeFromHome(").substringBefore("internal fun recoverAdb(")
+        assertTrue(resume.contains("startRootWithTicket(app, ticket"))
+        assertTrue(resume.contains("startShizukuWithTicket(app, ticket"))
+        assertTrue(resume.contains("localShizukuServer() != null"))
+        assertTrue(resume.contains("AdbKey.hasStoredIdentity(app)"))
+        assertTrue(resume.contains("recovery = { isCurrent(ticket) }"))
+        assertTrue(resume.contains("PrivilegedTouch.recheckFromHome("))
+        assertFalse(resume.contains("beginStart("))
+        assertFalse(resume.contains("requestShizukuPermission"))
+    }
+
+    @Test fun bindingAfterRootSetupDoesNotWaitForGrantCooldown() {
+        val setup = 152561347L
+        assertFalse(KeepAlivePolicy.allowGrantRetry(setup + 2514, setup, true, false))
+        assertFalse(KeepAlivePolicy.allowGrantRetry(setup + 2517, setup, true, false))
+        val bind = File("src/main/java/com/sheepskip/app/A11yRestore.kt").readText()
+            .substringAfter("fun recordBind(").substringBefore("fun recordUnbind(")
+        assertTrue("A real service binding must sync the privileged guard independently",
+            bind.contains("PrivilegedKeepAlive.onBound(context, generation)"))
+        assertFalse(bind.contains("autoGrantWriteSecure"))
+    }
+
+    @Test fun localSocketConnectsBeforeSettingTheReadTimeout() {
+        val client = File("src/main/java/com/sheepskip/app/priv/PrivilegedKeepAlive.kt").readText()
+        val connect = client.indexOf("client.connect(")
+        val timeout = client.indexOf("client.soTimeout = 2_000")
+        assertTrue(connect >= 0 && connect < timeout && timeout < client.indexOf("reader.readLine()"))
+        val bound = client.substringAfter("fun onBound(").substringBefore("fun sync(")
+        assertTrue(bound.contains("Privilege.liveRootServer()"))
+        assertFalse(bound.contains("Privilege.detect") || bound.contains("autoGrantWriteSecure"))
+        assertTrue(client.contains("binding == SkipService.instance?.connectionGeneration"))
+        assertTrue(client.contains("ScopedServiceController.blocks(app)") && client.contains(".silentMode"))
+    }
+
+    @Test fun guardStatusKeepsOnlyStructuredDiagnostics() {
+        val failure = guardFailure("listen", java.io.IOException("bind /private/path EADDRINUSE"))
+        assertEquals("listen:IOException:EADDRINUSE", failure)
+        assertEquals(failure, guardLaunchDetail("irrelevant warning\nGUARD $failure\n", null))
+        assertEquals("ready", guardLaunchDetail("GUARD ready", null))
+        assertEquals("observer:NullPointerException", guardFailure("observer",
+            java.lang.reflect.InvocationTargetException(NullPointerException("private"))))
+        assertEquals("command_error", guardLaunchDetail("GUARD listen:IOException /private/path", "secret"))
+        assertEquals("no_reply", guardLaunchDetail("", null))
+    }
+
     @Test fun rootPreparationRequiresKnownIdentityAndBoundedLifecycleEvent() {
         assertFalse(KeepAlivePolicy.allowRootSetup(false, "app_start", false, false))
         assertTrue(KeepAlivePolicy.allowRootSetup(true, "app_start", false, false))
@@ -31,6 +122,39 @@ class KeepAlivePolicyTest {
         val autoSetup = automation.substringAfter("private fun prepareExplicitRoot(").substringBefore("fun start(contextArg")
         assertTrue(autoSetup.contains("A11yRestore.ensureExempt(context)"))
         assertTrue(autoSetup.indexOf("A11yRestore.ensureExempt") > autoSetup.indexOf("SkipService.canWriteSecure(context)"))
+    }
+
+    @Test fun dismissedOrMissingNotificationIsRestoredOnlyForLiveWantedService() {
+        fun restore(current: Boolean = true, wanted: Boolean = true, stopped: Boolean = false,
+                    allowed: Boolean = true, dismissed: Boolean = true, present: Boolean = false) =
+            shouldRestoreNotification(current, wanted, stopped, allowed, dismissed, present)
+        assertTrue(restore())
+        assertTrue(restore(present = true)) // stale list immediately after a swipe
+        assertTrue(restore(dismissed = false)) // resume without a delete callback
+        assertFalse(restore(dismissed = false, present = true))
+        for (dismissed in listOf(true, false)) {
+            assertFalse(restore(current = false, dismissed = dismissed))
+            assertFalse(restore(wanted = false, dismissed = dismissed))
+            assertFalse(restore(stopped = true, dismissed = dismissed))
+            assertFalse(restore(allowed = false, dismissed = dismissed))
+        }
+    }
+
+    @Test fun notificationRepairUsesPrivateCallbackAndRechecksOnResumeAndBind() {
+        val dir = File("src/main/java/com/sheepskip/app")
+        val service = dir.resolve("KeepAliveService.kt").readText()
+        assertTrue(service.contains(".setDeleteIntent(PendingIntent.getBroadcast("))
+        assertTrue(service.contains("ContextCompat.RECEIVER_NOT_EXPORTED"))
+        assertTrue(service.contains("Intent(dismissalAction).setPackage(packageName), PendingIntent.FLAG_IMMUTABLE"))
+        assertTrue(service.contains("main.removeCallbacks(repostDismissed)"))
+        assertTrue(service.contains("unregisterReceiver(dismissalReceiver)"))
+        assertTrue(service.contains("instance?.checkNotification(dismissed = false)"))
+        assertTrue(dir.resolve("A11yRestore.kt").readText().contains("KeepAliveService.onAccessibilityBound(context)"))
+        val repair = service.substringAfter("private fun checkNotification(").substringBefore("private val dateReceiver")
+        assertTrue(repair.contains("nm.activeNotifications.any"))
+        assertTrue(repair.contains("lastStatsText = \"\""))
+        assertFalse(repair.contains("requestStart("))
+        assertFalse(repair.contains("postDelayed"))
     }
 
     @Test fun notificationAndTileOpenAppWithoutTogglingService() {
@@ -171,7 +295,7 @@ class KeepAlivePolicyTest {
     @Test fun adbAndShizukuStartsShareAutomaticGrantInsteadOfDuplicatingCommands() {
         val source = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
         val shizuku = source.substringAfter("fun startShizuku(context: Context,").substringBefore("private val adbMain")
-        assertTrue(shizuku.contains("Privilege.autoGrantWriteSecure(context, \"channel_connected\")"))
+        assertTrue(shizuku.contains("Privilege.autoGrantWriteSecure(context, \"channel_connected\", ticket)"))
         val adb = source.substringAfter("fun startAdb(").substringBefore("fun refreshAdbState(")
         assertEquals(2, Regex("Privilege\\.autoGrantWriteSecure\\(").findAll(adb).count())
         assertFalse(adb.contains("pm grant"))
@@ -293,6 +417,36 @@ class KeepAlivePolicyTest {
         assertFalse(start.contains("adbChannelEnabled"))
     }
 
+    @Test fun shizukuHandoffRequiresTheSameLiveOwnerAndIdentityAfterExternalDeath() {
+        for (uid in listOf(0, 2000)) {
+            val owner = String(charArrayOf('a'))
+            val session = com.sheepskip.app.priv.ShizukuHandoff(42L, uid, "external", owner)
+            assertTrue(session.accepts(true, false, owner, uid, true))
+            assertFalse(session.accepts(true, true, owner, uid, true))
+            assertFalse(session.accepts(false, false, owner, uid, true))
+            assertFalse(session.accepts(true, false, String(charArrayOf('a')), uid, true))
+            assertFalse(session.accepts(true, false, owner, 2000 - uid, true))
+            assertFalse(session.accepts(true, false, owner, uid, false))
+            assertFalse(session.accepts(true, false, null, null, false))
+        }
+        val owner = Any()
+        assertFalse(com.sheepskip.app.priv.ShizukuHandoff(1L, 10001, Any(), owner)
+            .accepts(true, false, owner, 10001, true))
+    }
+
+    @Test fun onlyRunningAdbAndShizukuCanBeStoppedFromThePrivilegeCard() {
+        for (source in listOf("ADB", "Root", "Shizuku", null, "unknown")) {
+            for (running in listOf(false, true)) for (starting in listOf(false, true)) {
+                val expected = if (running && !starting && source in listOf("ADB", "Shizuku")) source else null
+                assertEquals("$source running=$running starting=$starting", expected,
+                    com.sheepskip.app.priv.stoppablePrivilegeSource(running, source, starting))
+            }
+        }
+        val service = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+        val stop = service.substringAfter("fun stop(expectedSource: String)")
+        assertTrue(stop.substringBefore("stopped = true").contains("if (stoppableSource != expectedSource) return"))
+    }
+
     @Test fun privilegeCardShowsIntroAndCircularFilledStartStopControls() {
         val source = File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText()
         val intro = "若已经完全允许后台运行、允许自启动，系统还是会杀进程、重启掉无障碍，或要使用自动化模式，均可开启特权服务，一键执行内置的ADB指令，增强应用保活能力。"
@@ -301,12 +455,16 @@ class KeepAlivePolicyTest {
         val card = source.substringAfter("// ---- 状态卡 ----").substringBefore("SegmentedTabs(")
         assertTrue(card.contains("shape = CircleShape"))
         assertTrue(card.contains("Modifier.size(52.dp)"))
-        assertTrue(card.contains("PrivilegeService.running -> Icons.Filled.Stop"))
-        assertTrue(card.contains("rootReadyWithoutStart -> Icons.Filled.Check"))
-        assertTrue(card.contains("!rootReadyWithoutStart"))
-        assertTrue(card.contains("if (PrivilegeService.running) showStopAsk = true"))
-        assertTrue(card.contains("else startSelectedChannel()"))
-        assertTrue(card.contains("PrivilegeService.running || tab != 3"))
+        assertTrue(source.contains("val stopSource = PrivilegeService.stoppableSource"))
+        assertTrue(card.contains("canStop -> Icons.Filled.Stop"))
+        assertTrue(card.contains("PrivilegeService.running || rootReadyWithoutStart -> Icons.Filled.Check"))
+        assertTrue(card.contains("!PrivilegeService.running && !rootReadyWithoutStart && tab != 3"))
+        assertTrue(card.contains("(canStop || canStart)"))
+        assertTrue(card.contains("if (canStop && stopSource == PrivilegeService.stoppableSource) showStopAsk = true"))
+        assertTrue(card.contains("else if (canStart && !PrivilegeService.running) startSelectedChannel()"))
+        assertTrue(source.contains("remember(stopSource)"))
+        assertTrue(source.contains("if (showStopAsk && stopSource != null)"))
+        assertTrue(source.contains("PrivilegeService.stop(stopSource)"))
         assertTrue(card.contains("color = if (controlEnabled) c.actionPillBg else c.neutralPillBg"))
         val start = source.substringAfter("fun startSelectedChannel()").substringBefore("fun runCommand(")
         assertTrue(start.contains("val missing = adbPermissions(context, pairing = false)"))
@@ -355,6 +513,46 @@ class KeepAlivePolicyTest {
             .substringAfter("fun startRoot(context:").substringBefore("fun startShizuku(")
         assertTrue(service.indexOf("if (existing != null && existingTicket != null)") <
             service.indexOf("val ticket = beginStart(app)"))
+    }
+
+    @Test fun colorOsGuideCommandIsExplicitReversibleAndNotPartOfBackgroundRecovery() {
+        val setup = File("src/main/java/com/sheepskip/app/priv/BrandSetup.kt").readText()
+        val color = setup.substringAfter("private fun colorOsCommands()").substringBefore("private fun genericCommands()")
+        val generic = setup.substringAfter("private fun genericCommands()")
+        assertTrue(color.contains("command = DISABLE_A11Y_GUIDE"))
+        assertTrue(color.contains("restoreCommand = RESTORE_A11Y_GUIDE"))
+        assertFalse(generic.contains("A11Y_GUIDE"))
+        assertTrue(setup.contains("com.oplus.safecenter/.accessibility.AccessibilityGuideCloseActivity"))
+        assertFalse(setup.contains("pm disable --user 0 com.oplus.safecenter\""))
+        val page = File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText()
+        assertTrue(page.contains("cmd.restoreCommand?.let"))
+        assertTrue(page.contains("BrandSetup.verifyGuideResult"))
+        assertTrue(page.contains("BrandSetup.isGuideCommand(command)"))
+        for (file in listOf("A11yRestore.kt", "SkipService.kt", "priv/Privilege.kt")) {
+            val source = File("src/main/java/com/sheepskip/app/$file").readText()
+            assertFalse(source.contains("BrandSetup.DISABLE_A11Y_GUIDE"))
+        }
+    }
+
+    @Test fun colorOsGuideCardIsAbsentOnOtherBrandsAndHasExactComponentCommands() {
+        val card = BrandSetup.commands(true).single { BrandSetup.isGuideCommand(it.command) }
+        assertEquals("pm disable --user 0 com.oplus.safecenter/.accessibility.AccessibilityGuideCloseActivity", card.command)
+        assertEquals("pm enable --user 0 com.oplus.safecenter/.accessibility.AccessibilityGuideCloseActivity", card.restoreCommand)
+        assertEquals("禁用系统的无障碍提醒页，对其它应用的同类提醒也会生效。", card.note)
+        assertTrue(BrandSetup.commands(false).none { BrandSetup.isGuideCommand(it.command) || it.restoreCommand != null })
+        assertTrue(card.command.all { it.code in 0x20..0x7e })
+    }
+
+    @Test fun colorOsGuideRequiresMatchingReadbackAndPreservesShellFailures() {
+        val ok = com.sheepskip.app.priv.Privilege.Result(true, 0, "done", com.sheepskip.app.priv.Privilege.Channel.ADB)
+        assertSame(ok, BrandSetup.verifyGuideResult(BrandSetup.DISABLE_A11Y_GUIDE, ok) { 2 })
+        assertSame(ok, BrandSetup.verifyGuideResult(BrandSetup.RESTORE_A11Y_GUIDE, ok) { 1 })
+        assertFalse(BrandSetup.verifyGuideResult(BrandSetup.DISABLE_A11Y_GUIDE, ok) { 1 }.ok)
+        assertFalse(BrandSetup.verifyGuideResult(BrandSetup.RESTORE_A11Y_GUIDE, ok) { 2 }.ok)
+        assertFalse(BrandSetup.verifyGuideResult(BrandSetup.DISABLE_A11Y_GUIDE, ok) { error("not supported") }.ok)
+        val failed = ok.copy(ok = false, exitCode = 1, error = "Permission denied")
+        assertSame(failed, BrandSetup.verifyGuideResult(BrandSetup.DISABLE_A11Y_GUIDE, failed) { fail("failed command read back"); 2 })
+        assertSame(ok, BrandSetup.verifyGuideResult(BrandSetup.EXEMPT_PACKAGE, ok) { fail("unrelated command read back"); 2 })
     }
 
     @Test fun colorOsExemptionCanRunWithoutPlaceholdersAndKeepsItsPosition() {
@@ -414,7 +612,7 @@ class KeepAlivePolicyTest {
 
     @Test fun stoppedPrivilegeKeepsOldSetupOutAndAutomaticRootNeverPrompts() {
         val service = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
-        val stop = service.substringAfter("fun stop()")
+        val stop = service.substringAfter("fun stop(expectedSource: String)")
         assertTrue(stop.indexOf("stopped = true") < stop.indexOf("PrivilegedTouch.stop()"))
         assertTrue(stop.contains("intentGeneration.incrementAndGet()"))
         assertTrue(stop.contains("putBoolean(\"service_stopped\", true)"))

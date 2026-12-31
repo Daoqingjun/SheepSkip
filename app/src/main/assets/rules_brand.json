@@ -11,6 +11,39 @@
   },
   "apps": [
     {
+      "id": "com.xmcy.hykb",
+      "name": "好游快爆",
+      "groups": [
+        {
+          "key": 2026122901,
+          "name": "开屏广告-好游快爆专属",
+          "activityIds": ["com.xmcy.hykb.app.ui.splash.SplashActivity"],
+          "matchTime": 10000,
+          "actionMaximum": 1,
+          "resetMatch": "app",
+          "rules": [
+            {
+              "key": 1,
+              "name": "brand_hykb_splash_skip",
+              "matches": [
+                "FrameLayout[vid=\"skip_view\"][clickable=true][visibleToUser=true] > TextView[vid=\"skip\"][visibleToUser=true][text~=\"^跳过\\\\s*[0-9]{1,2}$\"]"
+              ],
+              "fastQuery": true,
+              "action": "clickCenter",
+              "_sheepskip": {
+                "id": "learned:com.xmcy.hykb:snapshot:1798504033953:window:22364:target:db8a54a60431b3f7501866dba110fd74d039b305d39820aa16cfb3d7742efe98",
+                "source": "GKD",
+                "category": "SPLASH",
+                "type": "splash",
+                "appName": "好游快爆",
+                "note": "2026-12-29 08:30:52 快照中，可点击的 skip_view 直接包含显示跳过倒计时的 skip。08:29:41 诊断中四次点击 skip 中心后均进入主页。按实时文字控件取中心，沿用同目标本机学习规则标识以保留本机优先级。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
       "id": "com.ddyc.lotterytool",
       "groups": [
         {
@@ -39,47 +72,6 @@
                 "type": "splash",
                 "note": "依据2.6.200用户2026-12-27 15:29:39诊断：启动页先出现不带数字的空格跳过控件，宽全局组两次点击后ActionLimitReached，真实广告随后显示跳过5至0；15:28:37.448真实TextView节点clickNode成功。仅认该页面可见TextView数字倒计时，不按本机像素或晚图猜位置。500ms仅为命中后重匹配缓冲，不代替真假控件区分；无数字或未知结构不猜点，节点动作失败不回退手势。本包全局开屏由品牌禁用清单逐包停用，保留源定义及用户偏好。Activity未知仍遵循原生不做页面过滤语义，需实际广告回归。",
                 "appName": "彩虹多多"
-              }
-            }
-          ]
-        }
-      ]
-    },
-    {
-      "id": "com.phoenix.read",
-      "groups": [
-        {
-          "key": 2026122701,
-          "name": "功能类-自绘短剧广告上滑（实验）",
-          "desc": "同时核对自绘视频、底部箭头与进入游戏按钮所在的同容器结构；不读取画面文字。缺少倒计时对照，默认关闭。每个原生计数周期最多成功提交一次上滑，切页、重入应用或亮屏后可能再次执行。",
-          "enable": false,
-          "activityIds": [
-            "com.dragon.read.component.shortvideo.impl.ShortSeriesActivity"
-          ],
-          "rules": [
-            {
-              "key": 1,
-              "name": "brand_hongguo_drawn_ad_swipe",
-              "matches": [
-                "@[vid=\"i7c\"][visibleToUser=true] > FrameLayout[childCount=1] > FrameLayout[childCount=1] > [vid=\"ayj\"][visibleToUser=true] > FrameLayout[childCount=2][getChild(1).name=\"android.view.ViewGroup\"][getChild(1).childCount=0][getChild(1).text=null][getChild(1).desc=null][getChild(1).visibleToUser=true] > ViewGroup[childCount=2][getChild(1).name=\"android.widget.ImageView\"][getChild(1).childCount=0][getChild(1).text=null][getChild(1).desc=null][getChild(1).visibleToUser=true] > ViewGroup[childCount=4] > FrameLayout[visibleToUser=true] > FrameLayout[childCount=1] > TextureView[visibleToUser=true]"
-              ],
-              "fastQuery": true,
-              "action": "swipe",
-              "actionMaximum": 1,
-              "actionCd": 1000,
-              "resetMatch": "activity",
-              "swipeArg": {
-                "start": { "x": "screenWidth/2", "y": "screenHeight * 0.7" },
-                "end": { "x": "screenWidth/2", "y": "screenHeight * 0.3" },
-                "duration": 200
-              },
-              "_sheepskip": {
-                "id": "brand_hongguo_drawn_ad_swipe",
-                "source": "GKD",
-                "category": "INAPP",
-                "type": "feature",
-                "note": "依据用户2026-12-27 00:13:49完整396节点快照：i7c/ayj广告容器、可见TextureView、同层ImageView箭头，以及原图进入游戏位置的无文字ViewGroup。单一选择器将三项结构证据绑定同一容器；提示与按钮文案未暴露text/desc，不靠空文本或选集消失单独触发。不点击进入游戏；仅上滑，沿用现有轨迹。仅单场景证据，不能区分同结构倒计时，默认关闭且每原生计数周期一次；切页、重入应用、亮屏等原生重置后可能再执行。Activity有值时按原生前缀过滤，缺失时仍依赖该结构，需手动启用实测；ID随红果升级可能变化。",
-                "appName": "红果免费短剧"
               }
             }
           ]

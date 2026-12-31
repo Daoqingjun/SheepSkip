@@ -263,10 +263,15 @@ private fun MatchDiagnosticCapture.limitExportSize(): MatchDiagnosticArchive {
         jsonBytes(
             JsonObject(querySummarySections(records.map { it.copy(detailsRetained = false) })),
         )
+    val prioritySummaries = queryRecordings.filter {
+        it.completed && (it.outcome == "failed" || it.outcome == "cancelled" || it.failure != null ||
+            it.incomplete != null || (it.durationNanos ?: 0) >= 500_000_000L)
+    }.takeLast(128).toSet()
+    val summaryCandidates = queryRecordings.filterNot { it in prioritySummaries } + prioritySummaries
     val summaries =
         DiagnosticBudget(
             1_000_000L,
-            { budget -> retainRecent(queryRecordings, budget, ::summaryBytes) },
+            { budget -> retainRecent(summaryCandidates, budget, ::summaryBytes).sortedBy { it.queryId } },
             ::summaryBytes,
         )
     val detailCandidates =

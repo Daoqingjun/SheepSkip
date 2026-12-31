@@ -12,6 +12,7 @@ data class ForegroundDebugState(
     val foreground: ForegroundDecision,
     val serviceEffective: Boolean,
     val subscribedEventTypes: Int? = null,
+    val serviceConfig: MatchServiceConfig? = null,
 )
 
 @Serializable

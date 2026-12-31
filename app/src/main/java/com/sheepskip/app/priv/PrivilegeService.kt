@@ -1,21 +1,52 @@
 package com.sheepskip.app.priv
 
 import android.content.Context
+import android.os.IBinder
+import com.sheepskip.app.KeepAliveDiagnostics
+import com.sheepskip.app.priv.Privilege.Channel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import priv.kit.core.Privilege as BinderPrivilege
+import priv.kit.core.PrivilegeServerInfo
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+
+/** A previous successful start selects the route. It never proves a current grant. */
+internal fun homePrivilegeChannel(stopped: Boolean, active: String?, saved: String?,
+    previousAdb: Boolean, previousRoot: Boolean): Channel = when {
+    stopped -> Channel.NONE
+    active == "Shizuku" -> Channel.SHIZUKU
+    active == "ADB" -> Channel.ADB
+    saved != null -> Channel.entries.firstOrNull { it.name == saved } ?: Channel.NONE
+    previousAdb -> Channel.ADB
+    active == "Root" || previousRoot -> Channel.ROOT
+    else -> Channel.NONE
+}
+
+internal fun homeInputReady(current: Boolean, owner: Any, connected: Any?, alive: Boolean, inputReady: Boolean) =
+    current && owner === connected && alive && inputReady
+
+internal fun stoppablePrivilegeSource(running: Boolean, source: String?, adbStarting: Boolean): String? =
+    source?.takeIf { running && !adbStarting && (it == "ADB" || it == "Shizuku") }
+
+/** Only a verified, process-local session can survive loss of its external transport. */
+internal class ShizukuHandoff<T : Any>(val ticket: Long, val uid: Int, val external: T, val owner: T) {
+    fun accepts(current: Boolean, externalAlive: Boolean, liveOwner: T?, liveUid: Int?, alive: Boolean) =
+        current && !externalAlive && alive && liveOwner === owner && liveUid == uid && (uid == 0 || uid == 2000)
+}
 
 /**
  * 特权服务的状态与启动日志。
  *
  * 页面形态参照 GKD 的 priv 模块（「特权服务」页）：状态卡 + 通道页签 + 启动 + 启动日志。
  *
- * 通道负责启动与授权；自动化和特权输入复用 priv-kit Binder 进程。
- * 一次性管理命令仍通过现有 ADB / Shizuku / Root 通道执行。
+ * 无线 ADB 负责启动；运行期间由 priv-kit Binder 承接命令、自动化和特权输入。
  */
 object PrivilegeService {
+    @Volatile private var shizukuSession: ShizukuHandoff<IBinder>? = null
     private val intentLock = Any()
     private val intentGeneration = java.util.concurrent.atomic.AtomicLong()
     @Volatile private var app: Context? = null
@@ -43,6 +74,7 @@ object PrivilegeService {
         initialize(context)
         return synchronized(intentLock) {
             val ticket = intentGeneration.incrementAndGet()
+            shizukuSession = null
             stopped = false
             app?.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE)?.edit()
                 ?.putBoolean("service_stopped", false)?.apply()
@@ -52,12 +84,28 @@ object PrivilegeService {
 
     internal fun rootServerChanged(context: Context, server: priv.kit.core.PrivilegeServerInfo?) {
         val ticket = setupTicket(context) ?: return
+        val active = shizukuSession
+        if (active != null && (server?.lifecycleBinder !== active.owner || !active.owner.isBinderAlive)) {
+            main.post {
+                if (shizukuSession === active && BinderPrivilege.serverState.value?.lifecycleBinder !== active.owner) {
+                    shizukuSession = null
+                    shizukuDisconnected()
+                }
+            }
+        }
         if (server?.uid == 0 && server.lifecycleBinder.isBinderAlive) {
             Privilege.autoGrantWriteSecure(context, "root_server_connected")
         } else main.post {
             val live = priv.kit.core.Privilege.serverState.value
             if (isCurrent(ticket) && source == "Root" &&
                 (live?.uid != 0 || !live.lifecycleBinder.isBinderAlive)) { running = false; source = null }
+            if (isCurrent(ticket) && source == null && !adbStarting && !adbStopping &&
+                live?.uid == 2000 && live.lifecycleBinder.isBinderAlive && hasAdbRecoveryIntent(context) &&
+                adbPrefs(context).getInt("local_server_pid", -1) == live.pid &&
+                bootCount(context)?.let { it == adbPrefs(context).getInt("local_server_boot", -1) } == true) {
+                publishAdb(live)
+                Privilege.autoGrantWriteSecure(context, "channel_connected", ticket)
+            }
         }
     }
 
@@ -120,12 +168,18 @@ object PrivilegeService {
         val existing = Privilege.liveRootServer()
         val existingTicket = setupTicket(app)
         if (existing != null && existingTicket != null) {
+            rememberChannel(app, existingTicket, Channel.ROOT)
             publishRoot(existingTicket, existing)
             Privilege.autoGrantWriteSecure(app, "channel_connected", existingTicket)
             main.post { onDone(isCurrent(existingTicket) && existing.lifecycleBinder.isBinderAlive) }
             return
         }
         val ticket = beginStart(app)
+        startRootWithTicket(app, ticket, onDone)
+    }
+
+    private fun startRootWithTicket(app: Context, ticket: Long, onDone: (Boolean) -> Unit) {
+        if (!isCurrent(ticket)) { onDone(false); return }
         running = false
         source = null
         log("启动来源：Root")
@@ -151,6 +205,7 @@ object PrivilegeService {
             if (server != null && isCurrent(ticket)) {
                 app.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE).edit()
                     .putBoolean("root_authorized", true).apply()
+                rememberChannel(app, ticket, Channel.ROOT)
                 publishRoot(ticket, server)
                 Privilege.autoGrantWriteSecure(app, "channel_connected", ticket)
             }
@@ -164,14 +219,21 @@ object PrivilegeService {
      * 「已授权」看的是 Shizuku 侧给不给羊跳跳权限；权限过了才谈得上执行命令。
      */
     fun startShizuku(context: Context, onDone: (Boolean) -> Unit) {
-        val ticket = beginStart(context)
+        startShizukuWithTicket(context, beginStart(context), onDone)
+    }
+
+    private fun startShizukuWithTicket(context: Context, ticket: Long, onDone: (Boolean) -> Unit) {
+        if (!isCurrent(ticket)) { onDone(false); return }
         log("启动来源：Shizuku")
         if (!Privilege.shizukuReady()) {
             log("Shizuku 不可用：没装、没运行，或还没给羊跳跳授权")
             onDone(false)
             return
         }
+        val external = rikka.shizuku.Shizuku.getBinder()
         val uid = Privilege.shizukuUid()
+        fun authorized() = isCurrent(ticket) && external != null && external.isBinderAlive &&
+            rikka.shizuku.Shizuku.getBinder() === external && Privilege.shizukuReady() && Privilege.shizukuUid() == uid
         val who = when (uid) {
             0 -> "root 身份"
             2000 -> "adb 身份"
@@ -182,42 +244,267 @@ object PrivilegeService {
             null, Privilege.Channel.SHIZUKU, "id", 10_000L
         )
         log("id → ${r.output.ifEmpty { r.error ?: "(无输出)" }}")
-        if (!isCurrent(ticket)) { onDone(false); return }
-        if (r.ok) {
+        if (!r.ok || external == null || !authorized() || !Regex("(?:^|\\s)uid=$uid(?:\\D|$)").containsMatchIn(r.output)) {
+            onDone(false)
+            return
+        }
+        val local = runCatching {
+            runBlocking { PrivilegedTouch.prepareShizukuServer(context.applicationContext, uid, ::authorized) }
+        }.onFailure { log("本地服务未就绪：${it.javaClass.simpleName}") }.getOrNull()
+        if (!authorized()) { onDone(false); return }
+        main.post {
+            if (!isCurrent(ticket) || !external.isBinderAlive || rikka.shizuku.Shizuku.getBinder() !== external) {
+                onDone(false)
+                return@post
+            }
+            rememberChannel(context, ticket, Channel.SHIZUKU)
+            val ready = local?.takeIf { it.lifecycleBinder.isBinderAlive &&
+                BinderPrivilege.serverState.value?.lifecycleBinder === it.lifecycleBinder }
+            shizukuSession = ready?.let { ShizukuHandoff(ticket, uid, external, it.lifecycleBinder) }
             running = true
             source = "Shizuku"
-            Privilege.autoGrantWriteSecure(context, "channel_connected")
-            log("已连接")
-        } else {
-            running = false
-            source = null
+            Privilege.autoGrantWriteSecure(context, "channel_connected", ticket)
+            log(if (ready != null) "已连接，本地特权服务已就绪" else "已连接 Shizuku，本地服务未就绪，暂不支持断链接管")
+            onDone(true)
         }
-        onDone(r.ok)
+    }
+
+    internal fun localShizukuServer(): PrivilegeServerInfo? {
+        val session = shizukuSession ?: return null
+        if (source != "Shizuku" || !running || rikka.shizuku.Shizuku.getBinder()?.isBinderAlive == true) return null
+        return BinderPrivilege.serverState.value?.takeIf {
+            session.accepts(isCurrent(session.ticket), session.external.isBinderAlive,
+                it.lifecycleBinder, it.uid, it.lifecycleBinder.isBinderAlive)
+        }
+    }
+
+    internal fun shizukuDisconnected() {
+        val ticket = intentGeneration.get()
+        main.post {
+            if (!isCurrent(ticket) || source != "Shizuku" || rikka.shizuku.Shizuku.getBinder()?.isBinderAlive == true) return@post
+            val local = localShizukuServer()
+            if (local == null) {
+                shizukuSession = null
+                running = false
+                source = null
+                log("Shizuku 连接已断开，本地服务不可用")
+            } else {
+                log("Shizuku 连接已断开，已由本地特权服务接管")
+                app?.let { Privilege.autoGrantWriteSecure(it, "channel_connected", ticket) }
+            }
+        }
+    }
+
+    /** A replacement external Binder must not inherit the previous grant or change shell/root identity. */
+    internal fun shizukuReceived() {
+        val previous = shizukuSession ?: return
+        val incoming = rikka.shizuku.Shizuku.getBinder() ?: return
+        if (previous.external === incoming) return
+        shizukuSession = null
+        Thread({
+            if (!isCurrent(previous.ticket) || !Privilege.shizukuReady() || Privilege.shizukuUid() != previous.uid) return@Thread
+            main.post {
+                if (isCurrent(previous.ticket) && running && source == "Shizuku" &&
+                    incoming.isBinderAlive && rikka.shizuku.Shizuku.getBinder() === incoming &&
+                    previous.owner.isBinderAlive && BinderPrivilege.serverState.value?.lifecycleBinder === previous.owner) {
+                    shizukuSession = ShizukuHandoff(previous.ticket, previous.uid, incoming, previous.owner)
+                }
+            }
+        }, "shizuku-recheck").start()
+    }
+
+    internal fun shizukuPermissionDenied() {
+        if (source != "Shizuku") return
+        val ticket = intentGeneration.get()
+        shizukuSession = null
+        main.post { if (isCurrent(ticket) && source == "Shizuku") stop("Shizuku") }
+    }
+
+    private fun adbPrefs(context: Context) = context.getSharedPreferences("adb_pairing", Context.MODE_PRIVATE)
+
+    internal fun hasAdbRecoveryIntent(context: Context): Boolean =
+        setupTicket(context) != null && adbPrefs(context).getBoolean("last_start_adb", false)
+
+    internal fun rememberChannel(context: Context, ticket: Long, channel: Channel) = synchronized(intentLock) {
+        if (isCurrent(ticket) && channel != Channel.NONE) adbPrefs(context).edit()
+            .putString("last_channel", channel.name).putBoolean("last_start_adb", channel == Channel.ADB).apply()
+    }
+
+    internal data class HomeConnection(val ticket: Long, val channel: Channel, val owner: IBinder)
+    private var homeStarting = false
+
+    /** Called only by the user's ON gesture. Never clear a separate service stop or switch providers. */
+    internal fun resumeFromHome(context: Context, done: (Boolean, HomeConnection?) -> Unit) {
+        val app = context.applicationContext
+        val ticket = setupTicket(app)
+        val prefs = adbPrefs(app)
+        val channel = homePrivilegeChannel(ticket == null, source.takeIf { running },
+            prefs.getString("last_channel", null), prefs.getBoolean("last_start_adb", false),
+            app.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE).getBoolean("root_authorized", false))
+        if (ticket == null || homeStarting || adbStarting || adbStopping) { done(false, null); return }
+        if (channel == Channel.NONE) { done(true, null); return }
+        homeStarting = true
+        fun finish(ok: Boolean) {
+            main.post {
+                val server = if (!ok || !isCurrent(ticket)) null else when (channel) {
+                    Channel.ROOT -> Privilege.liveRootServer()
+                    Channel.ADB -> localAdbServer()
+                    Channel.SHIZUKU -> BinderPrivilege.serverState.value?.takeIf {
+                        val session = shizukuSession
+                        session != null && session.ticket == ticket && session.owner === it.lifecycleBinder && session.uid == it.uid
+                    }
+                    Channel.NONE -> null
+                }
+                val owner = server?.lifecycleBinder?.takeIf { it.isBinderAlive }
+                if (owner == null) {
+                    homeStarting = false
+                    KeepAliveDiagnostics.record(app, "home_privilege", channel.name, "unavailable")
+                    done(false, null)
+                } else PrivilegedTouch.recheckFromHome(app, ticket, owner) { ready ->
+                    homeStarting = false
+                    val live = homeInputReady(isCurrent(ticket), owner, BinderPrivilege.serverState.value?.lifecycleBinder,
+                        owner.isBinderAlive, ready && PrivilegedTouch.available)
+                    if (live) rememberChannel(app, ticket, channel)
+                    KeepAliveDiagnostics.record(app, "home_privilege", channel.name, if (live) "input_ready" else "input_unavailable")
+                    done(live, if (live) HomeConnection(ticket, channel, owner) else null)
+                }
+            }
+        }
+        when (channel) {
+            Channel.ROOT -> if (Privilege.liveRootServer() != null) startRoot(app, ::finish)
+                else startRootWithTicket(app, ticket, ::finish)
+            Channel.SHIZUKU -> if (localShizukuServer() != null) finish(true) else Thread({
+                runCatching { startShizukuWithTicket(app, ticket, ::finish) }.onFailure { finish(false) }
+            }, "home-shizuku").start()
+            Channel.ADB -> Thread({
+                runCatching { BinderPrivilege.connectReadyServer() }
+                val paired = runCatching { AdbKey.hasStoredIdentity(app) }.getOrDefault(false)
+                main.post {
+                    if (!isCurrent(ticket)) { finish(false); return@post }
+                    val existing = BinderPrivilege.serverState.value
+                    if (!adbAvailable() && existing != null && existing.uid == 2000 && existing.lifecycleBinder.isBinderAlive &&
+                        hasAdbRecoveryIntent(app) && prefs.getInt("local_server_pid", -1) == existing.pid &&
+                        bootCount(app)?.let { it == prefs.getInt("local_server_boot", -1) } == true) publishAdb(existing)
+                    if (!adbAvailable() && (!paired || !hasAdbRecoveryIntent(app))) { finish(false); return@post }
+                    startAdb(app, port = null, recovery = { isCurrent(ticket) }, allowTemporaryEnable = true) { ok, _ -> finish(ok) }
+                }
+            }, "home-adb").start()
+            Channel.NONE -> finish(false)
+        }
+    }
+
+    internal fun recoverAdb(context: Context, reason: String, stillNeeded: () -> Boolean) {
+        adbMain.post {
+            if (adbStarting || adbAvailable() || !stillNeeded() ||
+                !hasAdbRecoveryIntent(context) || !AdbKey.hasStoredIdentity(context)) return@post
+            if (android.os.Build.VERSION.SDK_INT < 30 ||
+                context.getSystemService(android.os.PowerManager::class.java)?.isInteractive != true ||
+                context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false ||
+                !AdbDiscovery.hasLocalNetworkPermission(context)) return@post
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now < adbRecoveryAllowedAt) return@post
+            val action = WirelessDebuggingSettings.prepareRecovery(context, now >= adbEnableAllowedAt)
+            if (action == WirelessDebuggingSettings.RecoveryAction.REQUEST_ENABLE) adbEnableAllowedAt = now + 60_000L
+            com.sheepskip.app.KeepAliveDiagnostics.record(context, "adb_recovery", reason, action.name.lowercase())
+            if (action == WirelessDebuggingSettings.RecoveryAction.WAIT) return@post
+            startAdb(context, port = null, recovery = stillNeeded,
+                allowTemporaryEnable = action == WirelessDebuggingSettings.RecoveryAction.REQUEST_ENABLE) { ok, _ ->
+                adbRecoveryAllowedAt = if (ok) 0L else android.os.SystemClock.elapsedRealtime() + 3_000L
+                com.sheepskip.app.KeepAliveDiagnostics.record(context, "adb_recovery", reason,
+                    if (ok) "local_server_connected" else "local_server_failed")
+                if (ok) AutomationRuntime.checkEvent(context, "channel_connected")
+            }
+        }
     }
 
     private val adbMain = android.os.Handler(android.os.Looper.getMainLooper())
+    private var adbRecoveryAllowedAt = 0L
+    private var adbEnableAllowedAt = 0L
     private var adbDiscovery: AdbDiscovery? = null
     @Volatile private var adbGeneration = 0L
     private var adbDone: ((Boolean, String) -> Unit)? = null
     private var adbTimeout: Runnable? = null
+    private var adbDiscoveryRetry: Runnable? = null
+    private var adbRestoreWireless = false
+    private var adbWorker: Thread? = null
+    private var adbStopping = false
+    private var adbRestoring = false
+    @Volatile private var adbOwner: IBinder? = null
     var adbStarting by mutableStateOf(false)
         private set
 
+    internal fun localAdbServer(): PrivilegeServerInfo? {
+        val owner = adbOwner ?: return null
+        if (!owner.isBinderAlive || stoppedByUser) return null
+        return BinderPrivilege.serverState.value?.takeIf { it.lifecycleBinder === owner && it.uid == 2000 }
+    }
+
+    internal fun adbAvailable(): Boolean = localAdbServer() != null
+
+    private fun bootCount(context: Context): Int? = runCatching {
+        android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT)
+    }.getOrNull()
+
+    private fun publishAdb(server: PrivilegeServerInfo) {
+        val owner = server.lifecycleBinder
+        adbOwner = owner
+        running = true
+        source = "ADB"
+        runCatching { owner.linkToDeath({ adbMain.post { refreshAdbState() } }, 0) }
+            .onFailure { adbMain.post { refreshAdbState() } }
+    }
+
+    private fun restoreWirelessAfterAdb(context: Context, done: (Boolean) -> Unit) {
+        if (!adbRestoreWireless) { done(true); return }
+        adbRestoreWireless = false
+        adbRestoring = true
+        WirelessDebuggingSettings.restoreOffAfterStartup(context, adbMain) { restored ->
+            adbRestoring = false
+            log(if (restored) "已恢复无线调试为关闭" else "无线调试关闭未确认，请检查系统开关")
+            done(restored)
+        }
+    }
+
+    private fun stopAdbDiscovery() {
+        adbDiscoveryRetry?.let(adbMain::removeCallbacks)
+        adbDiscoveryRetry = null
+        adbDiscovery?.stop()
+        adbDiscovery = null
+        adbTimeout?.let(adbMain::removeCallbacks)
+        adbTimeout = null
+    }
+
     /** 仅启动时发现连接端口；不复用配对端口、不通过 root 或外部服务兜底。 */
-    fun startAdb(context: Context, port: Int? = null, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+    fun startAdb(context: Context, port: Int? = null, onDone: (Boolean, String) -> Unit = { _, _ -> }) =
+        startAdb(context, port, recovery = null, allowTemporaryEnable = true, onDone = onDone)
+
+    private fun startAdb(
+        context: Context,
+        port: Int?,
+        recovery: (() -> Boolean)?,
+        allowTemporaryEnable: Boolean,
+        onDone: (Boolean, String) -> Unit
+    ) {
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
-            adbMain.post { startAdb(context, port, onDone) }
+            adbMain.post { startAdb(context, port, recovery, allowTemporaryEnable, onDone) }
             return
         }
-        if (adbStarting) {
-            onDone(false, "ADB 正在启动，请稍候")
+        if (adbStarting || adbStopping || adbRestoring || adbWorker != null) {
+            onDone(false, "ADB 正在启动或停止，请稍候")
             return
         }
         val app = context.applicationContext
-        val ticket = beginStart(app)
-        if (source == "ADB" && AdbConnectionClient.isConnected()) {
-            Privilege.autoGrantWriteSecure(app, "channel_connected")
+        val ticket = if (recovery == null) beginStart(app) else setupTicket(app) ?: return
+        if (adbAvailable()) {
+            if (recovery == null) rememberChannel(app, ticket, Channel.ADB)
+            running = true
+            source = "ADB"
+            Privilege.autoGrantWriteSecure(app, "channel_connected", ticket)
             onDone(true, "ADB 特权服务已启动")
+            return
+        }
+        if (android.os.Build.VERSION.SDK_INT < 30) {
+            onDone(false, "无线 ADB 需要 Android 11 或更高版本")
             return
         }
         if (!AdbDiscovery.hasLocalNetworkPermission(app)) {
@@ -225,77 +512,164 @@ object PrivilegeService {
             onDone(false, AdbDiscovery.LOCAL_NETWORK_REQUIRED)
             return
         }
+        val wirelessWasEnabled = WirelessDebuggingSettings.enabled(app)
+        if (wirelessWasEnabled == false) {
+            val request = if (allowTemporaryEnable && adbPrefs(app).getBoolean("paired", false) &&
+                AdbKey.hasStoredIdentity(app)) WirelessDebuggingSettings.requestNetworkConfirmation(app)
+                else WirelessDebuggingSettings.NetworkRequest.OPEN_SETTINGS
+            if (request == WirelessDebuggingSettings.NetworkRequest.OPEN_SETTINGS) {
+                val message = "请在系统设置开启无线调试；首次使用需完成配对"
+                log(message)
+                onDone(false, message)
+                return
+            }
+            adbRestoreWireless = request == WirelessDebuggingSettings.NetworkRequest.REQUESTED
+        }
         adbStarting = true
         val generation = ++adbGeneration
         adbDone = onDone
-        log("启动来源：ADB；正在查找本机连接端口")
-        fun complete(ok: Boolean, message: String) {
+        log(if (adbRestoreWireless) "已请求临时开启无线调试，正在等待新的连接端口"
+            else "启动来源：ADB；正在查找本机连接端口")
+        fun current() = generation == adbGeneration && isCurrent(ticket) && (recovery?.invoke() != false)
+        fun complete(server: PrivilegeServerInfo?, message: String) {
             if (generation != adbGeneration) return
-            adbDiscovery?.stop()
-            adbDiscovery = null
-            adbTimeout?.let { adbMain.removeCallbacks(it) }
-            adbTimeout = null
+            adbGeneration++
+            stopAdbDiscovery()
             adbStarting = false
-            if (ok) {
-                running = true
-                source = "ADB"
-                // Grant commands run before ordinary input preparation on the shared ADB connection.
+            AdbConnectionClient.close()
+            val ready = server?.takeIf { it.lifecycleBinder.isBinderAlive &&
+                BinderPrivilege.serverState.value?.lifecycleBinder === it.lifecycleBinder }
+            if (ready != null) {
+                adbPrefs(app).edit().putInt("local_server_pid", ready.pid)
+                    .putInt("local_server_boot", bootCount(app) ?: -1).apply()
+                publishAdb(ready)
+                rememberChannel(app, ticket, Channel.ADB)
                 Privilege.autoGrantWriteSecure(app, "channel_connected", ticket)
-            } else {
-                adbGeneration++
-                AdbConnectionClient.close()
-                if (source == "ADB") { running = false; source = null }
+            } else if (source == "ADB") {
+                running = false
+                source = null
             }
-            log(message)
+            val ok = ready != null
+            val result = if (server != null && !ok) "ADB 本地服务已断开" else message
+            log(result)
             val callback = adbDone
             adbDone = null
-            callback?.invoke(ok, message)
-        }
-        adbTimeout = Runnable { complete(false, "ADB 启动超时，请确认无线调试已开启；已配对时可直接重试启动") }
-            .also { adbMain.postDelayed(it, 25_000L) }
-        var connecting = false
-        fun connectEndpoint(endpoint: AdbDiscovery.Found) {
-            if (!connecting && generation == adbGeneration && adbStarting) {
-                connecting = true
-                adbDiscovery?.stop()
-                log("ADB 连接 ${endpoint.host}:${endpoint.port}")
-                Thread {
-                    val result = try {
-                        AdbConnectionClient.connect(context.applicationContext, endpoint.host, endpoint.port)
-                    } catch (e: Exception) {
-                        Privilege.Result(false, -1, "", Privilege.Channel.ADB, e.message ?: "连接异常")
-                    }
-                    adbMain.post {
-                        if (generation != adbGeneration || !adbStarting) return@post
-                        if (result.ok) app.getSharedPreferences("adb_pairing", Context.MODE_PRIVATE)
-                            .edit().putInt("connect_port", endpoint.port).apply()
-                        complete(result.ok, if (result.ok) "ADB 已启动：${result.output}" else "ADB 启动失败：${result.error ?: result.output}")
-                    }
-                }.apply { name = "adb-start" }.start()
+            restoreWirelessAfterAdb(app) { restored ->
+                val live = ok && adbAvailable() && isCurrent(ticket)
+                val status = if (ok && !live) "ADB 启动已取消或本地服务已断开" else result
+                callback?.invoke(live, if (restored) status else "$status。无线调试关闭未确认，请检查系统开关")
             }
         }
-        val savedPort = app.getSharedPreferences("adb_pairing", Context.MODE_PRIVATE).getInt("connect_port", 0)
+        adbTimeout = Runnable { complete(null, "ADB 启动超时，请确认系统已允许当前 Wi-Fi 并重试") }
+            .also { adbMain.postDelayed(it, 25_000L) }
+        var connecting = false
+        var discoveredEndpoints = emptyList<AdbDiscovery.Found>()
+        val attemptedPorts = mutableSetOf<Int>()
+        fun retryDiscovery() {
+            if (current() && !connecting && discoveredEndpoints.none { it.port !in attemptedPorts }) {
+                adbDiscovery?.stop()
+                adbDiscovery?.start()
+            }
+        }
+        fun connectEndpoint(endpoint: AdbDiscovery.Found, cached: Boolean = false) {
+            if (!connecting && generation == adbGeneration && adbStarting) {
+                if (!current()) { complete(null, "ADB 启动已取消"); return }
+                if (!cached && !attemptedPorts.add(endpoint.port)) return
+                connecting = true
+                log("ADB 连接 ${endpoint.host}:${endpoint.port}")
+                adbWorker = Thread {
+                    fun connect() = AdbConnectionClient.connect(app, endpoint.host, endpoint.port,
+                        reuseOnly = recovery != null || adbPrefs(app).getBoolean("paired", false), allowed = ::current)
+                    val first = connect()
+                    // mDNS 也可能返回刚发布的新端口；首次 shell 中断时只补一次认证，不重放启动命令。
+                    val result = if (!first.ok && current() && port == null && !cached &&
+                        first.error == AdbConnectionClient.SHELL_INCOMPLETE) {
+                        Thread.sleep(250L)
+                        connect()
+                    } else first
+                    val server = if (result.ok && current()) runCatching { startLocalAdbServer(::current) } else null
+                    adbMain.post {
+                        adbWorker = null
+                        if (!current() || !adbStarting) {
+                            server?.getOrNull()?.let { stopLocalAdbServer(it.lifecycleBinder) }
+                            complete(null, "ADB 启动已取消")
+                            return@post
+                        }
+                        if (!result.ok && port == null) {
+                            log("ADB 端口连接失败：${result.error ?: result.output}；继续查找可用端口")
+                            connecting = false
+                            discoveredEndpoints.firstOrNull { it.port !in attemptedPorts }?.let { connectEndpoint(it) }
+                            return@post
+                        }
+                        val ready = server?.getOrNull()
+                        if (ready != null) adbPrefs(app).edit().putInt("connect_port", endpoint.port).apply()
+                        val failure = server?.exceptionOrNull()?.message ?: result.error ?: result.output
+                        complete(ready, if (ready != null) "ADB 本地特权服务已启动" else "ADB 启动失败：$failure")
+                    }
+                }.apply { name = "adb-start" }
+                adbWorker?.start()
+            }
+        }
+        val savedPort = adbPrefs(app).getInt("connect_port", 0)
         if (port != null) {
-            if (port !in 1..65535) complete(false, "ADB 连接端口无效")
+            if (port !in 1..65535) complete(null, "ADB 连接端口无效")
             else connectEndpoint(AdbDiscovery.Found(AdbDiscovery.TYPE_CONNECT, "127.0.0.1", port))
         } else {
             adbDiscovery = AdbDiscovery(app, onError = { log(it) }) { found ->
-                found.firstOrNull { it.type == AdbDiscovery.TYPE_CONNECT }?.let { connectEndpoint(it) }
+                discoveredEndpoints = found.filter { it.type == AdbDiscovery.TYPE_CONNECT }
+                discoveredEndpoints.firstOrNull { it.port !in attemptedPorts }?.let { connectEndpoint(it) }
             }
             adbDiscovery?.start()
-            // 只在本次显式启动期间回退一次；无扫描、无心跳，失败后让用户核对动态端口。
-            if (savedPort in 1..65535) adbMain.postDelayed({
-                if (!connecting && generation == adbGeneration && adbStarting)
-                    connectEndpoint(AdbDiscovery.Found(AdbDiscovery.TYPE_CONNECT, "127.0.0.1", savedPort))
+            // 开关可能刚由应用或用户开启，旧记录仍在缓存；仅本轮无候选时有界重订。
+            adbDiscoveryRetry = Runnable(::retryDiscovery).also {
+                adbMain.postDelayed(it, 3_000L)
+                adbMain.postDelayed(it, 8_000L)
+            }
+            // 当前开关已开启时，可短暂尝试上次认证成功的本机端口；恢复失败仍等待动态端口。
+            if (wirelessWasEnabled == true && savedPort in 1..65535) adbMain.postDelayed({
+                if (!connecting && savedPort !in attemptedPorts && generation == adbGeneration && adbStarting)
+                    connectEndpoint(AdbDiscovery.Found(AdbDiscovery.TYPE_CONNECT, "127.0.0.1", savedPort), cached = true)
             }, 1_500L)
         }
     }
 
+    private fun startLocalAdbServer(current: () -> Boolean): PrivilegeServerInfo {
+        AutomationConnection.enableHiddenApiAccess()
+        check(current()) { "ADB 启动已取消" }
+        runCatching { BinderPrivilege.connectReadyServer() }
+        val existing = BinderPrivilege.serverState.value?.takeIf { it.lifecycleBinder.isBinderAlive }
+        check(existing == null) { "已有本地特权服务在运行，请使用当前通道" }
+        check(current()) { "ADB 启动已取消" }
+        val result = AdbConnectionClient.exec(BinderPrivilege.nativeStarterCommand, 8_000L)
+        runCatching { BinderPrivilege.connectReadyServer() }
+        val server = runBlocking {
+            withTimeoutOrNull(5_000L) {
+                BinderPrivilege.serverState.first { it?.uid == 2000 && it.lifecycleBinder.isBinderAlive }
+            }
+        }
+        return checkNotNull(server) { result.error ?: "未收到本地 shell 特权服务回执" }
+    }
+
+    private fun stopLocalAdbServer(owner: IBinder) {
+        adbStopping = true
+        Thread({
+            val closed = runCatching {
+                if (BinderPrivilege.serverState.value?.lifecycleBinder === owner && owner.isBinderAlive)
+                    BinderPrivilege.shutdownServer()
+            }
+            adbMain.post {
+                adbStopping = false
+                if (closed.isFailure) log("本地 ADB 服务停止未确认")
+            }
+        }, "adb-local-stop").start()
+    }
+
     fun refreshAdbState() {
-        if (source == "ADB" && !AdbConnectionClient.isConnected()) {
+        if (source == "ADB" && !adbAvailable()) {
+            adbOwner = null
             running = false
             source = null
-            log("ADB 连接已断开，请重新启动")
+            log("ADB 本地特权服务已断开，请重新启动")
         }
     }
 
@@ -304,24 +678,40 @@ object PrivilegeService {
             adbMain.post { stopAdb() }
             return
         }
+        app?.let {
+            val prefs = adbPrefs(it)
+            val edit = prefs.edit().putBoolean("last_start_adb", false)
+                .remove("local_server_pid").remove("local_server_boot")
+            if (prefs.getBoolean("last_start_adb", false) || prefs.getString("last_channel", null) == Channel.ADB.name)
+                edit.putString("last_channel", Channel.NONE.name)
+            edit.apply()
+        }
         adbGeneration++
         adbStarting = false
-        adbDiscovery?.stop()
-        adbDiscovery = null
-        adbTimeout?.let { adbMain.removeCallbacks(it) }
-        adbTimeout = null
+        stopAdbDiscovery()
         val callback = adbDone
         adbDone = null
         AdbConnectionClient.close()
+        val owner = adbOwner
+        adbOwner = null
+        if (owner != null) stopLocalAdbServer(owner)
         if (source == "ADB") { running = false; source = null }
         PrivilegedTouch.stop()
-        callback?.invoke(false, "ADB 启动已取消")
+        app?.let { context ->
+            restoreWirelessAfterAdb(context) { restored ->
+                callback?.invoke(false, if (restored) "ADB 启动已取消" else "ADB 启动已取消，无线调试关闭未确认")
+            }
+        }
     }
 
-    /** ADB 停止时也释放连接；Root/外部保留原状态语义。 */
-    fun stop() {
+    val stoppableSource: String? get() = stoppablePrivilegeSource(running, source, adbStarting)
+
+    /** 确认弹窗打开后通道可能已切换，写入停用状态前再核对一次。 */
+    fun stop(expectedSource: String) {
         synchronized(intentLock) {
+            if (stoppableSource != expectedSource) return
             stopped = true
+            shizukuSession = null
             intentGeneration.incrementAndGet()
             app?.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE)?.edit()
                 ?.putBoolean("service_stopped", true)?.apply()

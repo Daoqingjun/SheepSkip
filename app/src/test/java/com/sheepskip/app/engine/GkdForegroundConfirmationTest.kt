@@ -165,7 +165,7 @@ class GkdForegroundConfirmationTest {
         assertTrue(source.contains("if (event.windowChanges and foregroundChanges == 0) return"))
         assertTrue(source.contains("coordinator.scheduleFollowUp(this)"))
         assertTrue(source.contains("finally { checkFutureStartJob() }"))
-        assertTrue(source.contains("runQuery(this, forced = !recent)"))
+        assertTrue(source.contains("runQuery(this, forced = !recent, trigger = \"query_follow_up\")"))
         assertTrue(source.contains("(byEvent || source != null)"))
         assertTrue(source.contains("queryRootNode().also { if (it == null) requestRoot() }"))
         val matcher = source.substringAfter("private suspend fun query(work:").substringBefore("fun rulesChanged()")

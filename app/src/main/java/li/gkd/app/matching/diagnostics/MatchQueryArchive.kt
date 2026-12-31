@@ -22,6 +22,8 @@ fun querySummarySections(queries: List<MatchQueryRecording>): Map<String, JsonEl
             query.startedNanos?.let { put("startedNanos", it) }
             query.endedAt?.let { put("endedAt", it) }
             query.durationNanos?.let { put("durationNanos", it) }
+            query.textCandidatePath?.let { put("textCandidatePath", it) }
+            query.positiveDurationNanos?.let { put("positiveDurationNanos", it) }
             query.outcome?.let { put("outcome", it) }
             put("detailsRetained", query.detailsRetained)
             query.retainedFor?.let { put("retainedFor", it) }

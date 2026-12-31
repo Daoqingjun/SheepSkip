@@ -39,6 +39,14 @@ internal data class RuleHitSummary(
 
 private fun String.isLocalRuleId() = startsWith("user:") || startsWith("learned:") || startsWith("local:")
 
+/** 老记录只有原 ID 和组名。仅在能唯一定位内置来源时转换，不改写历史文件。 */
+internal fun SkipRecord.withSourceSwitch(bundled: List<Rule>, local: List<Rule>): SkipRecord {
+    if (!ruleId.isLocalRuleId() || groupName.isBlank()) return this
+    fun matches(rule: Rule) = rule.pkg == pkg && rule.id == ruleId && rule.groupName == groupName
+    val original = bundled.firstOrNull { matches(it) && it.switchId != ruleId } ?: return this
+    return if (local.any(::matches)) this else copy(ruleId = original.switchId)
+}
+
 @kotlinx.serialization.Serializable
 private data class RuleHitDocument(val version: Int = 1, val groups: List<RuleHitSummary>)
 

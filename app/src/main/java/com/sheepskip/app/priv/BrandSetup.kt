@@ -9,14 +9,35 @@ import android.os.Build
  *  - **ColorOS（OPPO / 一加 / 真我）**：显示「禁用系统优化」选项 → 解除权限限制 → WSS 授权 → 包名豁免名单；
  *  - **其它品牌**：WSS 授权 + 解除权限限制。
  *
- * 原先的「查安全中心包名」「关掉无障碍提醒页」「dumpsys 电池白名单」等一律取消，
- * 不再出现在应用内的命令卡片上。命令本体是裸 shell（应用内执行用），
- * 展示时由界面补上 `adb shell` 前缀（[SetupCommand.displayCommand]）。
+ * ColorOS 的提醒页操作仅供用户手动执行，并提供恢复；不接入自动授权或保活。
+ * 命令本体是裸 shell，展示时由界面补上 `adb shell` 前缀。
  * ColorOS 包名豁免命令先读原值、判重追加并回读，不覆盖其它包。
  */
 object BrandSetup {
 
     internal const val SHOW_SYSTEM_OPTIMIZATION = "settings put secure system_opt_enable 1"
+    internal const val A11Y_GUIDE_COMPONENT =
+        "com.oplus.safecenter/.accessibility.AccessibilityGuideCloseActivity"
+    internal const val DISABLE_A11Y_GUIDE = "pm disable --user 0 $A11Y_GUIDE_COMPONENT"
+    internal const val RESTORE_A11Y_GUIDE = "pm enable --user 0 $A11Y_GUIDE_COMPONENT"
+
+    internal fun isGuideCommand(command: String) = command == DISABLE_A11Y_GUIDE || command == RESTORE_A11Y_GUIDE
+
+    internal fun verifyGuideResult(command: String, result: Privilege.Result, readState: () -> Int): Privilege.Result {
+        val expected = when (command) {
+            DISABLE_A11Y_GUIDE -> android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            RESTORE_A11Y_GUIDE -> android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            else -> return result
+        }
+        if (!result.ok) return result
+        return try {
+            if (readState() == expected) result
+            else result.copy(ok = false, error = "命令已返回，但系统提醒页状态回读不符，未确认生效")
+        } catch (_: Exception) {
+            result.copy(ok = false, error = "无法回读系统提醒页状态，未确认生效；当前系统可能不支持")
+        }
+    }
+
     internal const val EXEMPT_PACKAGE =
         "key=accessibility_turn_off_skip_package; " +
         "current=\$(settings --user 0 get secure \"\$key\") || exit 1; " +
@@ -41,7 +62,8 @@ object BrandSetup {
     data class SetupCommand(
         val title: String,
         val command: String,
-        val note: String? = null
+        val note: String? = null,
+        val restoreCommand: String? = null
     ) {
         /** 复合命令整体交给设备 shell，防止分号或变量在电脑端展开。 */
         val displayCommand: String get() = if (command == EXEMPT_PACKAGE) "adb shell '$command'" else "adb shell $command"
@@ -60,7 +82,10 @@ object BrandSetup {
     }
 
     /** 按品牌给出的配置命令序列。 */
-    fun commands(): List<SetupCommand> = if (isColorOs()) colorOsCommands() else genericCommands()
+    fun commands(): List<SetupCommand> = commands(isColorOs())
+
+    internal fun commands(colorOs: Boolean): List<SetupCommand> =
+        if (colorOs) colorOsCommands() else genericCommands()
 
     private fun colorOsCommands(): List<SetupCommand> = listOf(
         SetupCommand(
@@ -82,7 +107,13 @@ object BrandSetup {
         SetupCommand(
             title = "加入 ColorOS 豁免名单",
             command = EXEMPT_PACKAGE,
-            note = "如果不在豁免名单中，系统会经常弹窗建议用户关闭羊跳跳的无障碍服务。"
+            note = "加入本包自动关闭豁免名单；与下方的系统提醒页开关相互独立。"
+        ),
+        SetupCommand(
+            title = "关闭无障碍提醒弹窗",
+            command = DISABLE_A11Y_GUIDE,
+            note = "禁用系统的无障碍提醒页，对其它应用的同类提醒也会生效。",
+            restoreCommand = RESTORE_A11Y_GUIDE
         )
     )
 

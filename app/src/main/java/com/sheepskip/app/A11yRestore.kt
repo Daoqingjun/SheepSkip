@@ -475,6 +475,8 @@ object A11yRestore {
             append(context, "recovery_bound", "new_service_connected", "success")
         }
         KeepAliveRuntime.syncGuard()
+        KeepAliveService.onAccessibilityBound(context)
+        com.sheepskip.app.priv.PrivilegedKeepAlive.onBound(context, generation)
     }
     fun recordUnbind(context: Context, generation: Long = bindGeneration) {
         if (!KeepAlivePolicy.acceptCallback(bindGeneration, generation)) { append(context, "unbind", "stale_generation", "ignored"); return }
@@ -1089,7 +1091,29 @@ object A11yRestore {
         worker.post { val ok = enableByUser(app); Handler(Looper.getMainLooper()).post { onDone(ok) } }
     }
 
+    private val homeRequest = java.util.concurrent.atomic.AtomicLong()
+
+    fun enableFromHome(context: Context, onDone: (Boolean) -> Unit) {
+        val app = context.applicationContext
+        val request = homeRequest.incrementAndGet()
+        com.sheepskip.app.priv.PrivilegeService.resumeFromHome(app) { _, connection ->
+            // Ordinary accessibility remains usable when the previous provider is offline.
+            if (request != homeRequest.get() || stopping || com.sheepskip.app.priv.AutomationRuntime.isSelected(app)) {
+                onDone(isMainAuthorized(app))
+                return@resumeFromHome
+            }
+            com.sheepskip.app.data.Settings(app).silentMode = false
+            SkipService.instance?.engine?.onSilentModeChanged()
+            enableByUserAsync(app) { enabled ->
+                if (enabled && request == homeRequest.get() && connection != null)
+                    com.sheepskip.app.priv.Privilege.autoGrantWriteSecure(app, "channel_connected", connection.ticket)
+                onDone(enabled)
+            }
+        }
+    }
+
     fun disableByUserAsync(context: Context, onDone: (Boolean) -> Unit) {
+        homeRequest.incrementAndGet()
         stopping = true
         invalidateRecovery()
         if (com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) {

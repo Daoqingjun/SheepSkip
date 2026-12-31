@@ -42,11 +42,23 @@ class AdbPairService : Service() {
         @Volatile var running = false
             private set
 
-        fun start(ctx: Context) {
-            if (Build.VERSION.SDK_INT < 30 || !AdbDiscovery.hasLocalNetworkPermission(ctx)) return
+        private const val EXTRA_RESTORE_WIRELESS = "restore_wireless"
+
+        fun start(ctx: Context, restoreWireless: Boolean = false) {
+            if (Build.VERSION.SDK_INT < 30 || !AdbDiscovery.hasLocalNetworkPermission(ctx)) {
+                if (restoreWireless) WirelessDebuggingSettings.restoreOff(ctx)
+                return
+            }
             val i = Intent(ctx, AdbPairService::class.java).setAction(ACTION_START)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
-            else ctx.startService(i)
+                .putExtra(EXTRA_RESTORE_WIRELESS, restoreWireless)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
+                else ctx.startService(i)
+            } catch (error: RuntimeException) {
+                if (restoreWireless && !WirelessDebuggingSettings.restoreOff(ctx))
+                    PrivilegeService.log("无线调试关闭未确认，请检查系统开关")
+                PrivilegeService.log("无法启动配对服务：${error.javaClass.simpleName}")
+            }
         }
 
         fun stop(ctx: Context) {
@@ -72,6 +84,7 @@ class AdbPairService : Service() {
     private var session = 0L
     private var worker: Thread? = null
     private var autoStarting = false
+    private var restoreWireless = false
     private val timeout = Runnable {
         if (active) {
             status = "配对已超时，请重新开始"
@@ -89,11 +102,11 @@ class AdbPairService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> if (!active) startSession()
-            ACTION_STOP -> {
-                if (PrivilegeService.adbStarting) PrivilegeService.stopAdb()
-                finish(keepResult = false)
+            ACTION_START -> {
+                restoreWireless = restoreWireless || intent.getBooleanExtra(EXTRA_RESTORE_WIRELESS, false)
+                if (!active) startSession()
             }
+            ACTION_STOP -> finish(keepResult = false)
             ACTION_SUBMIT -> {
                 if (!active && intent.getBooleanExtra(EXTRA_MANUAL_PAIRING, false)) startSession()
                 if (active) {
@@ -234,8 +247,10 @@ class AdbPairService : Service() {
                             if (!active || session != attempt) return@startAdb
                             pairing = false
                             autoStarting = false
-                            status = if (ok) "配对成功，ADB 特权服务已启动"
+                            val restored = restorePairingWireless()
+                            status = if (ok) "配对成功，$message"
                             else "配对成功，但特权服务启动失败：$message"
+                            if (!restored) status += "。无线调试关闭未确认，请检查系统开关"
                             broadcast(if (ok) "ADB 已启动" else "ADB 启动失败", ok, status, null, 0)
                             finish(keepResult = true)
                         }
@@ -251,6 +266,14 @@ class AdbPairService : Service() {
         }, "AdbPairing").also { it.start() }
     }
 
+    private fun restorePairingWireless(): Boolean {
+        if (!restoreWireless) return true
+        restoreWireless = false
+        return WirelessDebuggingSettings.restoreOff(this).also { restored ->
+            PrivilegeService.log(if (restored) "已恢复无线调试为关闭" else "无线调试关闭未确认，请检查系统开关")
+        }
+    }
+
     private fun release() {
         active = false
         running = false
@@ -259,6 +282,7 @@ class AdbPairService : Service() {
             autoStarting = false
             PrivilegeService.stopAdb()
         }
+        restorePairingWireless()
         main.removeCallbacks(timeout)
         discovery?.stop()
         discovery = null

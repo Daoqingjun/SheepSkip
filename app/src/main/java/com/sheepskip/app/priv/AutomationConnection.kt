@@ -48,7 +48,8 @@ internal class AutomationConnection(private val context: Context, val server: Pr
                 val values = if (register.parameterCount == 5)
                     arrayOf(server.lifecycleBinder, target, createInfo(), android.os.Process.myUid() / 100000, flags)
                 else arrayOf(server.lifecycleBinder, target, createInfo(), flags)
-                invoke { register.invoke(manager, *values) }
+                registerAutomationClient { invoke { register.invoke(manager, *values) } }
+                // A rejected registration owns no client and must never try to unregister one.
                 client = target
                 registered = true
                 null
@@ -150,20 +151,20 @@ internal class AutomationConnection(private val context: Context, val server: Pr
                 org.lsposed.hiddenapibypass.HiddenApiBypass.addHiddenApiExemptions("L")
         }
 
-        /** Only on explicit start: don't replace another app's UiAutomation owner. */
-        fun isOccupied(): Boolean {
-            val binder = PrivilegedSystemServices.require(Context.ACCESSIBILITY_SERVICE)
-            val pipe = android.os.ParcelFileDescriptor.createPipe()
-            val output = java.util.concurrent.FutureTask {
-                android.os.ParcelFileDescriptor.AutoCloseInputStream(pipe[0]).bufferedReader().use { it.readText() }
-            }
-            Thread(output, "automation-occupancy").apply { isDaemon = true; start() }
-            pipe[1].use { binder.dump(it.fileDescriptor, emptyArray()) }
-            val dump = output.get(5, java.util.concurrent.TimeUnit.SECONDS)
-            return Regex("\\bUi Automation\\[").containsMatchIn(dump) ||
-                Regex("User state\\[attributes:\\{([\\s\\S]*?)services:\\{").findAll(dump).any {
-                    "currentUser=true" in it.groupValues[1] && Regex("\\bService\\[").containsMatchIn(it.groupValues[1])
-                }
+    }
+}
+
+// Only the framework's atomic registration can distinguish an active owner from stale dump text.
+internal fun registerAutomationClient(register: () -> Unit) {
+    try {
+        register()
+    } catch (error: Exception) {
+        val occupied = generateSequence<Throwable>(error) { it.cause }.take(8).any {
+            val message = it.message.orEmpty()
+            it is IllegalStateException && message.contains("UiAutomationService") &&
+                message.contains("already registered", ignoreCase = true)
         }
+        if (!occupied) throw error
+        throw IllegalStateException("系统自动化通道一次只能连接一个服务。请结束已有会话后重试，或使用无障碍模式。", error)
     }
 }

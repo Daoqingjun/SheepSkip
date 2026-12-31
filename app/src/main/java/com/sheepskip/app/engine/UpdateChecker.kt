@@ -221,28 +221,27 @@ object UpdateChecker {
      * FileProvider 也已按这个目录配置好了（见 AndroidManifest）。
      */
     internal data class DownloadSource(val label: String, val url: String)
+    internal val lanzou = DownloadSource("蓝奏云（免 App 下载）", LanzouUpdate.SHARE)
 
     internal fun downloadSources(info: Result): List<DownloadSource> {
         val original = info.url.trim()
-        val github = info.githubUrl.takeIf {
-            it.startsWith("https://github.com/Daoqingjun/SheepSkip/releases/download/") && it.endsWith(".apk")
-        } ?: original.takeIf {
-            it.startsWith("https://github.com/Daoqingjun/SheepSkip/releases/download/") && it.endsWith(".apk")
-        } ?: original.takeIf {
-            // Only the official attachment naming contract is mapped; custom sources remain untouched.
-            it == "https://www.daoqing.fun:2053/upload/sheepskip-${info.versionName}.apk" &&
-                info.versionName.matches(Regex("""[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?"""))
-        }?.let {
-            "https://github.com/Daoqingjun/SheepSkip/releases/download/v${info.versionName}/SheepSkip-${info.versionName}.apk"
-        }
+        val releases = "https://github.com/Daoqingjun/SheepSkip/releases/download/"
+        val expected = "${releases}v${info.versionName}/SheepSkip-${info.versionName}.apk"
+        val official = (original == "https://www.daoqing.fun:2053/upload/sheepskip-${info.versionName}.apk" ||
+            original == expected) && LanzouUpdate.validVersion(info.versionName)
+        val github = listOf(info.githubUrl, original).firstOrNull {
+            it.startsWith(releases) && it.endsWith(".apk")
+        } ?: expected.takeIf { official }
         return buildList {
+            if (official) add(lanzou)
             if (github != null) {
                 add(DownloadSource("GitHub 加速", "https://gh-proxy.com/$github"))
                 add(DownloadSource("备用加速", "https://ghfast.top/$github"))
+                if (official) add(DownloadSource("GitHub 直连", github))
             }
             if (original.startsWith("https://") || original.startsWith("http://"))
                 add(DownloadSource("原下载源", original))
-            if (github != null) add(DownloadSource("GitHub 直连", github))
+            if (!official && github != null) add(DownloadSource("GitHub 直连", github))
         }.distinctBy { it.url }
     }
 
@@ -289,7 +288,9 @@ object UpdateChecker {
             try {
                 if (Thread.currentThread().isInterrupted) throw InterruptedException()
                 progress(DownloadProgress(0, info.sizeBytes, "连接${source.label}（10秒超时自动切换）"))
-                UpdateNetwork.open(source.url).use { response ->
+                val response = if (source == lanzou) LanzouUpdate.open(context, info.versionName)
+                    else UpdateNetwork.open(source.url)
+                response.use {
                     if (response.code != 200) throw IOException("HTTP ${response.code}")
                     val body = response.body ?: throw IOException("下载内容为空")
                     val length = body.contentLength()

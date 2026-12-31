@@ -30,8 +30,13 @@ object AdbKey {
     private const val ALIAS = "sheepskip_adb_rsa"
     @Volatile private var identity: Pair<PrivateKey, X509Certificate>? = null
 
+    internal fun hasStoredIdentity(context: Context): Boolean {
+        val file = File(context.noBackupFilesDir, "adb_identity.p12")
+        return file.isFile || File(file.path + ".bak").isFile
+    }
+
     @Synchronized
-    fun ensure(context: Context): Boolean = try {
+    fun ensure(context: Context, reuseOnly: Boolean = false): Boolean = try {
         if (identity == null) {
             val file = File(context.noBackupFilesDir, "adb_identity.p12")
             val atomic = AtomicFile(file)
@@ -42,6 +47,7 @@ object AdbKey {
                 if (file.exists() || File(file.path + ".bak").exists()) {
                     atomic.openRead().use { store.load(it, password) }
                 } else {
+                    check(!reuseOnly) { "没有可复用的 ADB 身份" }
                     store.load(null, password)
                     val keys = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
                     val name = X500Name("CN=SheepSkip")

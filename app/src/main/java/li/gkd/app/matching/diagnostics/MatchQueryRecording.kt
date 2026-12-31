@@ -26,6 +26,7 @@ data class MatchSelectorPlan(
     val selectorAdaptation: String? = null,
     val sourceMatches: List<String> = emptyList(),
     val precheckRootTextExclusions: Boolean = false,
+    val uniqueTextCandidate: Boolean = false,
 )
 
 @Serializable
@@ -71,6 +72,8 @@ data class MatchQueryRecording(
     val queryId: Long = 0,
     val detailsRetained: Boolean = true,
     val retainedFor: String? = null,
+    val textCandidatePath: String? = null,
+    val positiveDurationNanos: Long? = null,
 )
 
 /**
@@ -364,9 +367,11 @@ fun <N : Any> recordRuleQuery(
     rootExclusions: Boolean = false,
     batchTextExclusions: Boolean = false,
     selectorOverride: li.gkd.app.matching.query.RuleSelectorOverride? = null,
-    precheckRootTextExclusions: Boolean = false,
 ): N? {
     val identity = rule.matchIdentity()
+    val batch = batchTextExclusions && !rule.matchOptions.fastQuery
+    val excludes = li.gkd.app.matching.query.textExclusionQueries(selectorOverride?.excludeMatches ?: rule.excludeMatches, batch)
+    val excludeAll = li.gkd.app.matching.query.textExclusionQueries(rule.excludeAllMatches, batch)
     val observer =
         RuleSelectorDiagnostics<N>(
             diagnostics,
@@ -386,58 +391,28 @@ fun <N : Any> recordRuleQuery(
         MatchSelectorPlan(
             (selectorOverride?.matches ?: rule.matches).map { it.toString() },
             rule.anyMatches.map { it.toString() },
-            li.gkd.app.matching.query.textExclusionQueries(rule.excludeMatches,
-                batchTextExclusions && !rootExclusions && !rule.matchOptions.fastQuery).map { it.toString() },
-            li.gkd.app.matching.query.textExclusionQueries(rule.excludeAllMatches,
-                batchTextExclusions && !rootExclusions && !rule.matchOptions.fastQuery).map { it.toString() },
+            excludes.map { it.toString() },
+            excludeAll.map { it.toString() },
             rule.matchRoot,
             rule.matchOptions.fastQuery,
             rootOnlySelectors,
             rootExclusions,
-            exclusionTextCandidates = rootExclusions || (batchTextExclusions && !rule.matchOptions.fastQuery),
-            batchTextExclusions = batchTextExclusions && !rootExclusions && !rule.matchOptions.fastQuery,
+            batchTextExclusions = batch,
             selectorAdaptation = selectorOverride?.reason,
             sourceMatches = if (selectorOverride != null) rule.matches.map { it.toString() } else emptyList(),
-            precheckRootTextExclusions = precheckRootTextExclusions && rootExclusions && !rule.matchOptions.fastQuery,
         ),
         redactAttribute,
     ) { recording ->
-        val query: (N, Selector) -> N? = { target, selector ->
-            querySingleSelector(
-                target,
-                selector,
-                { recording.root(root) },
-                recording,
-                rule.matchOptions,
-                rootOnlySelectors,
-                observer,
-            )
-        }
+        val recordedRoot = { recording.root(root) }
         matchRuleSelectorsExplained(
-            rule,
-            node,
-            { recording.root(root) },
-            query,
-            observer,
-            rootExclusions,
-            batchTextExclusions = batchTextExclusions,
+            rule, node, recordedRoot,
+            { target, selector ->
+                querySingleSelector(target, selector, recordedRoot, recording, rule.matchOptions, rootOnlySelectors, observer)
+            },
+            observer, rootExclusions,
             selectorOverride = selectorOverride,
-            exclusionCandidateQuery = if (!precheckRootTextExclusions) null else { target, selector ->
-                li.gkd.app.matching.query.queryTextExclusionCandidate(target, selector, recording,
-                    rule.matchOptions, observer)
-            },
-            exclusionQuery = { target, selector ->
-                querySingleSelector(
-                    target,
-                    selector,
-                    { recording.root(root) },
-                    recording,
-                    rule.matchOptions,
-                    rootOnlySelectors,
-                    observer,
-                    existenceOnly = true,
-                )
-            },
+            excludeMatches = excludes,
+            excludeAllMatches = excludeAll,
         )
     }
 }

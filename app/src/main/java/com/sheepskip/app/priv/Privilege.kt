@@ -55,8 +55,8 @@ object Privilege {
 
     /** 已显式启动的 ADB 优先，否则保留原 Shizuku / root 顺序。 */
     fun detect(context: Context): Channel {
-        if (AdbConnectionClient.isConnected()) return Channel.ADB
-        if (shizukuReady()) return Channel.SHIZUKU
+        if (PrivilegeService.adbAvailable()) return Channel.ADB
+        if (shizukuAvailable()) return Channel.SHIZUKU
         if (rootReady(context)) return Channel.ROOT
         return Channel.NONE
     }
@@ -69,7 +69,10 @@ object Privilege {
             if (!Shizuku.pingBinder()) return ShizukuState.NOT_RUNNING
             val binder = Shizuku.getBinder() ?: return ShizukuState.NOT_RUNNING
             val svc = IShizukuService.Stub.asInterface(binder) ?: return ShizukuState.NOT_RUNNING
-            if (svc.checkSelfPermission()) ShizukuState.AUTHORIZED else ShizukuState.NOT_AUTHORIZED
+            if (svc.checkSelfPermission()) ShizukuState.AUTHORIZED else {
+                PrivilegeService.shizukuPermissionDenied()
+                ShizukuState.NOT_AUTHORIZED
+            }
         } catch (_: Throwable) {
             ShizukuState.NOT_RUNNING
         }
@@ -77,6 +80,9 @@ object Privilege {
 
     /** Shizuku 是否在跑，且已给羊跳跳授权。 */
     fun shizukuReady(): Boolean = shizukuState() == ShizukuState.AUTHORIZED
+
+    internal fun shizukuAvailable(): Boolean = !PrivilegeService.stoppedByUser &&
+        (PrivilegeService.localShizukuServer() != null || shizukuReady())
 
     @Volatile private var lastAutoGrantAt = 0L
     private const val AUTO_PREFS = "priv_auto_grant"
@@ -139,8 +145,8 @@ object Privilege {
                 if (bootScriptsReady?.first !== root?.lifecycleBinder || bootScriptsReady?.second != ticket)
                     bootScriptsReady = null
                 val channel = when {
-                    AdbConnectionClient.isConnected() -> Channel.ADB
-                    shizukuReady() -> Channel.SHIZUKU
+                    PrivilegeService.adbAvailable() -> Channel.ADB
+                    shizukuAvailable() -> Channel.SHIZUKU
                     root != null -> Channel.ROOT
                     else -> Channel.NONE
                 }
@@ -362,10 +368,51 @@ object Privilege {
         command: String,
         timeoutMs: Long
     ): Result = when (channel) {
-        Channel.SHIZUKU -> execShizuku(command, timeoutMs)
+        Channel.SHIZUKU -> when {
+            PrivilegeService.stoppedByUser -> Result(false, -1, "", channel, "Shizuku 已断开")
+            else -> PrivilegeService.localShizukuServer()?.let { execLocalServer(it, command, timeoutMs, channel) }
+                ?: execShizuku(command, timeoutMs)
+        }
         Channel.ROOT -> execRoot(command, timeoutMs)
-        Channel.ADB -> AdbConnectionClient.exec(command, timeoutMs)
+        Channel.ADB -> PrivilegeService.localAdbServer()?.let { execLocalServer(it, command, timeoutMs, channel) }
+            ?: Result(false, -1, "", Channel.ADB, "本地 ADB 特权服务未连接")
         Channel.NONE -> Result(false, -1, "", Channel.NONE, "没有可用的特权通道")
+    }
+
+    private fun execLocalServer(server: PrivilegeServerInfo, command: String, timeoutMs: Long, channel: Channel): Result {
+        fun failure(message: String) = Result(false, -1, "", channel, message)
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+            return failure("本地命令必须在后台线程调用")
+        if (command.isBlank() || '\u0000' in command) return failure("本地命令为空或包含 NUL")
+        val timeout = timeoutMs.coerceIn(1, 30_000L)
+        fun current() = when (channel) {
+            Channel.ADB -> PrivilegeService.localAdbServer()
+            Channel.SHIZUKU -> PrivilegeService.localShizukuServer()
+            else -> null
+        }?.lifecycleBinder === server.lifecycleBinder
+        return try {
+            runBlocking {
+                withTimeout(timeout + 1_000L) {
+                    check(current()) { "本地特权服务已断开" }
+                    val request = PrivilegeCommand(listOf("/system/bin/sh", "-c",
+                        "[ \"\$(id -u)\" = ${server.uid} ] || exit 1; $command"), emptyMap(), null)
+                    val process = BinderPrivilege.startCommand(request, timeout)
+                    try {
+                        val result = process.awaitResult(1024 * 1024)
+                        when {
+                            !current() -> failure("本地特权服务已断开")
+                            result.stdoutTruncated || result.stderrTruncated -> failure("本地命令输出超过上限")
+                            else -> Result(result.exitCode == 0, result.exitCode,
+                                result.stdout.toString(Charsets.UTF_8), channel,
+                                if (result.exitCode == 0) null else result.stderr.toString(Charsets.UTF_8)
+                                    .trim().ifEmpty { "本地命令退出码 ${result.exitCode}" })
+                        }
+                    } finally { process.close() }
+                }
+            }
+        } catch (error: Exception) {
+            failure(error.message ?: error.javaClass.simpleName)
+        }
     }
 
     // ---------------- Shizuku ----------------
@@ -378,6 +425,7 @@ object Privilege {
             val svc = IShizukuService.Stub.asInterface(binder)
                 ?: return Result(false, -1, "", Channel.SHIZUKU, "Shizuku 服务不可用")
             if (!svc.checkSelfPermission()) {
+                PrivilegeService.shizukuPermissionDenied()
                 return Result(false, -1, "", Channel.SHIZUKU, "Shizuku 尚未授权羊跳跳")
             }
             proc = svc.newProcess(arrayOf("sh", "-c", command), null, null)

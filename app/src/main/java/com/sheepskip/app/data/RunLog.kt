@@ -257,6 +257,7 @@ object RunLog {
             z.writeText("无障碍状态.jsonl", com.sheepskip.app.A11yRestore.exportLedger(context))
             z.writeText("进程服务历史.jsonl", com.sheepskip.app.KeepAliveDiagnostics.export(context))
             z.writeText("进程退出原因.jsonl", com.sheepskip.app.KeepAliveDiagnostics.exits(context))
+            LastCrash.read(context)?.let { z.writeText("最近一次未捕获异常.txt", it) }
             z.writeText("日志元数据.json", snapshot.structured.metadata(
                 snapshot.lines.size, snapshot.dropped, MAX_LINES,
             ))

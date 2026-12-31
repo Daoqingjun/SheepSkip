@@ -261,7 +261,20 @@ internal class AuxReplay(private val dir: File) {
         assertTrue(executed.isNotEmpty())
         assertEquals("missing=${(expected - executed.toSet()).take(10)} extra=${(executed - expected.toSet()).take(10)}", expected.size, executed.size)
         assertEquals(expected, executed)
-        assertEquals(if (downloaded?.version == 661) 2378 else 2379, models.size)
+        // v673 将 AppShare 自动签到拆为半自动和全自动，原同名过滤不再覆盖 3 条辅助分支。
+        assertEquals(if (downloaded?.version == 661) 2378 else 2382, models.size)
+        if (downloaded == null) {
+            val weibo = main.byApp.getValue("com.sina.weibo") + models.filter { it.pkg == "com.sina.weibo" }
+            val rows = weibo.distinctBy { it.nativeSourceKey to it.switchGroup }
+            val visible = rows.filterNot { it.isHiddenSubscriptionGroup }
+            assertEquals(8, rows.size - visible.size)
+            assertEquals(3, visible.count { it.groupName.startsWith("分段广告-") })
+            assertTrue(visible.none { it.groupName.startsWith("局部广告-") })
+            assertEquals(setOf("gkdaux:seed-1:info.muge.appshare:2:0:0",
+                "gkdaux:seed-1:info.muge.appshare:2:1:0", "gkdaux:seed-666:info.muge.appshare:2:0:0"),
+                models.filter { it.pkg == "info.muge.appshare" && it.groupName == "功能类-自动签到" }
+                    .map { it.id }.toSet())
+        }
         assertEquals(618, models.map { it.pkg }.distinct().size)
         val pkg = "com.yek.android.kfc.activitys"
         val kfc = catalog.definitions.appIdToRules.getValue(pkg).filter {

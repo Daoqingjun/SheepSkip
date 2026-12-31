@@ -20,6 +20,13 @@ class MatchQueryEvidence(initial: MatchQueryRecording? = null) {
     val retainedFor: String?
         get() = synchronized(lock) { header?.retainedFor }
 
+    // Independent of node-detail protection, which expires as newer faults arrive.
+    val prioritySummary: Boolean
+        get() = synchronized(lock) {
+            header?.let { it.completed && ((it.outcome == "failed" || it.outcome == "cancelled") ||
+                it.failure != null || incomplete != null || (it.durationNanos ?: 0) >= 500_000_000L) } == true
+        }
+
     fun identify(id: Long) = synchronized(lock) { header = checkNotNull(header).copy(queryId = id) }
 
     fun protect(reason: String?) =

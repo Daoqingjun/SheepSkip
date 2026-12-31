@@ -22,6 +22,7 @@ import java.util.concurrent.locks.ReentrantLock
 object AdbConnectionClient {
     private const val MAX_TIMEOUT_MS = 30_000L
     private const val MAX_OUTPUT_BYTES = 1024 * 1024
+    internal const val SHELL_INCOMPLETE = "ADB shell 在返回完整退出帧前已断开"
     private val operation = ReentrantLock()
     private val current = AtomicReference<Session?>()
 
@@ -32,7 +33,9 @@ object AdbConnectionClient {
     /** 先解除可用状态、关闭实际 socket，不等待执行锁或上游 close() 的无限 join。 */
     fun close() { current.getAndSet(null)?.close() }
 
-    fun connect(context: Context, host: String, port: Int): Privilege.Result = exclusive {
+    fun connect(context: Context, host: String, port: Int, reuseOnly: Boolean = false,
+        allowed: () -> Boolean = { true }): Privilege.Result = exclusive {
+        if (!allowed()) return@exclusive failure("ADB 连接已取消")
         if (port !in 1..65535) return@exclusive failure("ADB 端口无效")
         // 无线调试页面与 mDNS 均提供数字地址，禁止 DNS 解析绕过连接总超时。
         val address = host.removePrefix("[").removeSuffix("]")
@@ -41,7 +44,7 @@ object AdbConnectionClient {
         val localAddress = InetAddress.getByName(address)
         if (!localAddress.isLoopbackAddress && NetworkInterface.getByInetAddress(localAddress) == null)
             return@exclusive failure("仅允许连接本机 ADB")
-        if (!AdbKey.ensure(context)) return@exclusive failure("无法读取已配对的 ADB 身份")
+        if (!AdbKey.ensure(context, reuseOnly)) return@exclusive failure("无法读取已配对的 ADB 身份")
         val manager = AdbKey.keyManager() ?: return@exclusive failure("ADB 身份不可用")
         val alias = manager.getClientAliases("RSA", null)?.firstOrNull()
             ?: return@exclusive failure("ADB RSA 身份不可用")
@@ -55,10 +58,12 @@ object AdbConnectionClient {
         }
         val certificate = manager.getCertificateChain(alias)?.firstOrNull()
             ?: return@exclusive failure("ADB 证书不可用")
+        if (!allowed()) return@exclusive failure("ADB 连接已取消")
         close()
         val session = Session()
         current.set(session)
         val result = bounded(session, 15_000L) {
+            if (!allowed()) throw IOException("ADB 连接已取消")
             // 只连本机回环地址，无中继、无额外搬运线程。上游构造没有 connect timeout；
             // 回环连接不经过 Wi-Fi 路由，若期限先到，迟到的连接也立即释放，绝不安装为可用。
             val adb = AdbConnection.create("127.0.0.1", port, key, certificate, Build.VERSION.SDK_INT)
@@ -72,16 +77,17 @@ object AdbConnectionClient {
             if (!identity.ok) identity
             else if (!Regex("(^|\\s)uid=(2000|0)(\\D|$)").containsMatchIn(identity.output))
                 failure("ADB 返回的不是 shell/root 身份", identity.output)
-            else {
-                session.verified = true
-                identity
-            }
+            else if (!allowed()) failure("ADB 连接已取消", identity.output)
+            else identity
         }
-        if (!result.ok || session.closed.get() || current.get() !== session) {
+        if (!result.ok || !allowed() || session.closed.get() || current.get() !== session) {
             current.compareAndSet(session, null)
             session.close()
             if (result.ok) failure("ADB 连接已取消", result.output) else result
-        } else result
+        } else {
+            session.verified = true
+            result
+        }
     }
 
     fun exec(command: String, timeoutMs: Long): Privilege.Result = exclusive {
@@ -165,7 +171,7 @@ object AdbConnectionClient {
         var offset = 0
         while (offset < count) {
             val n = input.read(bytes, offset, count - offset)
-            if (n < 0) throw EOFException("ADB shell 在返回完整退出帧前已断开")
+            if (n < 0) throw EOFException(SHELL_INCOMPLETE)
             if (n > 0) offset += n
         }
         return bytes

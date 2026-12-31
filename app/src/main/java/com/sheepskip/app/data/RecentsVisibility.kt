@@ -15,8 +15,8 @@ import android.content.Context
  *     `<activity>` / `<activity-alias>` 上，ColorOS 都没有采纳，任务照样进最近任务；
  *   - AppTask 的 setExcludeFromRecents 直接改**已存在任务**的标记，当场生效。
  *
- * 与「前台锁定」的关系：锁定的前提是卡片出现在最近任务里，隐藏之后卡片不在了，
- * 锁定自然失效 —— 但同样也滑不掉。两者是同一件事的两种做法，选一个即可。
+ * 这里只切换本应用任务的显示标记，不检测或修改厂商任务锁定状态，
+ * 后台隐藏与任务锁定不设互斥限制。
  */
 object RecentsVisibility {
 

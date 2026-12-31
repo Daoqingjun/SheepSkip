@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import com.sheepskip.app.engine.SkipType
 import com.sheepskip.app.engine.LearnStrategy
 import com.sheepskip.app.engine.LearningSnapshotStore
+import com.sheepskip.app.engine.logicalId
 import com.sheepskip.app.ui.pages.LearningStatus
 import com.sheepskip.app.ui.pages.detail
 import com.sheepskip.app.ui.pages.status
@@ -11,13 +12,185 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SettingsSwitchTest {
+    @Test fun hykbCopiesHaveIndependentSwitchesAndOneEligibleWinnerAfterReload() {
+        val pkg = "com.xmcy.hykb"
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF)
+        val doc = com.sheepskip.app.engine.GkdRuleDocument
+        val brand = doc.load(doc.parse(java.io.File("src/main/assets/rules_brand.json").readText()))
+        val builtin = brand.models.single { it.pkg == pkg }
+        val own = doc.load(doc.parse("""{id:${doc.LOCAL_ID},version:1,name:'本机',apps:[{id:'$pkg',groups:[{
+            key:0,name:'${builtin.groupName}',rules:[{key:1,matches:'[vid="skip"]',action:'clickCenter',
+            _sheepskip:{id:'${builtin.id}',source:'LEARNED',category:'SPLASH',type:'splash'}}]}]}]}"""))
+        val local = own.models.single()
+        assertEquals(local.id, builtin.id)
+        assertNotEquals(local.switchId, builtin.switchId)
+        assertNotEquals(local.switchGroup, builtin.switchGroup)
+        val old = SkipRecord(pkg, "好游快爆", 1L, "splash", "", builtin.id, groupName = builtin.groupName)
+        val differentGroup = listOf(local.copy(groupName = "快照"))
+        assertEquals(builtin.switchId, old.withSourceSwitch(brand.models, differentGroup).ruleId)
+        assertEquals(local.switchId, old.copy(groupName = "快照").withSourceSwitch(brand.models, differentGroup).ruleId)
+        assertSame(old, old.withSourceSwitch(brand.models, own.models))
+        settings.setAppEnabled(pkg, true)
+        settings.setTypeEnabled(pkg, "splash", true)
+        fun checkCopies(localOn: Boolean, builtinOn: Boolean) {
+            val restored = Settings(prefs, SELF)
+            assertEquals(localOn, restored.isRuleEnabled(pkg, local))
+            assertEquals(builtinOn, restored.isRuleEnabled(pkg, builtin))
+            val catalog = com.sheepskip.app.engine.GkdExecutionCatalog(emptyList(), emptyList(),
+                li.gkd.app.rule.RuleRuntime(now={10000L}), { null }, { app, rule -> restored.isRuleEnabled(app, rule) },
+                nativeDocuments = listOf(brand, own))
+            val expected = when { localOn -> listOf(doc.LOCAL_ID); builtinOn -> listOf(doc.BUILTIN_ID); else -> emptyList() }
+            assertEquals(expected, catalog.summary(pkg).appIdToRules[pkg].orEmpty().map { it.subsItem.id })
+        }
+        checkCopies(true, true)
+        settings.setRuleDisabled(pkg, local.id, true) // 旧版学习 ID
+        checkCopies(false, true)
+        settings.setGroupEnabled(pkg, builtin.switchGroup, false)
+        checkCopies(false, false)
+        settings.enableConfirmedRule(local, listOf(builtin))
+        checkCopies(true, false)
+        settings.setGroupEnabled(pkg, builtin.switchGroup, true)
+        checkCopies(true, true)
+        settings.setRuleDisabled(pkg, builtin.switchId, true) // 从内置命中记录停用
+        checkCopies(true, false)
+        settings.setRuleDisabled(pkg, local.switchId, true)
+        checkCopies(false, false)
+        settings.setRuleDisabled(pkg, builtin.switchId, false)
+        checkCopies(false, true)
+        settings.setTypeEnabled(pkg, "splash", false)
+        checkCopies(false, false)
+    }
+
+    @Test fun weiboHidesOnlyEightRetiredAuxGroupsEvenWhenPreviouslyEnabled() {
+        val pkg = "com.sina.weibo"
+        val targets = mapOf(
+            1L to mapOf(5 to "局部广告-博文内容区与评论区中间卡片广告", 6 to "分段广告-评论区博主内容推荐",
+                7 to "局部广告-首页顶部话题分享窗口", 11 to "局部广告-首页顶部签到卡片",
+                13 to "局部广告-悬浮广告", 17 to "分段广告-信息流广告"),
+            233L to mapOf(5 to "局部广告-博文内容区与评论区中间卡片式广告", 17 to "分段广告-评论区信息流广告"))
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF)
+        settings.setAppEnabled(pkg, true)
+        for ((id, groups) in targets) {
+            val source = "aux:seed-$id"
+            val loaded = com.sheepskip.app.engine.GkdNativeLoader.load(
+                java.io.File("src/main/assets/auxiliary/$id.json5").readText(), source)
+            val rules = loaded.byApp.getValue(pkg)
+            val retired = rules.filter { it.groupKey in groups }
+            assertEquals(groups, retired.associate { it.groupKey to it.groupName })
+            assertEquals(retired.map { it.id }, rules.filter { it.isHiddenSubscriptionGroup }.map { it.id })
+            groups.values.forEach { settings.setAuxGroupEnabled(pkg, source, it, true) }
+            val before = prefs.all
+            val restored = Settings(prefs, SELF)
+            for (r in retired) {
+                assertFalse(r.copy(pkg = "com.sina.weibocare").isHiddenSubscriptionGroup)
+                assertFalse(r.copy(nativeSourceKey = "aux:custom").isHiddenSubscriptionGroup)
+                assertFalse(r.copy(nativeSourceKey = null, nativeSubscriptionId = 667L).isHiddenSubscriptionGroup)
+                assertTrue(r.copy(groupKey = 999).isHiddenSubscriptionGroup)
+                assertFalse(restored.isRuleConfiguredEnabled(r) || restored.isRuleGroupEnabled(pkg, r))
+            }
+            assertEquals(0, com.sheepskip.app.engine.RuleInventory.count(
+                emptySequence(), retired.asSequence(), emptySequence()).total)
+            val catalog = com.sheepskip.app.engine.GkdExecutionCatalog(
+                listOf(com.sheepskip.app.engine.RuleRepository.SourceSubscription(source, loaded.subscription)),
+                rules, li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null }, restored::isRuleGroupEnabled)
+            assertTrue(catalog.summary(pkg).appIdToRules[pkg].orEmpty().none { it.g.group.key in groups })
+            assertEquals(before, prefs.all)
+        }
+        val main = com.sheepskip.app.engine.GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
+        val weibo = main.byApp.getValue(pkg)
+        assertTrue(weibo.none { it.isHiddenSubscriptionGroup })
+        assertEquals(setOf(17, 26, 27), weibo.filter { it.groupName.startsWith("分段广告-") }.map { it.groupKey }.toSet())
+    }
+
+    @Test fun coolapkHidesOnlyMengnianCardAdsEvenWithSavedOptIn() {
+        val pkg = "com.coolapk.market"
+        val source = "aux:seed-1"
+        val loaded = com.sheepskip.app.engine.GkdNativeLoader.load(
+            java.io.File("src/main/assets/auxiliary/1.json5").readText(), source)
+        val rules = loaded.byApp.getValue(pkg)
+        val cards = rules.filter { it.groupKey == 0 }
+        assertEquals(3, cards.distinctBy { it.logicalId() }.size)
+        assertEquals(5, cards.size) // 后两条 anyMatches 各有两个分支
+        assertEquals(setOf("分段广告-卡片广告"), cards.map { it.groupName }.toSet())
+        assertEquals(cards, rules.filter { it.isHiddenSubscriptionGroup })
+        val first = cards.first()
+        assertFalse(first.copy(pkg = "other.app").isHiddenSubscriptionGroup)
+        assertFalse(first.copy(nativeSourceKey = null, nativeSubscriptionId = 667L).isHiddenSubscriptionGroup)
+        assertFalse(first.copy(nativeSourceKey = "aux:custom").isHiddenSubscriptionGroup)
+        assertFalse(first.copy(nativeSubscriptionId = 233L).isHiddenSubscriptionGroup)
+        assertFalse(first.copy(groupKey = 1, groupName = "分段广告-信息流广告").isHiddenSubscriptionGroup)
+        assertTrue(first.copy(groupKey = 99).isHiddenSubscriptionGroup)
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF)
+        settings.setAppEnabled(pkg, true)
+        settings.setAuxGroupEnabled(pkg, source, first.groupName, true)
+        val before = prefs.all
+        val restored = Settings(prefs, SELF)
+        assertTrue(cards.none { restored.isRuleConfiguredEnabled(it) || restored.isRuleGroupEnabled(pkg, it) })
+        assertEquals(0, com.sheepskip.app.engine.RuleInventory.count(
+            emptySequence(), cards.asSequence(), emptySequence()).total)
+        assertEquals(before, prefs.all)
+    }
+
+    @Test fun wechatAuxAdGroupsStayHiddenAcrossSubscriptionUpdatesAndSavedOptIns() {
+        val pkg = "com.tencent.mm"
+        for ((id, key, title) in listOf(
+            Triple(825L, 30, "视频号-评论区广告"),
+            Triple(777L, 45, "视频号评论区内广告"),
+            Triple(1L, 6, "订阅号文章广告"),
+            Triple(233L, 8, "订阅号文章广告反馈"),
+            Triple(557L, 35, "订阅号消息内容-广告"),
+        )) {
+            val source = "aux:seed-$id"
+            val original = com.sheepskip.app.engine.GkdNativeLoader.load(
+                java.io.File("src/main/assets/auxiliary/$id.json5").readText(), source)
+            val wx = original.byApp.getValue(pkg)
+            val group = wx.filter { it.groupKey == key }
+            assertEquals(setOf("分段广告-$title"), group.map { it.groupName }.toSet())
+            assertTrue(title, group.all { it.isHiddenSubscriptionGroup })
+            assertTrue(wx.filterNot { it.groupKey == key || it.groupKey == 5 }.none { it.isHiddenSubscriptionGroup })
+            val first = group.first()
+            assertTrue(first.copy(groupKey = 999).isHiddenSubscriptionGroup)
+            assertFalse(first.copy(groupKey = 999, groupName = first.groupName + "-其他").isHiddenSubscriptionGroup)
+            assertFalse(first.copy(pkg = "other.app").isHiddenSubscriptionGroup)
+            assertFalse(first.copy(nativeSourceKey = "aux:custom").isHiddenSubscriptionGroup)
+            assertFalse(first.copy(nativeSubscriptionId = 667L).isHiddenSubscriptionGroup)
+            assertFalse(first.copy(nativeSourceKey = null, nativeSubscriptionId = 667L).isHiddenSubscriptionGroup)
+
+            val renamed = "分段广告-更新后改名"
+            val prefs = preferences()
+            val settings = Settings(prefs, SELF)
+            settings.setAppEnabled(pkg, true)
+            settings.setAuxGroupEnabled(pkg, source, first.groupName, true)
+            settings.setAuxGroupEnabled(pkg, source, renamed, true)
+            val before = prefs.all
+            val updated = com.sheepskip.app.engine.GkdNativeLoader.load("""{id:$id,name:'test',version:${original.subscription.version + 1},
+                apps:[{id:'$pkg',groups:[{key:$key,name:'$renamed',enable:true,rules:[
+                    {key:101,matches:'[text="new"]'},{key:102,matches:'[text="extra"]'}]}]}]}""", source)
+            val rules = updated.byApp.getValue(pkg)
+            assertEquals(2, rules.size)
+            val restored = Settings(prefs, SELF)
+            assertTrue((group + rules).none { restored.isRuleConfiguredEnabled(it) || restored.isRuleGroupEnabled(pkg, it) })
+            val inventory = com.sheepskip.app.engine.RuleInventory.count(emptySequence(), rules.asSequence(), emptySequence())
+            assertEquals(0, inventory.total)
+            val catalog = com.sheepskip.app.engine.GkdExecutionCatalog(
+                listOf(com.sheepskip.app.engine.RuleRepository.SourceSubscription(source, updated.subscription)),
+                rules, li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null }, restored::isRuleGroupEnabled)
+            assertTrue(catalog.summary(pkg).appIdToRules[pkg].orEmpty().isEmpty())
+            assertEquals(before, prefs.all)
+        }
+    }
+
     @Test fun requestedWechatRedPacketGroupsAreHiddenAndCannotBeRevivedBySavedOptIn() {
         val pkg = "com.tencent.mm"
-        for ((id, source) in listOf(233L to "aux:seed-233", 666L to "aux:seed-666")) {
+        for ((id, source) in listOf(233L to "aux:seed-233", 666L to "aux:seed-666", 777L to "aux:seed-777")) {
             val loaded = com.sheepskip.app.engine.GkdNativeLoader.load(
                 java.io.File("src/main/assets/auxiliary/$id.json5").readText(), source)
             val target = loaded.byApp.getValue(pkg).filter { it.groupKey == 5 }
-            assertEquals(3, target.size)
+            assertTrue("$source red packet group exists", target.isNotEmpty())
+            if (id != 777L) assertEquals(3, target.size)
             val prefs = preferences()
             val settings = Settings(prefs, SELF)
             settings.setAppEnabled(pkg, true)
@@ -46,6 +219,46 @@ class SettingsSwitchTest {
         assertTrue(ui.contains("!it.isHiddenSubscriptionGroup"))
         assertTrue(apps.contains("filterNot { it.isHiddenSubscriptionGroup }"))
         assertTrue(repo.contains("if (!r.isHiddenSubscriptionGroup) add(pkg, r)"))
+    }
+
+    @Test fun akunRedPacketRemainsHiddenAfterSubscriptionUpdateWithoutChangingOtherRulesOrPreferences() {
+        val pkg = "com.tencent.mm"
+        val source = "aux:seed-777"
+        val original = com.sheepskip.app.engine.GkdNativeLoader.load(
+            java.io.File("src/main/assets/auxiliary/777.json5").readText(), source)
+        val oldGroup = original.byApp.getValue(pkg).first { it.groupKey == 5 }
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF)
+        settings.setAppEnabled(pkg, true)
+        settings.setTypeEnabledFromAppDetail(pkg, SkipType.FEATURE.key, true)
+        settings.setAuxGroupEnabled(pkg, source, oldGroup.groupName, true)
+        val renamed = "功能类-订阅更新后的红包"
+        settings.setAuxGroupEnabled(pkg, source, renamed, true)
+        val before = prefs.all
+        val refreshed = com.sheepskip.app.engine.GkdNativeLoader.load("""{id:777,name:'test',version:${original.subscription.version + 1},
+            apps:[{id:'$pkg',groups:[{key:5,name:'$renamed',enable:true,rules:[
+                {key:101,matches:'[text="new packet"]'},
+                {key:102,matches:'[text="new open"]'}]}]}]}""", source)
+        val target = refreshed.byApp.getValue(pkg)
+        val restored = Settings(prefs, SELF)
+        assertEquals(listOf(101, 102), target.map { it.key })
+        assertTrue(target.all { it.defaultEnabled == true && it.isHiddenSubscriptionGroup })
+        assertTrue(target.none { restored.isRuleConfiguredEnabled(it) || restored.isRuleGroupEnabled(pkg, it) })
+        val catalog = com.sheepskip.app.engine.GkdExecutionCatalog(
+            listOf(com.sheepskip.app.engine.RuleRepository.SourceSubscription(source, refreshed.subscription)),
+            target, li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null }, restored::isRuleGroupEnabled)
+        assertTrue(catalog.summary(pkg).appIdToRules[pkg].orEmpty().isEmpty())
+        val first = target.first()
+        val unrelated = listOf(first.copy(pkg = "other.app"), first.copy(groupKey = 6),
+            first.copy(nativeSourceKey = "aux:custom"), first.copy(nativeSubscriptionId = 667L),
+            first.copy(nativeSourceKey = null, nativeSubscriptionId = 667L))
+        assertTrue(unrelated.none { it.isHiddenSubscriptionGroup })
+        assertTrue(restored.isRuleConfiguredEnabled(first.copy(groupKey = 6)))
+        assertTrue(restored.isRuleConfiguredEnabled(first.copy(nativeSourceKey = null, nativeSubscriptionId = 667L)))
+        val inventory = com.sheepskip.app.engine.RuleInventory.count(emptySequence(), target.asSequence(), emptySequence())
+        assertEquals(0, inventory.total)
+        assertTrue(inventory.byApp.isEmpty())
+        assertEquals(before, prefs.all)
     }
 
     @Test fun mijiaGlobalSplashDefaultsOffWithoutChangingDedicatedSplashOrSavedChoices() {
@@ -2197,18 +2410,16 @@ class SettingsSwitchTest {
         val brand = com.sheepskip.app.engine.GkdRuleDocument.load(
             com.sheepskip.app.engine.GkdRuleDocument.parse(java.io.File("src/main/assets/rules_brand.json").readText()),
             com.sheepskip.app.engine.RuleSource.GKD)
+        assertTrue(brand.models.none { it.pkg == "com.phoenix.read" && it.groupKey == 2026122701 })
         return listOf("com.phoenix.read", "com.kylin.read").flatMap { pkg ->
             main.byApp.getValue(pkg).filter { it.groupKey == 1 }
-        } + brand.models.filter {
-            it.pkg == "com.kylin.read" && it.groupKey == 202611141 ||
-                it.pkg == "com.phoenix.read" && it.groupKey == 2026122701
-        }
+        } + brand.models.filter { it.pkg == "com.kylin.read" && it.groupKey == 202611141 }
     }
 
     @Test fun hongguoSwipeGroupsDefaultOffEvenWithLegacySeededCategoryAndGlobalFeature() {
         val rules = hongguoSwipeRules()
-        assertEquals(5, rules.size)
-        assertTrue(rules.any { it.id == "brand_hongguo_drawn_ad_swipe" })
+        assertEquals(4, rules.size)
+        assertTrue(rules.any { it.id == "brand_manju_ad_swipe_up" })
         assertTrue(rules.any { it.id == "gkd:com.phoenix.read:1:0:0" })
         assertTrue(rules.any { it.id == "gkd:com.phoenix.read:1:1:0" })
         for (rule in rules) {
@@ -2241,6 +2452,9 @@ class SettingsSwitchTest {
             listOf(main.subscription), main.byApp.values.flatten() + main.global + brand.models,
             li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null },
             { pkg, rule -> settings.isRuleGroupEnabled(pkg, rule) }, nativeDocuments = listOf(brand))
+        settings.setGroupEnabled("com.phoenix.read", "功能类-自绘短剧广告上滑（实验）", true)
+        assertTrue(catalog().summary("com.phoenix.read").appIdToRules["com.phoenix.read"].orEmpty()
+            .none { it.g.group.key == 2026122701 })
         for (rule in hongguoSwipeRules()) {
             assertTrue(rule.id, catalog().summary(rule.pkg).appIdToRules[rule.pkg].orEmpty()
                 .none { it.g.group.key == rule.groupKey })

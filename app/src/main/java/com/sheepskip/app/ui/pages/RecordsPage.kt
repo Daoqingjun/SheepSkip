@@ -21,6 +21,7 @@ import com.sheepskip.app.SkipService
 import com.sheepskip.app.data.AppState
 import com.sheepskip.app.data.Settings
 import com.sheepskip.app.data.SkipRecord
+import com.sheepskip.app.data.withSourceSwitch
 import com.sheepskip.app.data.Store
 import com.sheepskip.app.ui.LsAlertDialog
 import com.sheepskip.app.ui.*
@@ -42,6 +43,7 @@ fun RecordsPage(settings: Settings, store: Store, listState: LazyListState, modi
     val records by AppState.records.collectAsState()
     val learnedRules by AppState.learnedRules.collectAsState()
     val userRules by AppState.userRules.collectAsState()
+    val localRules = remember(learnedRules, userRules) { learnedRules + userRules }
     val repo = (context.applicationContext as? com.sheepskip.app.SkipApp)?.repo
     // 统计区间：0 日 / 1 周 / 2 月 / 3 年（2026-11-20）
     var period by remember { mutableStateOf(0) }
@@ -184,7 +186,10 @@ fun RecordsPage(settings: Settings, store: Store, listState: LazyListState, modi
                     }
                 }
             } else {
-                items(records.take(shown), key = { it.time }) { r ->
+                items(records.take(shown), key = { it.time }) { record ->
+                    val r = remember(record, repo?.loaded, localRules) {
+                        record.withSourceSwitch(repo?.gkdByApp?.get(record.pkg).orEmpty(), localRules)
+                    }
                     // 订阅设置版本号：长按关闭某条规则后，这一行要立刻变灰
                     settings.revision.intValue
                     val ruleOff = r.ruleId.isNotEmpty() && settings.isRuleDisabled(r.pkg, r.ruleId)

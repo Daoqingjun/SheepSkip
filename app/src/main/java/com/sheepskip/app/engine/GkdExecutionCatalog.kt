@@ -107,10 +107,26 @@ internal class GkdExecutionCatalog(
         if (subscription.id == GkdRuleDocument.BUILTIN_ID) supplementRules.add(rule)
     }
 
-    // A promoted local rule remains user-owned on this device. Even a disabled local
-    // copy must prevent its bundled counterpart from silently becoming active again.
-    private val localIdentities = nativeDocuments.filter { it.subscription.id == GkdRuleDocument.LOCAL_ID }
-        .flatMap { it.models }.mapTo(hashSetOf()) { it.pkg to it.id }
+    // 仅在建表时比较已通过版本和开关检查的规则。保留完整绑定，不能拆开有依赖的步骤。
+    private fun preferLocal(rules: MutableList<AppRule>) {
+        if (rules.none { isSupplement(it) }) return
+        val locals = rules.filter { it.subsItem.id == GkdRuleDocument.LOCAL_ID }
+        if (locals.isEmpty()) return
+        val dependencies = rules.flatMapTo(hashSetOf()) { it.executionDependencies() }
+        fun independent(rule: AppRule) = rule.parameters.preKeys.isEmpty() &&
+            rule.executionDependencies().isEmpty() && rule !in dependencies
+        rules.removeAll { builtin ->
+            isSupplement(builtin) && locals.any { local ->
+                val own = identities.getValue(local)
+                val bundled = identities.getValue(builtin)
+                // 提升为内置的快照保留原始 ID。其它独立规则按 GKD 生效定义比较。
+                independent(local) && independent(builtin) &&
+                    ((own.id == bundled.id && !own.id.startsWith("local:")) ||
+                        (own.category == bundled.category && own.skipType == bundled.skipType && local.sameDefinition(builtin)))
+            }
+        }
+    }
+
     private fun selected(pkg: String, rule: ResolvedRule): Boolean =
         modelsByRule[rule].orEmpty().let { models -> models.isNotEmpty() && models.all { model ->
             // Pause the main Moments recovery Back without removing its text or prerequisite binding.
@@ -118,7 +134,6 @@ internal class GkdExecutionCatalog(
                 model.nativeSubscriptionId == 667L && pkg == "com.tencent.mm" && model.pkg == pkg &&
                 model.groupKey == 0 && model.groupName == "分段广告-朋友圈广告" &&
                 model.key == 100 && rule.parameters.action == "back") &&
-                !(model.nativeSubscriptionId == GkdRuleDocument.BUILTIN_ID && pkg to model.id in localIdentities) &&
                 enabled(pkg, model)
         } }
 
@@ -199,6 +214,7 @@ internal class GkdExecutionCatalog(
             domains.getOrPut(entry.subscription to null) { linkedMapOf() }[scopedGroup] = rules
         }
         for (domain in domains.values) domain.values.flatten().forEach { it.bindGroupRules(domain) }
+        appRules.values.forEach(::preferLocal)
         RuleSummary(globalRules = globalRules, globalGroups = globalGroups,
             appIdToRules = appRules, appIdToGroups = appGroups.mapValues { (_, groups) -> groups.map { it.group } },
             appIdToAllGroups = appGroups)

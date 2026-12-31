@@ -67,16 +67,19 @@ public abstract class NodeAdapter<T : Any> {
 
     public open fun getDescendants(node: T): Sequence<T> = sequence {
         val visitedKeys = mutableSetOf(getNodeKey(node))
-        val stack = getChildren(node).toMutableList()
-        stack.reverse()
+        // Suspend each sibling iterator at the current child. A first hit needs no later reads.
+        val stack = ArrayDeque<Iterator<T>>()
+        stack.addLast(getChildren(node).iterator())
         while (stack.isNotEmpty()) {
-            val top = stack.removeAt(stack.lastIndex)
-            if (!visitedKeys.add(getNodeKey(top))) continue
-            yield(top)
-            val children = getChildren(top).toMutableList()
-            for (index in children.lastIndex downTo 0) {
-                stack.add(children[index])
+            val siblings = stack.last()
+            if (!siblings.hasNext()) {
+                stack.removeLast()
+                continue
             }
+            val child = siblings.next()
+            if (!visitedKeys.add(getNodeKey(child))) continue
+            yield(child)
+            if (getChildCount(child) > 0) stack.addLast(getChildren(child).iterator())
         }
     }
 

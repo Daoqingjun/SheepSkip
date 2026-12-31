@@ -60,7 +60,7 @@ internal class StructuredRunLog(
             "errorCode", "exceptionClass", "versionName", "foregroundPkg", "entryGate",
         )
         private val numberFields = setOf(
-            "eventType", "windowId", "freshWindowId", "displayId", "taskId", "pid", "uid", "ruleIndex",
+            "eventType", "windowId", "freshWindowId", "displayId", "taskId", "engineRunId", "eventId", "pid", "uid", "ruleIndex",
             "groupId", "groupKey", "ruleKey", "ruleVersion", "versionCode", "revision",
             "count", "total", "size", "index", "depth", "nodeCount", "candidateCount",
             "matchedCount", "ruleCount", "attempt", "retry", "durationMs", "costMs",
@@ -68,12 +68,13 @@ internal class StructuredRunLog(
             "snapshotCostMs", "postWindowCostMs", "finalRootCostMs", "intervalMs",
             "timeoutMs", "remainingMs", "sinceMs", "focusProtocol", "pageToken",
             "childBefore", "parentBefore", "indexBefore", "childAfter", "parentAfter", "indexAfter",
+            "reads", "siblingHints", "childWaitUs", "hits",
             "x", "y", "left", "top", "right", "bottom", "width", "height", "visibleArea", "fullArea",
         )
         private val booleanFields = setOf(
             "enabled", "allowed", "matched", "success", "handled", "consumed", "valid",
             "visible", "clickable", "checked", "checkable", "selected", "fallback",
-            "cached", "loaded", "cancelled", "timedOut", "native", "foreground",
+            "cached", "loaded", "cancelled", "timedOut", "native", "foreground", "menuFound", "current",
             "posted", "liveUpdateApi", "xiaomiSystem", "supportsIsland", "canShowFocus",
             "focusTemplate", "islandTemplate", "byEvent", "hasSource", "rebuilt",
         )

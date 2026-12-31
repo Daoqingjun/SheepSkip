@@ -7,6 +7,54 @@ import org.junit.Test
 class LogIntegrationContractTest {
     private fun source(path: String) = File("src/main/java/$path.kt").readText()
 
+    @Test fun crashEvidenceIsBoundedAndOmitsMessagesEvenForNestedCauses() {
+        val cause = SecurityException("private-example-value")
+        cause.stackTrace = arrayOf(StackTraceElement("test.Rule", "open", "RulesPage.kt", 17))
+        val error = IllegalStateException("private-context", cause)
+        val trace = LastCrash.describe(error, true, "opening_规则", 456L)
+        assertTrue(trace.contains("timeMs=456") && trace.contains("mainThread=true destination=opening_规则"))
+        assertTrue(trace.contains("Caused by: java.lang.SecurityException"))
+        assertTrue(trace.contains("RulesPage.kt:17"))
+        assertFalse(trace.contains("private-"))
+        val large = (1..10).fold(error) { previous, _ -> IllegalStateException(previous).apply {
+            stackTrace = Array(80) { StackTraceElement("A".repeat(500), "open", "Test.kt", it) }
+        } }
+        assertTrue(LastCrash.describe(large, false, "startup", 1).length <= 32768)
+    }
+
+    @Test fun crashWriterEvenOnFailureDelegatesOriginalExceptionExactlyOnce() {
+        for (fail in listOf(false, true)) {
+            val error = IllegalStateException()
+            val caller = Thread.currentThread()
+            val events = mutableListOf<String>()
+            val handler = LastCrash.handler(Thread.UncaughtExceptionHandler { thread, original ->
+                assertSame(caller, thread)
+                assertSame(error, original)
+                events += "previous"
+            }) { _, _ ->
+                events += "save"
+                if (fail) throw java.io.IOException()
+            }
+            handler.uncaughtException(caller, error)
+            assertEquals(listOf("save", "previous"), events)
+        }
+    }
+
+    @Test fun rulesPageUsesCachedNamesAndArchivesIncludeLastCrash() {
+        val rules = source("com/sheepskip/app/ui/pages/RulesPage")
+        // The separate, user-initiated backup importer still needs a list of known packages.
+        val entry = rules.substringBefore("if (importText != null)")
+        assertFalse(entry.contains("getInstalledApplications("))
+        assertEquals(1, rules.split("getInstalledApplications(").size - 1)
+        assertTrue(rules.substringAfter("LaunchedEffect(importText)").substringBefore("catch (e: Exception)")
+            .contains("getInstalledApplications("))
+        assertFalse(rules.contains("getLaunchIntentForPackage("))
+        assertTrue(rules.contains("AppsListHolder.base"))
+        assertTrue(source("com/sheepskip/app/data/RunLog").contains("LastCrash.read(context)"))
+        val app = source("com/sheepskip/app/SkipApp")
+        assertTrue(app.indexOf("LastCrash.install(this)") > app.indexOf("endsWith(\":guard\")"))
+    }
+
     @Test fun explicitDiagnosticsReusesNativeCaptureAndDoesNotCreateAnotherEngine() {
         val archive = source("com/sheepskip/app/data/LogArchives")
         val host = source("com/sheepskip/app/engine/GkdExecutionHost")
@@ -66,7 +114,7 @@ class LogIntegrationContractTest {
         assertTrue(buffer.contains("300_000L"))
         assertFalse(buffer.contains("postDelayed"))
         assertFalse(buffer.contains("launch"))
-        val operation = host.substringAfter("fun operation(event:").substringBefore("// GKD AndroidMatchHost.consumePendingEvents")
+        val operation = host.substringAfter("fun operation(event:").substringBefore("private suspend fun consumeEvent(")
         assertTrue(operation.contains("operationSlot.compareAndSet(false, true)"))
         assertTrue(operation.contains("reader.read(timeoutMillis = 100"))
         assertFalse(operation.contains("readRoot("))

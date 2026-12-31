@@ -992,7 +992,7 @@ private data class KeepAliveStatus(
     val backgroundRestricted: Boolean?
 )
 
-private enum class KeepAlivePrompt { AUTOMATION, HIDE_RECENTS }
+private enum class KeepAlivePrompt { AUTOMATION }
 
 @Composable
 private fun KeepAliveSettings(
@@ -1139,8 +1139,7 @@ private fun KeepAliveSettings(
             LSHorizontalDivider()
             SettingRow(
                 title = "最近任务锁定羊跳跳",
-                subtitle = if (hidden) "后台隐藏已开启。请先关闭隐藏，再到最近任务锁定羊跳跳"
-                else "在「最近任务」长按羊跳跳卡片，或点卡片菜单，选择「锁定」（部分机型是下拉卡片）。锁定可避免一键清理掉状态"
+                subtitle = "在「最近任务」长按羊跳跳卡片，或点卡片菜单，选择「锁定」（部分机型是下拉卡片）。锁定可避免一键清理掉状态"
             )
         }
         rom.autostartPath?.let { path ->
@@ -1220,12 +1219,10 @@ private fun KeepAliveSettings(
         LSHorizontalDivider()
         SettingRow(
             title = "后台隐藏",
-            subtitle = "在最近任务隐藏羊跳跳。与任务锁定二选一，开启前请先解除锁定",
+            subtitle = "在最近任务隐藏羊跳跳，运行更无感",
             trailing = {
                 LSSwitch(checked = hidden) { hide ->
-                    if (!recentsBusy) {
-                        if (hide) prompt = KeepAlivePrompt.HIDE_RECENTS else updateRecents(false)
-                    }
+                    if (!recentsBusy) updateRecents(hide)
                 }
             }
         )
@@ -1254,9 +1251,6 @@ private fun KeepAliveSettings(
                     refresh++
                 }
             })
-        KeepAlivePrompt.HIDE_RECENTS -> KeepAliveDialog("先解除最近任务锁定",
-            "无法检测任务锁定状态，如果羊跳跳已锁定，请先在最近任务中手动解锁",
-            "已解锁或未锁定", { prompt = null }, { updateRecents(true) })
         null -> Unit
     }
 }

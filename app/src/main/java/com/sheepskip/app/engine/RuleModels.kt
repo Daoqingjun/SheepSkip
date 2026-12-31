@@ -313,6 +313,21 @@ internal data class ActionDelayContext(
         this.pkg == pkg && this.windowId == windowId && this.wakeAt == wakeAt && this.userInputAt == userInputAt
 }
 
+private val hiddenWeiboAuxGroups = mapOf(
+    1L to mapOf(
+        5 to "局部广告-博文内容区与评论区中间卡片广告",
+        6 to "分段广告-评论区博主内容推荐",
+        7 to "局部广告-首页顶部话题分享窗口",
+        11 to "局部广告-首页顶部签到卡片",
+        13 to "局部广告-悬浮广告",
+        17 to "分段广告-信息流广告",
+    ),
+    233L to mapOf(
+        5 to "局部广告-博文内容区与评论区中间卡片式广告",
+        17 to "分段广告-评论区信息流广告",
+    ),
+)
+
 /**
  * 一条跳过规则。
  * GKD 规则: matchSelector 命中即点击命中节点;
@@ -507,6 +522,23 @@ data class Rule(
     val learnedRegion: Boolean = false,
     val createdAt: Long? = null,
 ) {
+    // 原始 id 用于识别同源副本。开关和新命中记录分来源，兼容旧 brand_ 和本机学习记录。
+    internal val switchId: String get() = when (nativeSubscriptionId) {
+        GkdRuleDocument.BUILTIN_ID -> if (id.startsWith("brand_")) id else "builtin:$id"
+        GkdRuleDocument.LOCAL_ID -> if (id.startsWith("brand_") || id.startsWith("builtin:")) "local:$id" else id
+        else -> id
+    }
+
+    internal inline fun disabledBy(pkg: String, disabled: (String, String) -> Boolean) =
+        disabled(pkg, switchId) || legacyDisableId?.let { disabled(pkg, it) } == true ||
+            historyDisableAlias?.let { disabled(pkg, it) } == true
+
+    internal val switchGroup: String get() = when (nativeSubscriptionId) {
+        GkdRuleDocument.LOCAL_ID -> "local:$groupName"
+        GkdRuleDocument.BUILTIN_ID -> "builtin:$groupName"
+        else -> groupName
+    }
+
     val creationTime: Long? get() {
         createdAt?.takeIf { it > 0 }?.let { return it }
         val stamp = id.substringAfterLast(':')
@@ -518,11 +550,28 @@ data class Rule(
         get() = groupKey == 14 && pkg == "tv.danmaku.bili" &&
             nativeSubscriptionId == 557L && nativeSourceKey == "aux:seed-557"
 
-    // 按订阅、来源槽和组编号停用并隐藏，保留原定义及旧开关，不影响主库红包规则。
+    // 宿主侧隐藏并停用，订阅更新保留原定义和用户开关。组号 5 是原有红包限制。
+    // 微信问题广告按来源和组号拦整组，更新换号时也认同源完整组名。
     internal val isHiddenSubscriptionGroup: Boolean
-        get() = isHiddenBiliMiddleAd || (pkg == "com.tencent.mm" && groupKey == 5 &&
-            ((nativeSubscriptionId == 233L && nativeSourceKey == "aux:seed-233") ||
-                (nativeSubscriptionId == 666L && nativeSourceKey == "aux:seed-666")))
+        get() {
+            if (pkg == "com.coolapk.market") return nativeSourceKey == "aux:seed-1" &&
+                nativeSubscriptionId == 1L && (groupKey == 0 || groupName == "分段广告-卡片广告")
+            if (pkg == "com.sina.weibo") {
+                val groups = hiddenWeiboAuxGroups[nativeSubscriptionId] ?: return false
+                return nativeSourceKey == "aux:seed-$nativeSubscriptionId" && (groupKey in groups || groupName in groups.values)
+            }
+            if (pkg != "com.tencent.mm") return isHiddenBiliMiddleAd
+            if (nativeSourceKey == null || nativeSourceKey != "aux:seed-$nativeSubscriptionId") return false
+            return when (nativeSubscriptionId) {
+                825L -> groupKey == 30 || groupName == "分段广告-视频号-评论区广告"
+                777L -> groupKey == 5 || groupKey == 45 || groupName == "分段广告-视频号评论区内广告"
+                1L -> groupKey == 6 || groupName == "分段广告-订阅号文章广告"
+                233L -> groupKey == 5 || groupKey == 8 || groupName == "分段广告-订阅号文章广告反馈"
+                557L -> groupKey == 35 || groupName == "分段广告-订阅号消息内容-广告"
+                666L -> groupKey == 5
+                else -> false
+            }
+        }
 
     internal val requiresDanmuConsent: Boolean
         get() = nativeSourceKey == null && nativeSubscriptionId == 667L && groupKey == 4 &&

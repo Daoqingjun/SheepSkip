@@ -6,7 +6,14 @@ import java.io.File
 import kotlinx.coroutines.runBlocking
 import li.gkd.app.matching.ForegroundRuleSnapshot
 import li.gkd.app.matching.MatchWork
+import li.gkd.app.matching.diagnostics.MatchActionOperation
 import li.gkd.app.matching.diagnostics.MatchDiagnostics
+import li.gkd.app.matching.diagnostics.MatchEventBatch
+import li.gkd.app.matching.diagnostics.MatchServiceConfig
+import li.gkd.app.matching.diagnostics.MatchStage
+import li.gkd.app.matching.diagnostics.MatchWindowEvent
+import li.gkd.app.matching.diagnostics.observeActionOperation
+import li.gkd.app.matching.diagnostics.prepareDiagnosticArchive
 import li.gkd.app.matching.diagnostics.NodeReadOperation
 import li.gkd.app.matching.input.MatchTimingPolicy
 import li.gkd.app.matching.query.RuleQueryNodes
@@ -16,6 +23,47 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GkdNativeDiagnosticsTest {
+    @Test fun rawCallbackIsBeforeGatesAndDoesNotFetchAnythingFromTheWindow() {
+        val service = File("src/main/java/com/sheepskip/app/SkipService.kt").readText()
+        val callback = service.substringAfter("override fun onAccessibilityEvent(event:")
+            .substringBefore("dispatchAccessibilityEvent(event, receivedUptime, callbackId)")
+        assertTrue(callback.contains("LogArchives.callbackDiagnostics?.let"))
+        assertTrue(callback.contains("\"callback_received\""))
+        for (forbidden in listOf("event.source", "event.text", "rootInActiveWindow", "serviceInfo", "sampleEvent("))
+            assertFalse(forbidden, callback.contains(forbidden))
+        val dispatch = service.substringAfter("private fun dispatchAccessibilityEvent(")
+            .substringBefore("e.enqueueNativeEvent(event, callbackId)")
+        for (reason in listOf("stale_instance", "keyboard", "screen_blocked", "own_app", "silent",
+            "payment_blocked", "engine_pending", "unsupported_type")) assertTrue(dispatch.contains("filtered(\"$reason\")"))
+    }
+
+    @Test fun callbackFilterConfigAndActualTapOutcomesSurviveArchiveExport() = runBlocking {
+        val diagnostics = MatchDiagnostics()
+        val session = diagnostics.start(MatchTimingPolicy())
+        val window = MatchWindowEvent(2048, 33, 1, null, 301, "app", "android.webkit.WebView",
+            eventId = 67, callbackUptimeMillis = 342)
+        diagnostics.record(0, MatchStage.Root, "callback_received", entrySource = "service_callback", windowEvent = window)
+        diagnostics.record(0, MatchStage.Root, "content_no_demand", entrySource = "callback_filter",
+            eventBatch = MatchEventBatch(listOf(67L), null))
+        val config = MatchServiceConfig(2048, 82, 0, 16, null)
+        diagnostics.record(0, MatchStage.Root, "service_config_observed", entrySource = "service_config", serviceConfig = config)
+        val parent = requireNotNull(diagnostics.beginOperation("Action", 7, "menu"))
+        kotlinx.coroutines.withContext(MatchActionOperation(diagnostics, parent)) {
+            assertNull(observeActionOperation<Boolean?>("PrivilegedTouch.tap") { null })
+            assertTrue(observeActionOperation("AccessibilityService.dispatchGesture") { true })
+            assertFalse(observeActionOperation("GestureCallbackWait") { false })
+        }
+        diagnostics.endOperation(parent, "false")
+        val capture = diagnostics.export(session.id)
+        assertEquals(config, capture.boundaryEvents.single { it.serviceConfig != null }.serviceConfig)
+        assertEquals(window, capture.keyEvents.single { it.reason == "callback_received" }.windowEvent)
+        val outcomes = capture.keyEvents.mapNotNull { it.operation }.filter { it.parentOperationId == parent.id && it.outcome != null }
+        assertEquals(listOf("null", "returned", "false"), outcomes.map { it.outcome })
+        val json = StringBuilder().also { prepareDiagnosticArchive(capture).writeJson(it) }.toString()
+        for (name in listOf("callbackUptimeMillis", "content_no_demand", "android.webkit.WebView", "serviceConfig",
+            "PrivilegedTouch.tap", "GestureCallbackWait")) assertTrue(name, json.contains(name))
+    }
+
     @Test fun timedOutReadCapturesObservedThreadWithoutChangingReadResultOrRetrying() {
         val diagnostic = MatchDiagnostics()
         val started = java.util.concurrent.CountDownLatch(1)
@@ -53,6 +101,122 @@ class GkdNativeDiagnosticsTest {
             reader.close()
             observed.join(1_000)
         }
+    }
+
+    @Test fun slowAndFailedSummariesSurviveOrdinaryQueryFloodWithoutGrowingCapacity() {
+        val diagnostic = MatchDiagnostics()
+        val session = diagnostic.start(MatchTimingPolicy(), recordQueries = true, recordSystem = true)
+        fun append(index: Int, outcome: String, nanos: Long) {
+            val evidence = li.gkd.app.matching.diagnostics.MatchQueryEvidence(
+                li.gkd.app.matching.diagnostics.MatchQueryRecording(
+                    index.toLong(), "rule:$index", li.gkd.app.matching.diagnostics.MatchSelectorPlan(emptyList()),
+                    li.gkd.app.matching.diagnostics.MatchRecordedValue(
+                        li.gkd.app.matching.diagnostics.MatchRecordedValueType.Null),
+                    emptyList(), null, null, null, completed = false))
+            diagnostic.registerQuery(session.id, evidence)
+            evidence.finish(li.gkd.app.matching.diagnostics.MatchRecordedValue(
+                li.gkd.app.matching.diagnostics.MatchRecordedValueType.Null), null,
+                durationNanos = nanos, outcome = outcome)
+            diagnostic.finishQuery(session.id, evidence)
+        }
+        append(0, "not_matched", 600_000_000L)
+        append(1, "failed", 1L)
+        append(2, "cancelled", 1L)
+        repeat(2200) { append(it + 3, "not_matched", 1L) }
+        val capture = diagnostic.export(session.id)
+        assertEquals(2000, capture.queryRecordings.size)
+        assertEquals(203L, capture.droppedQuerySummaries)
+        assertTrue(capture.queryRecordings.map { it.rule }.containsAll(listOf("rule:0", "rule:1", "rule:2")))
+        assertEquals("rule:2202", capture.queryRecordings.last().rule)
+        val archive = li.gkd.app.matching.diagnostics.prepareDiagnosticArchive(capture)
+        val exported = StringBuilder().also { archive.writeSection("querySummaries", true, it) }.toString()
+        assertTrue(listOf("rule:0", "rule:1", "rule:2", "rule:2202").all { exported.contains("\"$it\"") })
+        repeat(140) { append(it + 3000, "failed", 1L) }
+        repeat(2100) { append(it + 4000, "not_matched", 1L) }
+        val bounded = diagnostic.export(session.id).queryRecordings
+        assertEquals(2000, bounded.size)
+        assertEquals(128, bounded.count { it.outcome == "failed" })
+        assertTrue(bounded.none { it.rule == "rule:3000" })
+        assertTrue(bounded.any { it.rule == "rule:3139" })
+        assertEquals("rule:6099", bounded.last().rule)
+    }
+
+    @Test fun normalEventsKeepTheActiveQueryAndCoalesceToTheLatestTask() = runBlocking {
+        var clock = 0L
+        val owner = Any()
+        val events = arrayListOf<String>()
+        val diagnostic = MatchDiagnostics()
+        val coordinator = li.gkd.app.matching.MatchCoordinator(this, kotlinx.coroutines.Dispatchers.Unconfined,
+            diagnostics = diagnostic, nowMillis = { clock }) { throw AssertionError(it) }
+        coordinator.attach(owner)
+        val session = diagnostic.start(MatchTimingPolicy())
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val finished = kotlinx.coroutines.CompletableDeferred<Unit>()
+        try {
+            coordinator.request(owner) {
+                events.add("old")
+                release.await()
+                ensureCurrent()
+                events.add("finished")
+            }
+            clock = 588
+            coordinator.request(owner) { events.add("replaced") }
+            coordinator.request(owner) {
+                clock += 700
+                ensureCurrent()
+                events.add("latest")
+                finished.complete(Unit)
+            }
+            release.complete(Unit)
+            kotlinx.coroutines.withTimeout(2000) { finished.await() }
+            assertEquals(listOf("old", "finished", "latest"), events)
+            val capture = diagnostic.export(session.id)
+            assertTrue((capture.keyEvents + capture.events).none { it.reason == "slow_query_superseded" })
+        } finally {
+            release.complete(Unit)
+            coordinator.close()
+        }
+    }
+
+    @Test fun coordinatorRequestsKeepTheirEventIdsEvenWhenQueuedWorkIsReplaced() = runBlocking {
+        val diagnostic = MatchDiagnostics()
+        val coordinator = li.gkd.app.matching.MatchCoordinator(this, kotlinx.coroutines.Dispatchers.Unconfined,
+            diagnostics = diagnostic, nowMillis = { 10_000L }) { throw AssertionError(it) }
+        val owner = Any()
+        coordinator.attach(owner)
+        val session = diagnostic.start(MatchTimingPolicy())
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val executed = arrayListOf<Long>()
+        try {
+            coordinator.request(owner, li.gkd.app.matching.diagnostics.MatchEventBatch(listOf(11), 11)) {
+                executed.add(id)
+                release.await()
+            }
+            coordinator.request(owner, li.gkd.app.matching.diagnostics.MatchEventBatch(listOf(12), 12)) {}
+            coordinator.request(owner, li.gkd.app.matching.diagnostics.MatchEventBatch(listOf(13), 13)) {}
+            val requests = diagnostic.export(session.id).keyEvents.filter {
+                it.reason == "query_requested" || it.reason == "queued_behind_active_work"
+            }
+            assertEquals(listOf(11L, 12L, 13L), requests.map { it.eventBatch?.selectedEventId })
+            assertEquals(3, requests.map { it.taskId }.distinct().size)
+            assertNotNull(requests.last().blockingRunId)
+            release.complete(Unit)
+        } finally {
+            release.complete(Unit)
+            coordinator.close()
+        }
+        assertTrue(executed.isNotEmpty())
+    }
+
+    @Test fun ingressIdsReachNativeEventsAndRunsWithoutMislabelledTaskIds() {
+        val base = File("src/main/java/com/sheepskip/app")
+        val queue = base.resolve("engine/GkdServiceEventQueue.kt").readText()
+        val host = base.resolve("engine/GkdExecutionHost.kt").readText()
+        assertTrue(queue.contains("val eventId: Long?"))
+        assertTrue(host.contains("diagnosticEventId = current.eventId"))
+        assertTrue(host.contains("eventBatch ="))
+        assertTrue(host.contains("query_follow_up"))
+        assertFalse(host.contains("\"taskId\" to work.id"))
     }
 
     @Test fun routeUsesObservedReadsAndKeepsActionsDistinct() {

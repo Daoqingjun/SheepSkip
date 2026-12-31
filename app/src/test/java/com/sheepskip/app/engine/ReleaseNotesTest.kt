@@ -8,16 +8,18 @@ import org.junit.Test
 class ReleaseNotesTest {
     @Test fun approvedBundledNotesPreserveBothSectionsAndEveryUserItem() {
         val text = ReleaseNotes.currentBody
-        assertEquals("e31fd568479a634a869431733c963e48d44d4c049656b4ab77ba71735f05d394",
+        assertEquals("2df75f8d448fa976c50aab546c815ffcd66edc20af9a7cace3817925cd7ab2d4",
             MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
                 .joinToString("") { "%02x".format(it.toInt() and 0xff) })
         assertEquals(listOf("一、功能优化", "二、问题修复"),
             text.lines().filter { it.startsWith("一、") || it.startsWith("二、") || it.startsWith("三、") })
         val sections = text.split(Regex("(?m)^[一二三]、[^\\n]+\\n")).drop(1)
-        assertEquals(listOf(5, 2), sections.map { section -> Regex("(?m)^\\d+(?:、|\\.\\s)").findAll(section).count() })
-        assertTrue(text.contains("重构节点读取、缓存机制"))
-        assertTrue(text.contains("兼容安卓11以下快照学习功能"))
-        assertTrue(text.contains("取消音量键快捷绑定，消除部分机型音量键异常的bug"))
+        assertEquals(listOf(5, 6), sections.map { section -> Regex("(?m)^\\d+(?:、|\\.\\s)").findAll(section).count() })
+        assertTrue(sections[0].contains("4、优化无线adb、shizuku、root断开后的逻辑，自动恢复原有状态，避免重复操作。"))
+        assertTrue(sections[0].contains("5、清理辅助源中失效的规则"))
+        assertTrue(sections[1].contains("1、修复特权服务下被断开导致服务异常关闭的问题。"))
+        assertTrue(sections[1].contains("5、修复规则页有概率异常闪退的问题。"))
+        assertTrue(sections[1].endsWith("6、修复常驻状态栏通知划走后运行异常的问题。"))
         assertFalse(text.contains("视觉优化"))
     }
 

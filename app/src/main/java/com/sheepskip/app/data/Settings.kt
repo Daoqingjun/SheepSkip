@@ -9,6 +9,9 @@ import com.sheepskip.app.engine.AuxSourceModels
 import com.sheepskip.app.engine.AuxSourceState
 import com.sheepskip.app.engine.GlobalSplashPolicy
 import com.sheepskip.app.engine.Rule
+import com.sheepskip.app.engine.GkdRuleDocument
+import com.sheepskip.app.engine.RuleCategory
+import com.sheepskip.app.engine.RuleRepository
 import com.sheepskip.app.engine.SkipType
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -1222,8 +1225,7 @@ class Settings private constructor(
     /**
      * 后台隐藏：从最近任务列表里移除本任务。
      *
-     * 与「前台锁定」是同一件事的两种做法 —— 锁定的卡片不在列表里了就无处可锁，
-     * 但也因此滑不掉。两者都靠"不进清理名单"来保活，选一个即可。
+     * 仅控制最近任务中的显示，不更改任务锁定状态，也不与任务锁定互斥。
      */
     var hideFromRecents: Boolean
         get() = sp.getBoolean("hide_from_recents", false)
@@ -1462,17 +1464,17 @@ class Settings private constructor(
             val local = first.nativeSubscriptionId == com.sheepskip.app.engine.GkdRuleDocument.LOCAL_ID
             if (local) {
                 group.filter { it.id != rule.id && !ruleGroupEnabled(pkg, it, true) }
-                    .forEach { setRuleDisabled(pkg, it.id, true) }
+                    .forEach { setRuleDisabled(pkg, it.switchId, true) }
             } else if (group.none { ruleGroupEnabled(pkg, it, true) }) {
-                if (first.nativeSourceKey == null) setGroupEnabled(pkg, first.groupName, false)
+                if (first.nativeSourceKey == null) setGroupEnabled(pkg, first.switchGroup, false)
                 else setAuxGroupEnabled(pkg, first.nativeSourceKey, first.groupName, false)
             }
         }
-        if (rule.nativeSourceKey == null) setGroupEnabled(pkg, rule.groupName, true)
+        if (rule.nativeSourceKey == null) setGroupEnabled(pkg, rule.switchGroup, true)
         else setAuxGroupEnabled(pkg, rule.nativeSourceKey, rule.groupName, true)
         setTypeEnabled(pkg, type, true)
         setAppEnabled(pkg, true) // 用户确认自定义规则同时授权开启此应用；白名单仍独立。
-        setRuleDisabled(pkg, rule.id, false)
+        setRuleDisabled(pkg, rule.switchId, false)
         markGroupTypeInited(pkg, type)
     }
 
@@ -1864,27 +1866,34 @@ class Settings private constructor(
     internal fun isRuleGroupEnabled(pkg: String, rule: Rule): Boolean = ruleGroupEnabled(pkg, rule, false)
 
     internal fun isRuleConfiguredEnabled(rule: Rule): Boolean =
-        !isRuleDisabled(rule.pkg, rule.id) && ruleGroupEnabled(rule.pkg, rule, true)
+        !rule.disabledBy(rule.pkg, ::isRuleDisabled) && ruleGroupEnabled(rule.pkg, rule, true)
+
+    /** 详情、列表和原生目录按同一口径判断。去重只影响执行，不改来源开关。 */
+    internal fun isRuleEnabled(pkg: String, rule: Rule, repo: RuleRepository? = null): Boolean =
+        (!rule.isUnifiedGlobalSplash || isAppEnabled(pkg)) && !rule.disabledBy(pkg, ::isRuleDisabled) &&
+            repo?.blockedByBrand(pkg, rule) != true && isRuleGroupEnabled(pkg, rule)
+
+    internal fun ruleGroupOverride(pkg: String, rule: Rule): Boolean? {
+        rule.nativeSourceKey?.let { return auxGroupEnabledOverride(pkg, it, rule.groupName) }
+        // 新写入按来源隔离，首次操作前继承历史组开关。
+        if (rule.switchGroup != rule.groupName) groupEnabledOverride(pkg, rule.switchGroup)?.let { return it }
+        return groupEnabledOverride(pkg, rule.groupName)
+    }
 
     private fun ruleGroupEnabled(pkg: String, rule: Rule, ignoreApplication: Boolean): Boolean {
         // 隐藏组不再有关闭入口，旧的逐组开启记录不能让它继续点击。
         if (rule.isHiddenSubscriptionGroup) return false
         // 辅助源按来源命名空间读取组开关，绝不与主订阅同名组共用覆盖集合（多订阅接入 R4）。
         val auxKey = rule.nativeSourceKey
-        if (rule.isUnifiedGlobalSplash) {
-            val groupOverride = if (auxKey != null)
-                auxGroupEnabledOverride(pkg, auxKey, rule.groupName)
-            else groupEnabledOverride(pkg, rule.groupName)
-            return canUseBrandFallback(pkg) &&
-                (groupOverride ?: rule.defaultEnabled ?: true)
-        }
+        if (rule.isUnifiedGlobalSplash) return canUseBrandFallback(pkg) &&
+            (ruleGroupOverride(pkg, rule) ?: rule.defaultEnabled ?: true)
         if (!ignoreApplication && !isAppEnabled(pkg)) return false
+        if (rule.nativeSubscriptionId == GkdRuleDocument.BUILTIN_ID && rule.category == RuleCategory.SPLASH &&
+            rule.groupName == "全屏品牌广告") return canUseBrandFallback(pkg) && ruleGroupOverride(pkg, rule) != false
         val type = SkipType.normalize(rule.skipType)
         val typeOverride = typeEnabledOverride(pkg, rule.skipType)
         if (typeOverride == false) return false
-        val groupOverride = if (auxKey != null)
-            auxGroupEnabledOverride(pkg, auxKey, rule.groupName)
-        else groupEnabledOverride(pkg, rule.groupName)
+        val groupOverride = ruleGroupOverride(pkg, rule)
         // Older versions also wrote enabled_groups when a whole category was turned on.
         if (rule.requiresDanmuConsent) return groupOverride == true && sp.getBoolean("danmu_opt_in_667_$pkg", false)
         groupOverride?.let { return it }

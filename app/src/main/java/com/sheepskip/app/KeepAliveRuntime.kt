@@ -87,8 +87,12 @@ object KeepAliveRuntime {
         if (Build.VERSION.SDK_INT >= 33) {
             manager.addAccessibilityServicesStateChangeListener { check("accessibility_services") }
         }
+        rikka.shizuku.Shizuku.addBinderDeadListener {
+            com.sheepskip.app.priv.PrivilegeService.shizukuDisconnected()
+        }
         // Shizuku arrival is an event, not a permission polling loop.
         rikka.shizuku.Shizuku.addBinderReceivedListener {
+            com.sheepskip.app.priv.PrivilegeService.shizukuReceived()
             com.sheepskip.app.priv.Privilege.autoGrantWriteSecure(app, "channel_connected")
         }
         main.post { syncGuard() }

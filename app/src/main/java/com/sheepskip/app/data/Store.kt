@@ -563,8 +563,8 @@ class Store(private val context: Context) {
         val rule = GkdRuleDocument.currentCustom(validatedLocal().models, original)
         require(rule.pkg.isNotBlank())
         val settings = Settings(context)
-        settings.setRuleDisabled(rule.pkg, rule.id, !enabled)
-        check(settings.isRuleDisabled(rule.pkg, rule.id) == !enabled) { "规则开关保存失败，请重试" }
+        settings.setRuleDisabled(rule.pkg, rule.switchId, !enabled)
+        check(settings.isRuleDisabled(rule.pkg, rule.switchId) == !enabled) { "规则开关保存失败，请重试" }
     }
 
     internal fun changeCustomRule(original: Rule, edit: GkdRuleDocument.CustomEdit?) = synchronized(localRulesLock) {

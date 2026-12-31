@@ -74,6 +74,31 @@ internal fun formatSetupCommandResult(title: String, result: Privilege.Result): 
     return "$title：$status" + if (detail.isNotEmpty()) "\n$detail" else ""
 }
 
+@Composable
+internal fun SetupCommandCard(cmd: BrandSetup.SetupCommand, busy: Boolean,
+    onRun: (String, String) -> Unit, onCopy: (String) -> Unit) {
+    val c = ls
+    LSCard(padding = 12.dp) {
+        Text(cmd.title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+        cmd.note?.let {
+            Spacer(Modifier.height(3.dp))
+            Text(it, fontSize = 11.sp, lineHeight = 16.sp, color = c.textSecondary)
+        }
+        Spacer(Modifier.height(LsSpace.groupAfter))
+        CommandLine(cmd.displayCommand, onCopy = { onCopy(cmd.displayCommand) })
+        Spacer(Modifier.height(LsSpace.groupAfter))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(LsSpace.groupAfter),
+            verticalArrangement = Arrangement.spacedBy(LsSpace.groupAfter)) {
+            GreenPill(if (busy) "执行中" else "执行",
+                onClick = { if (!busy) onRun(cmd.title, cmd.command) }, small = true)
+            cmd.restoreCommand?.let { restore ->
+                GreenPill("恢复", onClick = { if (!busy) onRun("恢复无障碍提醒弹窗", restore) }, small = true)
+            }
+            GreenPill("复制", onClick = { onCopy(cmd.displayCommand) }, small = true)
+        }
+    }
+}
+
 /**
  * 特权服务页。
  *
@@ -90,7 +115,10 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
     var showIntro by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var lastResult by remember { mutableStateOf<String?>(null) }
-    var showStopAsk by remember { mutableStateOf(false) }
+    val stopSource = PrivilegeService.stoppableSource
+    val canStop = stopSource != null
+    val stopLabel = if (stopSource == "ADB") "停止无线 ADB 服务" else "断开 Shizuku 连接"
+    var showStopAsk by remember(stopSource) { mutableStateOf(false) }
     val setupCmds = remember { BrandSetup.commands() }
     // Observe the current connection, never infer a grant from installed KSU or saved markers.
     val rootServer by priv.kit.core.Privilege.serverState.collectAsStateWithLifecycle()
@@ -162,6 +190,12 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
 
     fun runCommand(title: String, command: String, timeoutMs: Long = 20_000L) {
         if (busy) return
+        if (BrandSetup.isGuideCommand(command) &&
+            (!BrandSetup.isColorOs() || android.os.Process.myUid() / 100_000 != 0)) {
+            lastResult = "此命令仅适用于 ColorOS 主用户，未执行"
+            PrivilegeService.log(lastResult!!)
+            return
+        }
         busy = true
         lastResult = null
         val channel = when (PrivilegeService.source) {
@@ -177,7 +211,10 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
             return
         }
         Thread {
-            val r = Privilege.exec(context, channel, command, timeoutMs)
+            val r = BrandSetup.verifyGuideResult(command, Privilege.exec(context, channel, command, timeoutMs)) {
+                context.packageManager.getComponentEnabledSetting(
+                    checkNotNull(android.content.ComponentName.unflattenFromString(BrandSetup.A11Y_GUIDE_COMPONENT)))
+            }
             main.post {
                 busy = false
                 lastResult = formatSetupCommandResult(title, r)
@@ -242,12 +279,12 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
                         )
                     }
                     val rootReadyWithoutStart = tab == 1 && rootStartBlocked && !PrivilegeService.running
-                    val controlEnabled = !busy && !PrivilegeService.adbStarting && !rootReadyWithoutStart &&
-                        (PrivilegeService.running || tab != 3)
+                    val canStart = !PrivilegeService.running && !rootReadyWithoutStart && tab != 3
+                    val controlEnabled = !busy && !PrivilegeService.adbStarting && (canStop || canStart)
                     Surface(
                         onClick = {
-                            if (PrivilegeService.running) showStopAsk = true
-                            else startSelectedChannel()
+                            if (canStop && stopSource == PrivilegeService.stoppableSource) showStopAsk = true
+                            else if (canStart && !PrivilegeService.running) startSelectedChannel()
                         },
                         enabled = controlEnabled,
                         modifier = Modifier.size(52.dp),
@@ -258,13 +295,14 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 when {
-                                    PrivilegeService.running -> Icons.Filled.Stop
-                                    rootReadyWithoutStart -> Icons.Filled.Check
+                                    canStop -> Icons.Filled.Stop
+                                    PrivilegeService.running || rootReadyWithoutStart -> Icons.Filled.Check
                                     else -> Icons.Filled.PlayArrow
                                 },
                                 contentDescription = when {
-                                    PrivilegeService.running -> "停止特权服务"
-                                    rootReadyWithoutStart -> "Root 已授权，无需重复启动"
+                                    canStop -> stopLabel
+                                    rootReadyWithoutStart || (PrivilegeService.running && showRootAuthorization) -> "Root 已授权，无需重复启动"
+                                    PrivilegeService.running -> "特权服务已启动"
                                     tab == 3 -> "请在无线ADB、Root或Shizuku页签启动"
                                     else -> "启动特权服务"
                                 },
@@ -390,34 +428,9 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
             )
             Spacer(Modifier.height(8.dp))
             setupCmds.forEach { cmd ->
-                Spacer(Modifier.height(8.dp))
-                LSCard(padding = 12.dp) {
-                    Text(
-                        cmd.title,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = c.textPrimary
-                    )
-                    cmd.note?.let {
-                        Spacer(Modifier.height(3.dp))
-                        Text(it, fontSize = 11.sp, lineHeight = 16.sp, color = c.textSecondary)
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    CommandLine(cmd.displayCommand, onCopy = { clipboard.setText(AnnotatedString(cmd.displayCommand)) })
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        GreenPill(
-                            if (busy) "执行中" else "执行",
-                            onClick = { runCommand(cmd.title, cmd.command) },
-                            small = true
-                        )
-                        GreenPill(
-                            "复制",
-                            onClick = { clipboard.setText(AnnotatedString(cmd.displayCommand)) },
-                            small = true
-                        )
-                    }
-                }
+                Spacer(Modifier.height(LsSpace.groupAfter))
+                SetupCommandCard(cmd, busy, onRun = { title, command -> runCommand(title, command) },
+                    onCopy = { clipboard.setText(AnnotatedString(it)) })
             }
 
             // ---- 自定义命令（设计文档：允许用户自行添加）----
@@ -429,13 +442,14 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
         }
     }
 
-    if (showStopAsk) {
+    if (showStopAsk && stopSource != null) {
         LsAlertDialog(
             onDismissRequest = { showStopAsk = false },
-            title = { Text("停止服务？", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold) },
+            title = { Text("$stopLabel？", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "当前授权连接将被关闭，已开启的权限不会撤销。",
+                    if (stopSource == "Shizuku") "羊跳跳将停止使用 Shizuku，其他应用仍可使用。"
+                    else "将断开无线 ADB 连接，已授予的权限会保留。",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = c.textSecondary
@@ -444,8 +458,8 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
             confirmButton = {
                 TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = {
                     showStopAsk = false
-                    PrivilegeService.stop()
-                }) { Text("停止", color = c.accent) }
+                    PrivilegeService.stop(stopSource)
+                }) { Text(if (stopSource == "Shizuku") "断开" else "停止", color = c.accent) }
             },
             dismissButton = {
                 TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = { showStopAsk = false }) { Text("取消", color = c.choicePillText) }
@@ -461,7 +475,7 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
                 Text(
                     "通过无线 ADB、Root 或 Shizuku 启动特权服务后，可以在本页一键执行 WSS 授权等ADB 指令，" +
                         "并为自动化模式、局部关闭和特权输入提供对应能力。手动页用于复制命令到电脑执行。\n\n" +
-                        "无线 ADB 只连接本机，不需要另装 Shizuku；首次配对后可直接启动。" +
+                        "无线 ADB 只连接本机，不需要另装 Shizuku。已配对且具备 WSS 时，可临时开启无线调试启动本地服务，启动后关回；原本开启则保持。" +
                         "断开连接后不会撤销已授予的 WSS 权限和其他权限。\n\n" +
                         "检测到可复用的 Root 通道后会自动准备权限，无需重复点击启动。特权输入按实际通道是否就绪判断，" +
                         "不以本页的启动按钮为前提。开机自愈脚本缺失或需要更新时先备份再安装，已有有效脚本不重复执行。",
@@ -517,6 +531,7 @@ private fun AdbTab(manualPairing: Boolean = false) {
     var pairHint by remember { mutableStateOf<String?>(null) }
     val pairPrefs = remember { context.getSharedPreferences("adb_pairing", Context.MODE_PRIVATE) }
     var adbPaired by remember { mutableStateOf(pairPrefs.getBoolean("paired", false)) }
+    var restoreWireless by remember { mutableStateOf(WirelessDebuggingSettings.restoreWhenOff(context)) }
     val main = remember { Handler(Looper.getMainLooper()) }
     var showPairHelp by remember { mutableStateOf(false) }
     var showManualPair by rememberSaveable { mutableStateOf(manualPairing) }
@@ -535,7 +550,7 @@ private fun AdbTab(manualPairing: Boolean = false) {
         if (adbPermissions(context, pendingPairing).isEmpty()) action()
         else pairHint = "ADB 所需权限未允许；请在系统应用权限中允许后重试。"
     }
-    // 通道始终可用，但发现和授权只能由配对/启动按钮触发。
+    // 权限对话框只由用户主动配对或启动触发。
     fun withAdbPermissions(pairing: Boolean = false, action: () -> Unit) {
         if (pendingAction != null) return
         val missing = adbPermissions(context, pairing)
@@ -565,7 +580,7 @@ private fun AdbTab(manualPairing: Boolean = false) {
                     // 系统负责真正的网络信任弹窗，不用应用弹窗遮住它，也不轮询开关。
                     networkNextStep = true
                     pairHint = "已请求系统开启无线调试，请在系统弹窗中确认当前网络。取消后可再次点击配对。"
-                    AdbPairService.start(context)
+                    AdbPairService.start(context, restoreWireless = true)
                 }
                 WirelessDebuggingSettings.NetworkRequest.OPEN_SETTINGS -> showNetworkTrust = true
             }
@@ -687,6 +702,20 @@ private fun AdbTab(manualPairing: Boolean = false) {
         pairHint?.let {
             Spacer(Modifier.height(LsSpace.groupAfter))
             Text(it, fontSize = 11.sp, lineHeight = 17.sp, color = c.textSecondary)
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            Spacer(Modifier.height(LsSpace.groupAfter))
+            LSHorizontalDivider()
+            SettingRow(
+                title = "断线后临时开启无线调试",
+                subtitle = "解锁且连接 Wi-Fi 时尝试恢复自动化，之后关回。需 WSS，网络由系统确认。",
+                trailing = {
+                    LSSwitch(checked = restoreWireless, onCheckedChange = {
+                        WirelessDebuggingSettings.setRestoreWhenOff(context, it)
+                        restoreWireless = it
+                    })
+                }
+            )
         }
     }
 
