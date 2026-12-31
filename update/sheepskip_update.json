@@ -1,12 +1,12 @@
 {
   "_comment": "羊跳跳版本描述。每次发版更新 versionCode/versionName/url/size/sha256/github_url/notes；sub_url 控制订阅源地址。",
-  "versionCode": 2026122705,
-  "versionName": "2.6.204",
-  "url": "https://www.daoqing.fun:2053/upload/sheepskip-2.6.204.apk",
-  "size": 6128046,
+  "versionCode": 2027010103,
+  "versionName": "2.6.219",
+  "url": "https://www.daoqing.fun:2053/upload/sheepskip-2.6.219.apk",
+  "size": 6181294,
   "changelog": "https://www.daoqing.fun:2053/upload/sheepskip-changelog.txt",
   "sub_url": "https://gkd-subscription-667.pages.dev/gkd.json5",
-  "github_url": "https://github.com/Daoqingjun/SheepSkip/releases/download/v2.6.204/SheepSkip-2.6.204.apk",
-  "sha256": "9f7da83116bc0a6d8c9ccf4ba2da75f45275eacbaf79194df5d6089719391a08",
-  "notes": "一、功能优化\n1、重构节点读取、缓存机制，大幅优化无效查询、超时取消造成的堵塞，提升规则执行性能、降低功耗。\n2、新增数个App的规则，精细化调节部分规则的执行，进一步防止误触。\n3、进一步优化快照学习的规则创建逻辑，兼容安卓11以下快照学习功能。\n4、导入新增支持txt格式，导入更便捷。\n5、检查更新新增下载进度，内置多个更新源，适配不同网络。\n二、问题修复\n1、修复特权通道异常掉线后没有恢复触摸手势的bug\n2、取消音量键快捷绑定，消除部分机型音量键异常的bug"
+  "github_url": "https://github.com/Daoqingjun/SheepSkip/releases/download/v2.6.219/SheepSkip-2.6.219.apk",
+  "sha256": "1805fb35d477b945b5b0d6e2b5bcb1c25ce1cb61c599c4f5b76159fdc99fd8e3",
+  "notes": "一、功能优化\n1、优化红果、公众号文章点击广告的规则执行链路，减少无效查询和额外开销，提升速度，降低功耗。\n2、优化开屏广告全局以及内置规则的执行层级，一个控件存在多条相同规则时，只执行1次，避免抢点。\n3、检查更新新增网盘地址，更新下载更顺畅。\n4、优化无线adb、shizuku、root断开后的逻辑，自动恢复原有状态，避免重复操作。\n5、清理辅助源中失效的规则，避免影响正常规则的执行。\n二、问题修复\n1、修复特权服务下被断开导致服务异常关闭的问题。\n2、修复规则类别启用条数显示错误的问题。\n3、修复极端场景下，进程恢复后又异常崩溃的问题。\n4、修复红果2个场景会自动上滑的问题。\n5、修复规则页有概率异常闪退的问题。\n6、修复常驻状态栏通知划走后运行异常的问题。"
 }
