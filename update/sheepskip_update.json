@@ -1,12 +1,12 @@
 {
   "_comment": "羊跳跳版本描述。每次发版更新 versionCode/versionName/url/size/sha256/github_url/notes；sub_url 控制订阅源地址。",
-  "versionCode": 2026122705,
-  "versionName": "2.6.204",
-  "url": "https://www.daoqing.fun:2053/upload/sheepskip-2.6.204.apk",
-  "size": 6128046,
+  "versionCode": 2027010202,
+  "versionName": "2.6.226",
+  "url": "https://www.daoqing.fun:2053/upload/sheepskip-2.6.226.apk",
+  "size": 6209966,
   "changelog": "https://www.daoqing.fun:2053/upload/sheepskip-changelog.txt",
   "sub_url": "https://gkd-subscription-667.pages.dev/gkd.json5",
-  "github_url": "https://github.com/Daoqingjun/SheepSkip/releases/download/v2.6.204/SheepSkip-2.6.204.apk",
-  "sha256": "9f7da83116bc0a6d8c9ccf4ba2da75f45275eacbaf79194df5d6089719391a08",
-  "notes": "一、功能优化\n1、重构节点读取、缓存机制，大幅优化无效查询、超时取消造成的堵塞，提升规则执行性能、降低功耗。\n2、新增数个App的规则，精细化调节部分规则的执行，进一步防止误触。\n3、进一步优化快照学习的规则创建逻辑，兼容安卓11以下快照学习功能。\n4、导入新增支持txt格式，导入更便捷。\n5、检查更新新增下载进度，内置多个更新源，适配不同网络。\n二、问题修复\n1、修复特权通道异常掉线后没有恢复触摸手势的bug\n2、取消音量键快捷绑定，消除部分机型音量键异常的bug"
+  "github_url": "https://github.com/Daoqingjun/SheepSkip/releases/download/v2.6.226/SheepSkip-2.6.226.apk",
+  "sha256": "2bf3c1de1d262f49434f6aa8fed9acca8faf9537dacdcb721cc4ab1cdb9bed38",
+  "notes": "一、功能优化\n1、安卓13以上使用新接口，兼容智能分辨率的机型，不再坐标错位。\n2、优化关闭adb调试后，特权服务不再自动断开，由本地服务自动接管。\n3、无障碍悬浮窗无法使用时，新增自动申请普通悬浮窗权限。\n二、问题修复\n1、修复断开无线adb后，特权服务异常断开问题。\n2、修复部分机型连接shizuku异常失败的问题。\n3、修复小米机型授权wss失败的问题。"
 }
