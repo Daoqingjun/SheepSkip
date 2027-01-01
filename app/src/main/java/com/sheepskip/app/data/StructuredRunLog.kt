@@ -60,7 +60,7 @@ internal class StructuredRunLog(
             "errorCode", "exceptionClass", "versionName", "foregroundPkg", "entryGate",
         )
         private val numberFields = setOf(
-            "eventType", "windowId", "freshWindowId", "displayId", "taskId", "engineRunId", "eventId", "pid", "uid", "ruleIndex",
+            "eventType", "windowId", "freshWindowId", "displayId", "rotation", "taskId", "engineRunId", "eventId", "pid", "uid", "ruleIndex",
             "groupId", "groupKey", "ruleKey", "ruleVersion", "versionCode", "revision",
             "count", "total", "size", "index", "depth", "nodeCount", "candidateCount",
             "matchedCount", "ruleCount", "attempt", "retry", "durationMs", "costMs",

@@ -114,7 +114,11 @@ class LearningTileActivity : androidx.activity.ComponentActivity() {
                             DiagnosticTileAction.STOP -> LogArchives.stop()
                             DiagnosticTileAction.HIDE -> LogControlOverlay.dismissStandby()
                             DiagnosticTileAction.SHOW -> {
-                                val error = LogControlOverlay.show(colors, standby = !LogArchives.status.value.active)
+                                val error = LogControlOverlay.show(colors, applicationContext, standby = !LogArchives.status.value.active)
+                                if (error == ManualOverlay.REQUIRED) {
+                                    ManualOverlay.request(this@LearningTileActivity, ManualOverlay.Action.STANDBY)
+                                    return@launch
+                                }
                                 check(error == null) { error.orEmpty() }
                             }
                         }

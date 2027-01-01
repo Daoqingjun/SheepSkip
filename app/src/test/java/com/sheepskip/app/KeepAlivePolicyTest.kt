@@ -292,6 +292,44 @@ class KeepAlivePolicyTest {
         assertTrue(explicit.indexOf("A11yRestore.ensureExempt(context)") > explicit.indexOf("SkipService.canWriteSecure(context)"))
     }
 
+    @Test fun authorizedSetupGrantsOnceAndChecksColorOsSettingsIndependently() {
+        var wss = false
+        val calls = mutableListOf<String>()
+        fun prepare(colorOs: Boolean) = BrandSetup.preparePermissions({ true }, { wss },
+            { calls += "grant"; wss = true }, colorOs, { calls += "entry"; false }, { calls += "exempt"; true })
+        assertEquals("wss=true,entry=false,exempt=true", prepare(true))
+        assertEquals(listOf("grant", "entry", "exempt"), calls)
+        calls.clear()
+        prepare(true)
+        assertEquals(listOf("entry", "exempt"), calls)
+        calls.clear()
+        wss = false
+        assertEquals("wss=true", prepare(false))
+        assertEquals(listOf("grant"), calls)
+    }
+
+    @Test fun failedReadbackAndChangedOwnerCannotApplyColorOsSettings() {
+        fun unexpected(): Nothing = error("unexpected setup")
+        assertEquals("wss=false", BrandSetup.preparePermissions({ true }, { false }, {}, true,
+            { unexpected() }, { unexpected() }))
+        var live = false
+        assertEquals("cancelled", BrandSetup.preparePermissions({ live }, { false }, { unexpected() }, true,
+            { unexpected() }, { unexpected() }))
+        live = true
+        assertEquals("cancelled", BrandSetup.preparePermissions({ live }, { false }, { live = false }, true,
+            { unexpected() }, { unexpected() }))
+        live = true
+        assertEquals("cancelled", BrandSetup.preparePermissions({ live }, { true }, { unexpected() }, true,
+            { live = false; true }, { unexpected() }))
+    }
+
+    @Test fun grantCallbacksTakePriorityOverResumeAndUnrelatedEvents() {
+        assertTrue(BrandSetup.setupPriority("shizuku_permission_granted") > BrandSetup.setupPriority("activity_resume"))
+        assertTrue(BrandSetup.setupPriority("channel_connected") > BrandSetup.setupPriority("app_start"))
+        assertEquals(0, BrandSetup.setupPriority("window_event"))
+        assertEquals(0, BrandSetup.setupPriority("wifi_available"))
+    }
+
     @Test fun adbAndShizukuStartsShareAutomaticGrantInsteadOfDuplicatingCommands() {
         val source = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
         val shizuku = source.substringAfter("fun startShizuku(context: Context,").substringBefore("private val adbMain")
@@ -408,13 +446,50 @@ class KeepAlivePolicyTest {
         assertFalse(adb.contains("发现的无线调试服务"))
         assertFalse(adb.contains("KeyValueRow(\"执行命令\""))
         assertTrue(adb.contains("GreenPill(\"使用说明\""))
-        assertTrue(adb.contains("PrimaryButton(\"1、配对\""))
+        assertTrue(adb.contains("else -> \"1、配对\""))
         assertTrue(adb.contains("\"2、启动\""))
         assertTrue(adb.contains("Text(\"前往开发者选项\""))
         assertFalse(adb.contains("查看配对教程"))
         val start = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
             .substringAfter("fun startAdb(").substringBefore("fun refreshAdbState(")
         assertFalse(start.contains("adbChannelEnabled"))
+    }
+
+    @Test fun shizukuIdentityUsesTheSdkHandshakeRatherThanRawUidTransaction() {
+        val source = File("src/main/java/com/sheepskip/app/priv/Privilege.kt").readText()
+            .substringAfter("fun shizukuUid(): Int").substringBefore("private fun rootReady(")
+        assertTrue("Use the public SDK getter and its attachApplication identity", source.contains("Shizuku.getUid()"))
+        assertFalse("Fork raw UID transactions may be mis-dispatched", source.contains("IShizukuService.Stub.asInterface"))
+        assertTrue(source.contains("Shizuku.getBinder() === binder"))
+        assertTrue(source.contains("binder.isBinderAlive"))
+        assertFalse(source.contains("exec("))
+        assertFalse(source.contains("2000"))
+    }
+
+    @Test fun unknownShizukuIdentityFailsBeforeCommandProbeWithoutSilentRejection() {
+        val source = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+            .substringAfter("private fun startShizukuWithTicket(").substringBefore("internal fun localShizukuServer(")
+        val invalid = source.indexOf("if (uid < 0)")
+        val probe = source.indexOf("val r = Privilege.exec(")
+        assertTrue("Unknown identity must not become an accepted shell identity", invalid in 0 until probe)
+        val block = source.substring(invalid, source.indexOf("val who =", invalid))
+        assertTrue(block.contains("log("))
+        assertTrue(block.contains("onDone(false)"))
+        assertTrue(block.contains("return"))
+    }
+
+    @Test fun shizukuCompatibilityPreservesPermissionBinderAndCommandIdentityChecks() {
+        val source = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+            .substringAfter("private fun startShizukuWithTicket(").substringBefore("internal fun localShizukuServer(")
+        assertTrue(source.contains("Privilege.shizukuReady()"))
+        assertTrue(source.contains("rikka.shizuku.Shizuku.getBinder() === external"))
+        assertTrue(source.contains("Privilege.shizukuUid() == uid"))
+        assertTrue(source.contains("containsMatchIn(r.output)"))
+        assertTrue(source.contains("!r.ok || external == null || !authorized()"))
+        val rejection = source.substringAfter("containsMatchIn(r.output)) {").substringBefore("val local =")
+        assertTrue("Rejected startup must state its reason", rejection.contains("log("))
+        assertTrue(rejection.contains("onDone(false)"))
+        assertTrue(source.indexOf("containsMatchIn(r.output)") < source.indexOf("running = true"))
     }
 
     @Test fun shizukuHandoffRequiresTheSameLiveOwnerAndIdentityAfterExternalDeath() {
@@ -473,7 +548,7 @@ class KeepAlivePolicyTest {
         assertTrue(start.contains("2 -> startShizuku()"))
         assertFalse(start.contains("3 ->"))
         val adb = source.substringAfter("private fun AdbTab(").substringBefore("private fun ManualTab(")
-        val status = adb.substringBefore("PrimaryButton(\"1、配对\"").substringAfterLast("Text(\"无线调试\"")
+        val status = adb.substringBefore("else -> \"1、配对\"").substringAfterLast("Text(\"无线调试\"")
         assertTrue(status.contains("color = c.actionPillBg"))
         assertTrue(status.contains("color = c.accentText"))
         assertTrue(status.contains("if (adbPaired) \"已配对\" else \"未配对\""))
@@ -482,15 +557,17 @@ class KeepAlivePolicyTest {
     @Test fun rootAuthorizationBlocksDuplicateStartAndAdbPairingButtonsStayOrdered() {
         val page = File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText()
         assertTrue(page.contains("rootServer?.let { it.uid == 0 && it.lifecycleBinder.isBinderAlive }"))
-        assertTrue(page.contains("if (showRootAuthorization) \"已授权\""))
+        assertTrue(page.contains("Root 服务已连接"))
+        assertTrue(page.contains("授权状态以 Root 管理器为准"))
+        assertFalse(page.contains("Root 已授权"))
         val root = page.substringAfter("private fun RootTab(").substringBefore("private fun AdbTab(")
-        assertTrue(root.contains("authorized && !stopped -> \"已授权\""))
+        assertTrue(root.contains("authorized && !stopped -> \"已连接\""))
         assertTrue(root.contains("stopped -> \"恢复服务\""))
         assertTrue(root.contains("enabled = !busy && (!authorized || stopped)"))
         val start = page.substringAfter("fun startRoot()").substringBefore("fun startShizuku()")
         assertTrue(start.contains("|| rootStartBlocked) return"))
         val adb = page.substringAfter("private fun AdbTab(").substringBefore("if (showNetworkTrust)")
-        val pair = adb.indexOf("PrimaryButton(\"1、配对\"")
+        val pair = adb.indexOf("else -> \"1、配对\"")
         val connect = adb.indexOf("\"2、启动中…\"")
         assertTrue(pair >= 0 && connect > pair)
         val actions = adb.substringAfter("Spacer(Modifier.height(LsSpace.card))").substringBefore("if (networkNextStep)")

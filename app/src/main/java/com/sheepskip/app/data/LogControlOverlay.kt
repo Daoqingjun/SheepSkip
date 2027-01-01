@@ -16,7 +16,8 @@ import kotlinx.coroutines.*
 
 /** Created with an explicit diagnostic session; tap stops/saves, drag only repositions. */
 internal object LogControlOverlay {
-    private var service: AccessibilityService? = null
+    private var service: Context? = null
+    private var manager: WindowManager? = null
     private var view: View? = null
     private var scope: CoroutineScope? = null
     private var receiver: BroadcastReceiver? = null
@@ -29,15 +30,14 @@ internal object LogControlOverlay {
         com.sheepskip.app.priv.AutomationRuntime.refreshManualDelivery()
     }
 
-    fun show(colors: LsColors, standby: Boolean = false): String? {
+    fun show(colors: LsColors, context: Context, standby: Boolean = false): String? {
         check(Looper.myLooper() == Looper.getMainLooper())
         hide()
         if (!standby && !LogArchives.status.value.active) return "诊断会话已结束"
         val owner = SkipService.instance ?: PureCompanionController.overlayService
-            ?: return "需要已绑定的主无障碍或伴生服务；不会为悬浮控制自动开启服务"
+            ?: context.applicationContext
         if (owner.getSystemService(android.os.PowerManager::class.java)?.isInteractive != true)
             return "屏幕已关闭，诊断已停止"
-        val wm = owner.getSystemService(WindowManager::class.java)
         fun dp(value: Int) = (value * owner.resources.displayMetrics.density).toInt()
         val control = TextView(owner).apply {
             text = if (standby) "▶ 诊断" else "■"
@@ -48,7 +48,7 @@ internal object LogControlOverlay {
             recordingSurface(colors)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             setOnClickListener {
-                if (standby) { hide(); LogArchives.start(colors) } else LogArchives.stop()
+                if (standby) { hide(); LogArchives.start(colors, owner.applicationContext) } else LogArchives.stop()
             }
         }
         val params = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -69,7 +69,7 @@ internal object LogControlOverlay {
                         val screen = owner.resources.displayMetrics
                         params.x = (x + dx).toInt().coerceIn(0, (screen.widthPixels - control.width).coerceAtLeast(0))
                         params.y = (y + dy).toInt().coerceIn(0, (screen.heightPixels - control.height).coerceAtLeast(0))
-                        runCatching { wm.updateViewLayout(control, params) }
+                        runCatching { manager?.updateViewLayout(control, params) }
                     }
                 }
                 MotionEvent.ACTION_UP -> if (moved) com.sheepskip.app.OverlayPosition.save(owner, "diagnostics", params)
@@ -82,7 +82,7 @@ internal object LogControlOverlay {
         SkipService.instance?.refreshLearningDelivery()
         com.sheepskip.app.priv.AutomationRuntime.refreshManualDelivery()
         try {
-            wm.addView(control, params)
+            manager = com.sheepskip.app.ManualOverlay.attach(owner, control, params)
             val off = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     if (intent?.action == Intent.ACTION_SCREEN_OFF) { LogArchives.stop(); hide() }
@@ -98,6 +98,9 @@ internal object LogControlOverlay {
                     control.isEnabled = status.active && !status.busy
                 } }
             }
+        } catch (_: com.sheepskip.app.ManualOverlay.PermissionNeeded) {
+            hide()
+            return com.sheepskip.app.ManualOverlay.REQUIRED
         } catch (error: Exception) { hide(); return "无法显示悬浮控制：${error.javaClass.simpleName}" }
         return null
     }
@@ -112,7 +115,8 @@ internal object LogControlOverlay {
         val owner = service
         if (owner != null) {
             receiver?.let { runCatching { owner.unregisterReceiver(it) } }
-            view?.let { runCatching { owner.getSystemService(WindowManager::class.java).removeViewImmediate(it) } }
+            view?.let { runCatching { manager?.removeViewImmediate(it) } }
+            manager = null
         }
         receiver = null; view = null; service = null
     }

@@ -32,6 +32,10 @@ internal class DirectMarkOverlay(private val service: SkipService) {
     val state = MutableStateFlow(DirectMarkState())
     private val handler = Handler(Looper.getMainLooper())
     private val wm = service.getSystemService(WindowManager::class.java)
+    private val managers = mutableMapOf<View, WindowManager>()
+    private fun attach(view: View, params: WindowManager.LayoutParams) {
+        managers[view] = com.sheepskip.app.ManualOverlay.attach(service, view, params)
+    }
     private var bar: View? = null
     private var marker: View? = null
     @Volatile private var epoch = 0L
@@ -70,7 +74,15 @@ internal class DirectMarkOverlay(private val service: SkipService) {
         state.value = DirectMarkState(appId, goal, scene, true,
             if (learning != null) "在当前页面或目标应用中点快照" else "打开目标应用，到需要录制的页面点悬浮球")
         try { showBar(); if (learning == null) handler.postDelayed(timeout, 120000) }
-        catch (e: Exception) { stop("无法显示标记浮条，请检查无障碍连接") }
+        catch (e: com.sheepskip.app.ManualOverlay.PermissionNeeded) {
+            stop(com.sheepskip.app.ManualOverlay.REQUIRED)
+            if (learning != null) com.sheepskip.app.ManualOverlay.request(service, com.sheepskip.app.ManualOverlay.Action.SNAPSHOT) {
+                putExtra("image", learning.includeImage)
+            } else com.sheepskip.app.ManualOverlay.request(service, com.sheepskip.app.ManualOverlay.Action.MARK) {
+                putExtra("appId", appId); putExtra("goal", goal); putExtra("scene", scene.name)
+            }
+        }
+        catch (e: Exception) { stop("无法显示标记浮条，请检查无障碍连接和悬浮窗权限") }
         service.refreshLearningDelivery()
     }
 
@@ -323,7 +335,7 @@ internal class DirectMarkOverlay(private val service: SkipService) {
             button("重拍本步", ::capture)
             button("返回录制") { stop() }
             bar = layout
-            wm.addView(layout, WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            attach(layout, WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT).apply { gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL; y = dp(56) })
             return
@@ -368,7 +380,8 @@ internal class DirectMarkOverlay(private val service: SkipService) {
                         if (moved && bar === layout) {
                             params.x = (startX + event.rawX - downX).toInt().coerceIn(0, maxOf(0, service.resources.displayMetrics.widthPixels - side))
                             params.y = (startY + event.rawY - downY).toInt().coerceIn(0, maxOf(0, service.resources.displayMetrics.heightPixels - dp(112)))
-                            ballX = params.x; ballY = params.y; wm.updateViewLayout(layout, params)
+                            ballX = params.x; ballY = params.y
+                            runCatching { managers[layout]?.updateViewLayout(layout, params) }.onFailure { stop("悬浮窗已不可用") }
                         }
                     }
                     MotionEvent.ACTION_UP -> {
@@ -380,7 +393,7 @@ internal class DirectMarkOverlay(private val service: SkipService) {
                 }
                 true
             }
-            bar = layout; wm.addView(layout, params)
+            bar = layout; attach(layout, params)
         } else {
             if (learningMode) {
                 if (frozen?.bitmap != null) button(if (pointOnly) "控件" else "指点") { pointOnly = !pointOnly; reselect() }
@@ -400,7 +413,7 @@ internal class DirectMarkOverlay(private val service: SkipService) {
             val params = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT).apply { gravity = (if (barAtTop) Gravity.TOP else Gravity.BOTTOM) or Gravity.CENTER_HORIZONTAL; y = dp(56) }
-            bar = layout; wm.addView(layout, params)
+            bar = layout; attach(layout, params)
         }
     }
 
@@ -470,7 +483,7 @@ internal class DirectMarkOverlay(private val service: SkipService) {
         }
         view.contentDescription = "轻点要自动关闭的按钮，画面已冻结，标记不会点击目标"
         marker = view
-        wm.addView(view, WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+        attach(view, WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT).apply {
@@ -490,5 +503,5 @@ internal class DirectMarkOverlay(private val service: SkipService) {
     }
 
     private fun dp(value: Int) = (value * service.resources.displayMetrics.density).toInt()
-    private fun remove(view: View?) { if (view != null) runCatching { wm.removeViewImmediate(view) } }
+    private fun remove(view: View?) { if (view != null) runCatching { managers.remove(view)?.removeViewImmediate(view) } }
 }

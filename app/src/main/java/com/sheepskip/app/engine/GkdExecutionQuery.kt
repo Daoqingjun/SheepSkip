@@ -94,6 +94,46 @@ internal object ShortDramaPromptQuery {
     }
 }
 
+/** Retain observed content controls through auto-hide, within one confirmed foreground window. */
+internal class ShortDramaSwipeProtection {
+    private var protectedWindow: Int? = null
+
+    fun blocks(window: Int): Boolean {
+        if (protectedWindow != window) protectedWindow = null
+        return protectedWindow != null
+    }
+
+    fun remember(window: Int) { protectedWindow = window }
+
+    fun reset() { protectedWindow = null }
+
+    companion object {
+        private const val PACKAGE = "com.phoenix.read"
+        private const val GROUP = "功能类-[上滑]继续看短剧"
+        private const val HOME = "com.dragon.read.pages.main.MainFragmentActivity"
+
+        fun applies(model: Rule?, rule: ResolvedRule): Boolean = model?.pkg == PACKAGE &&
+            model.source == RuleSource.GKD && model.nativeSourceKey == null && model.nativeSubscriptionId == 667L &&
+            model.groupKey == 1 && model.groupName == GROUP && model.key == 2 &&
+            rule.subsItem.id == 667L && (rule as? li.gkd.app.rule.AppRule)?.appId == PACKAGE &&
+            rule.g.group.key == 1 && rule.g.group.name == GROUP && rule.key == 2 &&
+            rule.matchOptions.fastQuery && rule.parameters.swipeArg != null
+
+        fun landscapeHome(activity: String?, landscape: Boolean) = landscape && activity == HOME
+
+        val markers by lazy {
+            listOf(
+                // The bare hidden label also exists on ads. A structured episode description is stronger evidence.
+                "选集" to """([text="选集" || desc="选集"][visibleToUser=true]) || ([desc^="选集 · "])""",
+                "全集" to """[text*="全集" || desc*="全集"][visibleToUser=true]""",
+                "预" to """[text*="预告" || desc*="预告" || text*="预先" || desc*="预先"][visibleToUser=true]""",
+            ).map { (candidate, expression) ->
+                checkNotNull(SelectorCache.compile(expression)).withAndroidTextCandidate(candidate)
+            }
+        }
+    }
+}
+
 /** One committed entry can yield once, within the existing follow-up window. No node is retained. */
 internal class ArticleMenuHandoff(private val page: Any, private val window: Int, private val committedAt: Long,
     private val followUpMillis: Long) {

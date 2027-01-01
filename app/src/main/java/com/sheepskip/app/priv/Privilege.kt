@@ -53,6 +53,59 @@ object Privilege {
         val error: String? = null
     )
 
+    /** 手动与授权成功回调共用当前用户回读。自动任务必须沿用原会话。 */
+    internal fun grantWss(context: Context, channel: Channel, timeoutMs: Long,
+        autoTicket: Long? = null, expectedOwner: android.os.IBinder? = null): Result {
+        val before = SkipService.canWriteSecure(context)
+        val user = android.os.Process.myUid() / 100_000
+        val ticket = autoTicket ?: PrivilegeService.setupTicket(context)
+        val local = when (channel) {
+            Channel.ADB -> PrivilegeService.localAdbServer()
+            Channel.SHIZUKU -> PrivilegeService.localShizukuServer()
+            Channel.ROOT -> liveRootServer()
+            Channel.NONE -> null
+        }
+        val external = if (channel == Channel.SHIZUKU && local == null) Shizuku.getBinder() else null
+        val uid = local?.uid ?: if (external != null) shizukuUid() else -1
+        val route = when {
+            local != null -> "local"
+            external != null -> "external"
+            else -> "unavailable"
+        }
+        fun current(): Boolean {
+            if (ticket == null || !PrivilegeService.isCurrent(ticket)) return false
+            if (autoTicket != null && (expectedOwner == null || expectedOwner !== (local?.lifecycleBinder ?: external))) return false
+            if (local != null) return local.lifecycleBinder.isBinderAlive &&
+                BinderPrivilege.serverState.value?.lifecycleBinder === local.lifecycleBinder && when (channel) {
+                    Channel.ADB -> PrivilegeService.localAdbServer()?.lifecycleBinder === local.lifecycleBinder
+                    Channel.SHIZUKU -> PrivilegeService.localShizukuServer()?.lifecycleBinder === local.lifecycleBinder
+                    Channel.ROOT -> PrivilegeService.source == "Root" && uid == 0
+                    Channel.NONE -> false
+                }
+            return external != null && external.isBinderAlive && Shizuku.getBinder() === external &&
+                (autoTicket != null || PrivilegeService.source == "Shizuku") && shizukuReady() && shizukuUid() == uid
+        }
+        val permission = "android.permission.GRANT_RUNTIME_PERMISSIONS"
+        val canGrant = runCatching {
+            if (!current()) null else if (local != null) BinderPrivilege.checkServerPermission(permission) == PackageManager.PERMISSION_GRANTED
+            else Shizuku.checkRemotePermission(permission) == PackageManager.PERMISSION_GRANTED
+        }.getOrNull()
+        val command = "pm grant --user $user com.sheepskip.app android.permission.WRITE_SECURE_SETTINGS"
+        val raw = when {
+            before -> Result(true, 0, "", channel)
+            uid !in listOf(0, 2000) || !current() -> Result(false, -1, "", channel, "特权连接或身份已变化，请重新确认通道")
+            channel == Channel.ROOT -> execRootServer(command, timeoutMs, local?.lifecycleBinder, ::current)
+            local != null -> execLocalServer(local, command, timeoutMs, channel, ::current)
+            else -> execShizuku(command, timeoutMs, external, ::current)
+        }
+        val after = SkipService.canWriteSecure(context)
+        val summary = "channel=$channel route=$route uid=$uid user=$user grantRuntime=$canGrant " +
+            "before=$before after=$after exit=${if (before) "skipped" else raw.exitCode}"
+        com.sheepskip.app.KeepAliveDiagnostics.record(context, if (autoTicket == null) "wss_manual" else "wss_auto", channel.name, summary)
+        RunLog.w("WSS $summary" + if (raw.ok) "" else " ${raw.error.orEmpty()} ${raw.output}")
+        return BrandSetup.verifiedWssResult(raw, before, after)
+    }
+
     /** 已显式启动的 ADB 优先，否则保留原 Shizuku / root 顺序。 */
     fun detect(context: Context): Channel {
         if (PrivilegeService.adbAvailable()) return Channel.ADB
@@ -90,6 +143,18 @@ object Privilege {
     private var pendingGrant: Triple<Context, String, Long>? = null
     private var lastGrantChannel = Channel.NONE
     private var lastRootOwner: android.os.IBinder? = null
+    private var lastGrantOwner: android.os.IBinder? = null
+    private var lastGrantTicket: Long? = null
+
+    private fun authorizedOwner(channel: Channel): android.os.IBinder? = when (channel) {
+        Channel.ADB -> PrivilegeService.localAdbServer()?.lifecycleBinder
+        Channel.SHIZUKU -> runCatching {
+            val binder = Shizuku.getBinder() ?: return null
+            binder.takeIf { it.isBinderAlive && shizukuReady() && shizukuUid() in setOf(0, 2000) &&
+                Shizuku.getBinder() === it }
+        }.getOrNull()
+        else -> null
+    }
     // Process-local success only: a new Binder, explicit restart or APK process must verify again.
     private var bootScriptsReady: Pair<android.os.IBinder, Long>? = null
 
@@ -134,7 +199,14 @@ object Privilege {
         val ticket = expectedTicket ?: PrivilegeService.setupTicket(app) ?: return
         if (!PrivilegeService.isCurrent(ticket)) return
         synchronized(this) {
-            if (grantInFlight) { pendingGrant = Triple(app, reason, ticket); return }
+            if (grantInFlight) {
+                val pending = pendingGrant
+                if (pending == null || pending.third != ticket ||
+                    BrandSetup.setupPriority(reason) >= BrandSetup.setupPriority(pending.second)) {
+                    pendingGrant = Triple(app, reason, ticket)
+                }
+                return
+            }
             grantInFlight = true
         }
         Thread {
@@ -154,8 +226,12 @@ object Privilege {
                 val explicitEvent = reason in setOf("channel_connected", "activity_resume",
                     "shizuku_permission_granted", "root_server_connected")
                 val freshRoot = root != null && root.lifecycleBinder !== lastRootOwner
+                val grantChannel = if (reason == "shizuku_permission_granted") Channel.SHIZUKU else channel
+                val owner = if (root == null && BrandSetup.setupPriority(reason) > 0) authorizedOwner(grantChannel) else null
+                val freshGrant = owner != null && (owner !== lastGrantOwner || ticket != lastGrantTicket ||
+                    reason == "shizuku_permission_granted")
                 val retryAllowed = com.sheepskip.app.KeepAlivePolicy.allowGrantRetry(now, lastAutoGrantAt,
-                    channel == lastGrantChannel && !freshRoot, explicitEvent)
+                    channel == lastGrantChannel && !freshRoot && !freshGrant, explicitEvent)
                 if (channel == Channel.NONE && !SkipService.canWriteSecure(app)) return@Thread
                 if (!retryAllowed) return@Thread
                 lastAutoGrantAt = now
@@ -165,10 +241,15 @@ object Privilege {
                         if (freshRoot) "root_server_connected" else reason,
                         SkipService.canWriteSecure(app), false) && root != null) {
                     prepareAuthorizedRoot(app, reason, root, ticket, ::current)
+                } else if (owner != null && current()) {
+                    lastGrantOwner = owner
+                    lastGrantTicket = ticket
+                    prepareAuthorizedChannel(app, reason, grantChannel, ticket, owner)
                 }
                 if (!current()) return@Thread
                 // Input preparation is not a mode change or accessibility enable.
                 if (root != null) PrivilegeService.publishRoot(ticket, root)
+                if (!current()) return@Thread
                 if (root != null || A11yRestore.shouldRun(app)) PrivilegedTouch.prepare(app, channel, ticket)
                 if (!SkipService.canWriteSecure(app)) {
                     if (AutomationRuntime.isSelected(app) && current()) AutomationRuntime.checkEvent(app, reason)
@@ -231,6 +312,8 @@ object Privilege {
                 "verified=$restricted,commandOk=${result.ok}")
         }
         if (!current()) return
+        val entry = if (wss) BrandSetup.prepareColorOs(context, current) else null
+        if (!current()) return
         val exempt = wss && A11yRestore.ensureExempt(context)
         if (!current()) return
         val prepared = bootScriptsReady
@@ -242,7 +325,22 @@ object Privilege {
             }
         }
         com.sheepskip.app.KeepAliveDiagnostics.record(context, "root_setup", reason,
-            "wss=$wss,restricted=$restricted,exempt=$exempt,bootScript=$scripts,inputReady=${PrivilegedTouch.available}")
+            "wss=$wss,restricted=$restricted,exempt=$exempt,bootScript=$scripts,inputReady=${PrivilegedTouch.available},entry=$entry")
+    }
+
+    private fun prepareAuthorizedChannel(context: Context, reason: String, channel: Channel, ticket: Long,
+        owner: android.os.IBinder) {
+        fun current() = PrivilegeService.isCurrent(ticket) && owner.isBinderAlive && authorizedOwner(channel) === owner
+        val result = BrandSetup.preparePermissions(::current, { SkipService.canWriteSecure(context) }, {
+            val grant = grantWss(context, channel, 8_000L, ticket, owner)
+            if (current()) {
+                A11yRestore.recordAutoGrant(context, grant.ok, grant.error ?: grant.output, channel.name)
+                PrivilegeService.log(if (grant.ok) "$channel 已确认 WSS 授权" else
+                    "$channel 自动授权 WSS 未通过，请在特权服务中检查授权结果")
+            }
+        }, BrandSetup.isColorOs(), { BrandSetup.prepareColorOs(context, ::current) },
+            { A11yRestore.ensureExempt(context) })
+        com.sheepskip.app.KeepAliveDiagnostics.record(context, "channel_setup", reason, "channel=$channel,$result")
     }
 
     /**
@@ -349,7 +447,11 @@ object Privilege {
     /** Shizuku 的身份：0 = root，2000 = shell（adb）。 */
     fun shizukuUid(): Int = try {
         val binder = Shizuku.getBinder()
-        if (binder == null) -1 else (IShizukuService.Stub.asInterface(binder)?.uid ?: -1)
+        if (binder == null || !binder.isBinderAlive) -1 else {
+            // The SDK keeps the identity delivered by attachApplication. Some forks misroute raw getUid.
+            val uid = Shizuku.getUid()
+            if (Shizuku.getBinder() === binder && binder.isBinderAlive) uid else -1
+        }
     } catch (_: Throwable) {
         -1
     }
@@ -379,13 +481,14 @@ object Privilege {
         Channel.NONE -> Result(false, -1, "", Channel.NONE, "没有可用的特权通道")
     }
 
-    private fun execLocalServer(server: PrivilegeServerInfo, command: String, timeoutMs: Long, channel: Channel): Result {
+    private fun execLocalServer(server: PrivilegeServerInfo, command: String, timeoutMs: Long, channel: Channel,
+        allowed: () -> Boolean = { true }): Result {
         fun failure(message: String) = Result(false, -1, "", channel, message)
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
             return failure("本地命令必须在后台线程调用")
         if (command.isBlank() || '\u0000' in command) return failure("本地命令为空或包含 NUL")
         val timeout = timeoutMs.coerceIn(1, 30_000L)
-        fun current() = when (channel) {
+        fun current() = allowed() && when (channel) {
             Channel.ADB -> PrivilegeService.localAdbServer()
             Channel.SHIZUKU -> PrivilegeService.localShizukuServer()
             else -> null
@@ -417,7 +520,8 @@ object Privilege {
 
     // ---------------- Shizuku ----------------
 
-    private fun execShizuku(command: String, timeoutMs: Long): Result {
+    private fun execShizuku(command: String, timeoutMs: Long, expected: android.os.IBinder? = null,
+        current: () -> Boolean = { true }): Result {
         var proc: moe.shizuku.server.IRemoteProcess? = null
         return try {
             val binder = Shizuku.getBinder()
@@ -428,6 +532,8 @@ object Privilege {
                 PrivilegeService.shizukuPermissionDenied()
                 return Result(false, -1, "", Channel.SHIZUKU, "Shizuku 尚未授权羊跳跳")
             }
+            if ((expected != null && binder !== expected) || !current())
+                return Result(false, -1, "", Channel.SHIZUKU, "Shizuku 连接已变化，未执行命令")
             proc = svc.newProcess(arrayOf("sh", "-c", command), null, null)
             val out = StringBuilder()
             val err = StringBuilder()

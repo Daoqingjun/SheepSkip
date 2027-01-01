@@ -110,11 +110,18 @@ internal object LogArchives {
         if (owner === coordinator) owner = null
     }
 
-    fun start(colors: com.sheepskip.app.ui.theme.LsColors) {
+    fun start(colors: com.sheepskip.app.ui.theme.LsColors, context: Context, requestPermission: Boolean = true) {
+        val app = context.applicationContext
         val target = synchronized(lock) {
             if (busy || pendingCount > 0 || status.value.active || retrySave != null) return
             val value = owner ?: run {
                 status.value = status.value.copy(message = "执行引擎未就绪，请先开启服务"); return
+            }
+            if (requestPermission && android.os.Build.VERSION.SDK_INT >= 26 &&
+                com.sheepskip.app.SkipService.instance == null && com.sheepskip.app.PureCompanionController.overlayService == null &&
+                !com.sheepskip.app.ManualOverlay.allowed(app)) {
+                com.sheepskip.app.ManualOverlay.request(app, com.sheepskip.app.ManualOverlay.Action.DIAGNOSTICS)
+                return
             }
             busy = true
             status.value = LogCaptureStatus(busy = true, message = "正在开始诊断")
@@ -139,7 +146,7 @@ internal object LogArchives {
                             true
                         }
                     }
-                    if (current) LogControlOverlay.show(colors) else null
+                    if (current) LogControlOverlay.show(colors, app) else null
                 }
                 if (overlayError != null) {
                     // Never leave a recording running without its promised stop control.
@@ -155,6 +162,11 @@ internal object LogArchives {
                 com.sheepskip.app.SkipService.instance?.refreshLearningDelivery()
                 com.sheepskip.app.priv.AutomationRuntime.refreshManualDelivery()
                 fail(error)
+                if (requestPermission && error.message == com.sheepskip.app.ManualOverlay.REQUIRED) {
+                    withContext(Dispatchers.Main.immediate) {
+                        com.sheepskip.app.ManualOverlay.request(app, com.sheepskip.app.ManualOverlay.Action.DIAGNOSTICS)
+                    }
+                }
             }
         }
     }

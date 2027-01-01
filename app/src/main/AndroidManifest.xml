@@ -44,6 +44,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 更新线路成功记录仅绑定当前网络，不读取运营商或位置。 -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />
 
     <!--
         Android 16 起，访问局域网里的其它设备要单独申请本地网络权限。
@@ -233,6 +237,8 @@
             </intent-filter>
         </service>
 
+        <activity android:name=".OverlayPermissionActivity" android:exported="false"
+            android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <activity android:name=".LearningTileActivity" android:exported="false"
             android:taskAffinity="" android:noHistory="true"
             android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar" />

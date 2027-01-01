@@ -7,10 +7,15 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
 import com.sheepskip.app.PrivilegeActivity
@@ -29,6 +34,7 @@ class AdbPairService : Service() {
         const val EXTRA_HOST = "host"
         const val EXTRA_PORT = "port"
         const val EXTRA_MANUAL_PAIRING = "manual_pairing"
+        internal const val EXTRA_OPEN_WIRELESS_SETTINGS = "open_wireless_settings"
         const val CHANNEL_ID = "sheepskip_adb_pair"
         private const val NOTIF_ID = 0xAD8
         private const val RESULT_NOTIF_ID = 0xAD9
@@ -38,19 +44,23 @@ class AdbPairService : Service() {
         private const val REQ_OPEN = 0xA0B3
         private const val REQ_MANUAL = 0xA0B4
         private const val SEARCH_TIMEOUT_MS = 5 * 60 * 1000L
+        private const val HOTSPOT_TIMEOUT_MS = 20_000L
         private val pairingInFlight = AtomicBoolean(false)
         @Volatile var running = false
             private set
 
         private const val EXTRA_RESTORE_WIRELESS = "restore_wireless"
+        private const val EXTRA_HOTSPOT = "hotspot"
+        internal var hotspotRunning by mutableStateOf(false)
+            private set
 
-        fun start(ctx: Context, restoreWireless: Boolean = false) {
+        fun start(ctx: Context, restoreWireless: Boolean = false, hotspot: Boolean = false) {
             if (Build.VERSION.SDK_INT < 30 || !AdbDiscovery.hasLocalNetworkPermission(ctx)) {
                 if (restoreWireless) WirelessDebuggingSettings.restoreOff(ctx)
                 return
             }
             val i = Intent(ctx, AdbPairService::class.java).setAction(ACTION_START)
-                .putExtra(EXTRA_RESTORE_WIRELESS, restoreWireless)
+                .putExtra(EXTRA_RESTORE_WIRELESS, restoreWireless).putExtra(EXTRA_HOTSPOT, hotspot)
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
                 else ctx.startService(i)
@@ -85,11 +95,44 @@ class AdbPairService : Service() {
     private var worker: Thread? = null
     private var autoStarting = false
     private var restoreWireless = false
+    private var hotspot: WifiManager.LocalOnlyHotspotReservation? = null
+    private var wirelessObserver: android.database.ContentObserver? = null
+    internal var discoveredConnection: AdbDiscovery.Found? = null
+        private set
+
+    private fun stopWatchingWireless() {
+        wirelessObserver?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
+        wirelessObserver = null
+    }
+
+    private fun watchWireless(attempt: Long) {
+        val observer = object : android.database.ContentObserver(main) {
+            override fun onChange(selfChange: Boolean) {
+                if (active && session == attempt && useSavedPairing && !pairing && hotspot != null &&
+                    WirelessDebuggingSettings.enabled(this@AdbPairService) == true) {
+                    PrivilegeService.log("临时热点：系统已开启无线调试，开始发现连接端口")
+                    startAfterPairing()
+                }
+            }
+        }
+        wirelessObserver = observer
+        runCatching { contentResolver.registerContentObserver(
+            android.provider.Settings.Global.getUriFor("adb_wifi_enabled"), false, observer) }
+            .onFailure { PrivilegeService.log("无法监听无线调试开关，继续等待系统服务发现") }
+        observer.onChange(false)
+    }
+    private var useSavedPairing = false
+    private val hotspotTimeout = Runnable {
+        if (hotspotRunning && hotspot == null) failHotspot("系统未在限时内创建本地热点")
+    }
     private val timeout = Runnable {
         if (active) {
-            status = "配对已超时，请重新开始"
-            broadcast("配对超时", false, status, null, 0)
-            finish(keepResult = true)
+            if (hotspotRunning) failHotspot("未完成无线调试网络确认、端口发现或配对")
+            else {
+                status = "配对已超时，请重新开始"
+                broadcast("配对超时", false, status, null, 0)
+                finish(keepResult = true)
+            }
         }
     }
 
@@ -103,8 +146,17 @@ class AdbPairService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                restoreWireless = restoreWireless || intent.getBooleanExtra(EXTRA_RESTORE_WIRELESS, false)
-                if (!active) startSession()
+                val hotspotMode = intent.getBooleanExtra(EXTRA_HOTSPOT, false)
+                if (hotspotMode && !WirelessDebuggingSettings.HOTSPOT_ENABLED) {
+                    if (!active) stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                if (active && hotspotMode && !hotspotRunning) {
+                    broadcast("已有配对会话", false, "请先从配对通知停止当前会话，再启动热点。", null, 0)
+                } else {
+                    restoreWireless = restoreWireless || intent.getBooleanExtra(EXTRA_RESTORE_WIRELESS, false)
+                    if (!active) startSession(hotspotMode)
+                }
             }
             ACTION_STOP -> finish(keepResult = false)
             ACTION_SUBMIT -> {
@@ -140,11 +192,13 @@ class AdbPairService : Service() {
         })
     }
 
-    private fun startSession() {
+    private fun startSession(hotspotMode: Boolean = false) {
         active = true
         running = true
+        hotspotRunning = hotspotMode
         session++
-        status = "请打开系统配对码窗口；未自动发现时可输入「配对端口 配对码」"
+        status = if (hotspotMode) "正在启动临时本地热点…"
+        else "请打开系统配对码窗口；未自动发现时可输入「配对端口 配对码」"
         getSystemService(NotificationManager::class.java)?.cancel(RESULT_NOTIF_ID)
         startForeground(NOTIF_ID, buildNotification())
         if (!AdbDiscovery.hasLocalNetworkPermission(this)) {
@@ -153,12 +207,87 @@ class AdbPairService : Service() {
             finish(keepResult = true)
             return
         }
+        if (hotspotMode) {
+            PrivilegeService.log("正在申请临时本地热点")
+            startHotspot()
+        } else startSearchSession()
+    }
+
+    private fun startHotspot() {
+        if (Build.VERSION.SDK_INT < 33 || checkSelfPermission(android.Manifest.permission.NEARBY_WIFI_DEVICES) !=
+            PackageManager.PERMISSION_GRANTED) {
+            failHotspot("需要 Android 13 或以上版本及附近设备权限")
+            return
+        }
+        val wifi = getSystemService(WifiManager::class.java) ?: return failHotspot("系统未提供热点服务")
+        val attempt = session
+        main.postDelayed(hotspotTimeout, HOTSPOT_TIMEOUT_MS)
+        val callback = object : WifiManager.LocalOnlyHotspotCallback() {
+            override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation) {
+                if (!active || session != attempt) {
+                    closeHotspot(reservation)
+                    return
+                }
+                main.removeCallbacks(hotspotTimeout)
+                hotspot = reservation
+                useSavedPairing = getSharedPreferences("adb_pairing", MODE_PRIVATE).getBoolean("paired", false) &&
+                    AdbKey.hasStoredIdentity(this@AdbPairService)
+                val request = WirelessDebuggingSettings.requestNetworkConfirmation(this@AdbPairService)
+                restoreWireless = request == WirelessDebuggingSettings.NetworkRequest.REQUESTED || restoreWireless
+                val confirmation = when (request) {
+                    WirelessDebuggingSettings.NetworkRequest.READY -> "无线调试已开启。"
+                    WirelessDebuggingSettings.NetworkRequest.REQUESTED -> "请在系统弹窗中允许当前网络。"
+                    WirelessDebuggingSettings.NetworkRequest.OPEN_SETTINGS -> "请在开发者选项中开启无线调试，并确认系统的网络信任提示。"
+                }
+                status = if (useSavedPairing) "$confirmation 系统提供连接端口后将自动启动。"
+                else "$confirmation 请打开系统配对码窗口，从通知输入配对码。"
+                notifyChanged()
+                broadcast("临时热点已开启", true, status, null, 0,
+                    openWirelessSettings = request == WirelessDebuggingSettings.NetworkRequest.OPEN_SETTINGS)
+                PrivilegeService.log("临时热点已开启，已有配对=$useSavedPairing。$confirmation")
+                if (useSavedPairing && request == WirelessDebuggingSettings.NetworkRequest.READY) startAfterPairing()
+                else {
+                    startSearchSession()
+                    if (useSavedPairing && active && !pairing) watchWireless(attempt)
+                }
+            }
+
+            override fun onFailed(reason: Int) {
+                if (active && session == attempt) failHotspot("系统未能创建本地热点（$reason）")
+            }
+
+            override fun onStopped() {
+                if (active && session == attempt) failHotspot("系统已停止本地热点")
+            }
+        }
+        try {
+            wifi.startLocalOnlyHotspot(callback, main)
+        } catch (error: RuntimeException) {
+            failHotspot("无法创建本地热点（${error.javaClass.simpleName}）")
+        }
+    }
+
+    private fun failHotspot(reason: String) {
+        status = "$reason，可连接 Wi-Fi 后重试。"
+        PrivilegeService.log("热点启动未完成：$status")
+        broadcast("热点启动未完成", false, status, null, 0)
+        finish(keepResult = true)
+    }
+
+    private fun closeHotspot(reservation: WifiManager.LocalOnlyHotspotReservation?) {
+        if (reservation == null) return
+        runCatching { reservation.close() }.onSuccess { PrivilegeService.log("已请求释放临时热点") }
+            .onFailure { PrivilegeService.log("本地热点释放未确认") }
+    }
+
+    private fun startSearchSession() {
         main.postDelayed(timeout, SEARCH_TIMEOUT_MS)
         startSearch()
     }
 
     private fun startSearch() {
-        discovery = AdbDiscovery(this, onError = { error ->
+        discovery = AdbDiscovery(this, hotspot = hotspot != null,
+            onStage = { if (hotspot != null) PrivilegeService.log(it) }, onError = { error ->
             if (active && !pairing) {
                 status = error
                 notifyChanged()
@@ -168,7 +297,11 @@ class AdbPairService : Service() {
                 }
             }
         }) { list ->
-            if (active) {
+            if (active && !pairing) discoveredConnection = list.firstOrNull { it.type == AdbDiscovery.TYPE_CONNECT }
+            if (active && useSavedPairing && !pairing && discoveredConnection != null &&
+                WirelessDebuggingSettings.enabled(this) == true) {
+                startAfterPairing()
+            } else if (active && !useSavedPairing) {
                 val previous = target
                 target = list.firstOrNull { it.type == AdbDiscovery.TYPE_PAIRING }
                 if (target != previous && !pairing) {
@@ -186,7 +319,7 @@ class AdbPairService : Service() {
     }
 
     private fun doPair(input: String) {
-        if (pairing) return
+        if (pairing || useSavedPairing || (hotspotRunning && hotspot == null)) return
         if (!AdbDiscovery.hasLocalNetworkPermission(this)) {
             status = AdbDiscovery.LOCAL_NETWORK_REQUIRED
             broadcast("需要本地网络权限", false, status, null, 0)
@@ -239,21 +372,7 @@ class AdbPairService : Service() {
                             .edit().putBoolean("paired", true).apply()
                         status = "配对成功，正在启动 ADB 特权服务…"
                         broadcast("配对成功", true, status, t.host, t.port)
-                        pairing = true
-                        autoStarting = true
-                        notifyChanged()
-                        discovery?.stop()
-                        PrivilegeService.startAdb(this) { ok, message ->
-                            if (!active || session != attempt) return@startAdb
-                            pairing = false
-                            autoStarting = false
-                            val restored = restorePairingWireless()
-                            status = if (ok) "配对成功，$message"
-                            else "配对成功，但特权服务启动失败：$message"
-                            if (!restored) status += "。无线调试关闭未确认，请检查系统开关"
-                            broadcast(if (ok) "ADB 已启动" else "ADB 启动失败", ok, status, null, 0)
-                            finish(keepResult = true)
-                        }
+                        startAfterPairing()
                     }
                     is AdbPairing.Result.Failed -> {
                         val reason = result.reason.replace(code, "[已隐藏]")
@@ -264,6 +383,32 @@ class AdbPairService : Service() {
                 }
             }
         }, "AdbPairing").also { it.start() }
+    }
+
+    private fun startAfterPairing() {
+        stopWatchingWireless()
+        val attempt = session
+        pairing = true
+        status = if (useSavedPairing) "正在使用已有配对启动 ADB 特权服务…" else "配对成功，正在启动 ADB 特权服务…"
+        main.removeCallbacks(timeout)
+        // 加入已有启动时，配对服务没有停止该任务的所有权。
+        autoStarting = !PrivilegeService.adbStarting
+        notifyChanged()
+        discovery?.stop()
+        PrivilegeService.startAdb(this) { ok, message ->
+            if (!active || session != attempt) return@startAdb
+            pairing = false
+            autoStarting = false
+            val restored = restorePairingWireless()
+            status = when {
+                useSavedPairing -> message
+                ok -> "配对成功，$message"
+                else -> "配对成功，但特权服务启动失败：$message"
+            }
+            if (!restored) status += "。无线调试关闭未确认，请检查系统开关"
+            broadcast(if (ok) "ADB 已启动" else "ADB 启动失败", ok, status, null, 0)
+            finish(keepResult = true)
+        }
     }
 
     private fun restorePairingWireless(): Boolean {
@@ -278,12 +423,20 @@ class AdbPairService : Service() {
         active = false
         running = false
         session++
+        stopWatchingWireless()
+        discoveredConnection = null
         if (autoStarting) {
             autoStarting = false
-            PrivilegeService.stopAdb()
+            PrivilegeService.cancelPendingAdb()
         }
         restorePairingWireless()
+        main.removeCallbacks(hotspotTimeout)
         main.removeCallbacks(timeout)
+        val reservation = hotspot
+        hotspot = null
+        hotspotRunning = false
+        useSavedPairing = false
+        closeHotspot(reservation)
         discovery?.stop()
         discovery = null
         target = null
@@ -340,7 +493,7 @@ class AdbPairService : Service() {
             builder.setDeleteIntent(stopPi).addAction(
                 android.R.drawable.ic_menu_close_clear_cancel, "停止", stopPi
             )
-            if (!pairing) {
+            if (!pairing && !useSavedPairing && (!hotspotRunning || hotspot != null)) {
                 val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
                     PendingIntent.FLAG_MUTABLE else 0
                 val submitPi = PendingIntent.getService(
@@ -371,10 +524,11 @@ class AdbPairService : Service() {
         getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, buildNotification())
     }
 
-    private fun broadcast(title: String, ok: Boolean, text: String, host: String?, port: Int) {
+    private fun broadcast(title: String, ok: Boolean, text: String, host: String?, port: Int, openWirelessSettings: Boolean = false) {
         sendBroadcast(Intent(EVENT).setPackage(packageName)
             .putExtra(EXTRA_STATUS, title).putExtra(EXTRA_OK, ok)
-            .putExtra(EXTRA_TEXT, text).putExtra(EXTRA_HOST, host ?: "").putExtra(EXTRA_PORT, port))
+            .putExtra(EXTRA_TEXT, text).putExtra(EXTRA_HOST, host ?: "").putExtra(EXTRA_PORT, port)
+            .putExtra(EXTRA_OPEN_WIRELESS_SETTINGS, openWirelessSettings))
     }
 }
 

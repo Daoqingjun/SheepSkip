@@ -1,6 +1,10 @@
 package com.sheepskip.app.ui.pages
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
 import androidx.activity.compose.BackHandler
@@ -115,6 +119,7 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
     var showIntro by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var lastResult by remember { mutableStateOf<String?>(null) }
+    var showWssHelp by remember { mutableStateOf(false) }
     val stopSource = PrivilegeService.stoppableSource
     val canStop = stopSource != null
     val stopLabel = if (stopSource == "ADB") "停止无线 ADB 服务" else "断开 Shizuku 连接"
@@ -122,8 +127,18 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
     val setupCmds = remember { BrandSetup.commands() }
     // Observe the current connection, never infer a grant from installed KSU or saved markers.
     val rootServer by priv.kit.core.Privilege.serverState.collectAsStateWithLifecycle()
-    val rootAuthorized = rootServer?.let { it.uid == 0 && it.lifecycleBinder.isBinderAlive } == true
+    var resumeEpoch by remember { mutableIntStateOf(0) }
+    val rootAuthorized = remember(rootServer, resumeEpoch) {
+        rootServer?.let { it.uid == 0 && it.lifecycleBinder.isBinderAlive } == true
+    }
     val rootStopped = PrivilegeService.stoppedByUser
+    val pendingShell = !rootStopped && !PrivilegeService.running && rootServer?.let {
+        it.uid == 2000 && it.lifecycleBinder.isBinderAlive
+    } == true
+    LaunchedEffect(rootServer, resumeEpoch) {
+        PrivilegeService.refreshAdbState()
+        PrivilegeService.reconcileLocalShell(context)
+    }
     val rootStartBlocked = rootAuthorized && !rootStopped
     val showRootAuthorization = rootAuthorized &&
         (PrivilegeService.source == null || PrivilegeService.source == "Root")
@@ -135,7 +150,11 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
         val onReceived = Shizuku.OnBinderReceivedListener { shizukuState = Privilege.shizukuState() }
         val onDead = Shizuku.OnBinderDeadListener { shizukuState = Privilege.shizukuState() }
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) shizukuState = Privilege.shizukuState()
+            if (event == Lifecycle.Event.ON_RESUME) {
+                resumeEpoch++
+                shizukuState = Privilege.shizukuState()
+                PrivilegeService.refreshAdbState()
+            }
         }
         Shizuku.addBinderReceivedListener(onReceived)
         Shizuku.addBinderDeadListener(onDead)
@@ -211,13 +230,20 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
             return
         }
         Thread {
-            val r = BrandSetup.verifyGuideResult(command, Privilege.exec(context, channel, command, timeoutMs)) {
+            val r = if (command == BrandSetup.WSS_COMMAND) {
+                runCatching { Privilege.grantWss(context, channel, timeoutMs) }.getOrElse {
+                    Privilege.Result(false, -1, "", channel, "WSS 权限核验未完成，请检查特权连接后重试")
+                }
+            } else BrandSetup.verifyGuideResult(command, Privilege.exec(context, channel, command, timeoutMs)) {
                 context.packageManager.getComponentEnabledSetting(
                     checkNotNull(android.content.ComponentName.unflattenFromString(BrandSetup.A11Y_GUIDE_COMPONENT)))
             }
             main.post {
                 busy = false
-                lastResult = formatSetupCommandResult(title, r)
+                lastResult = if (BrandSetup.needsXiaomiWssHelp(command, r)) {
+                    showWssHelp = true
+                    "WSS 授权未生效，请检查当前通道的授权能力和开发者选项。"
+                } else formatSetupCommandResult(title, r)
                 PrivilegeService.log(lastResult!!)
             }
         }.start()
@@ -263,17 +289,19 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            if (showRootAuthorization) "已授权" else PrivilegeService.stateText(),
+                            if (pendingShell) "本地服务待验证"
+                            else if (showRootAuthorization) (if (rootStopped) "已停止" else "Root 服务已连接")
+                            else if (PrivilegeService.source == "Root") "Root 服务未连接" else PrivilegeService.stateText(),
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = c.textPrimary
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            if (showRootAuthorization) {
-                                if (rootStopped) "Root 授权可用 · 服务已主动停止"
-                                else "来源：Root · 无需重复启动"
-                            } else PrivilegeService.sourceText(),
+                            if (pendingShell) "检测到本地进程，可通过原通道验证连接"
+                            else if (showRootAuthorization) {
+                                if (rootStopped) "已暂停自动准备" else "授权状态以 Root 管理器为准"
+                            } else if (PrivilegeService.source == "Root") "当前连接已失效" else PrivilegeService.sourceText(),
                             fontSize = 12.sp,
                             color = c.textSecondary
                         )
@@ -301,7 +329,7 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
                                 },
                                 contentDescription = when {
                                     canStop -> stopLabel
-                                    rootReadyWithoutStart || (PrivilegeService.running && showRootAuthorization) -> "Root 已授权，无需重复启动"
+                                    rootReadyWithoutStart || (PrivilegeService.running && showRootAuthorization) -> "Root 服务已连接"
                                     PrivilegeService.running -> "特权服务已启动"
                                     tab == 3 -> "请在无线ADB、Root或Shizuku页签启动"
                                     else -> "启动特权服务"
@@ -442,6 +470,28 @@ fun PrivilegePage(onBack: () -> Unit, modifier: Modifier = Modifier, manualPairi
         }
     }
 
+    if (showWssHelp) {
+        val openDeveloperOptions: () -> Unit = {
+            runCatching {
+                context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+            }.onSuccess { showWssHelp = false }.onFailure {
+                android.widget.Toast.makeText(context, "无法直接打开，请按提示手动进入开发者选项。", android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+        LsAlertDialog(
+            onDismissRequest = { showWssHelp = false },
+            title = { Text("WSS 授权失败", color = c.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Text("当前通道无法授予 WSS 权限。请在「设置 → 更多设置 → 开发者选项」中检查「USB 调试（安全设置）」，它与普通 USB 调试是两个独立的开关。\n\n如果已经开启，可重新连接当前通道后重试，或使用已授权的其他通道。",
+                    modifier = Modifier.verticalScroll(rememberScrollState()), fontSize = 14.sp,
+                    lineHeight = 21.sp, color = c.textSecondary)
+            },
+            onConfirm = openDeveloperOptions,
+            confirmButton = { TextButton(onClick = openDeveloperOptions) { Text("前往开发者选项", color = c.accent) } },
+            dismissButton = { TextButton(onClick = { showWssHelp = false }) { Text("取消", color = c.textSecondary) } }
+        )
+    }
+
     if (showStopAsk && stopSource != null) {
         LsAlertDialog(
             onDismissRequest = { showStopAsk = false },
@@ -497,8 +547,8 @@ private fun RootTab(busy: Boolean, authorized: Boolean, stopped: Boolean, onStar
     LSCard(padding = 14.dp) {
         Text(
             when {
-                authorized && stopped -> "Root 已授权；你已主动停止特权通道，自动准备已暂停。"
-                authorized -> "Root 已授权，无需重复点击启动。已连接的输入通道由后台复用，授权状态不代表所有权限配置都已成功。"
+                authorized && stopped -> "你已停止特权通道，自动准备已暂停。"
+                authorized -> "当前 Root 服务仍连接。撤销授权后，已启动的服务可能仍在运行。授权状态以 Root 管理器为准。"
                 else -> "尚未确认当前可用的 Root 通道。首次可点击启动，在 Root 管理器中允许授权；历史授权记录不代表当前仍可用。"
             },
             fontSize = 12.sp,
@@ -509,7 +559,7 @@ private fun RootTab(busy: Boolean, authorized: Boolean, stopped: Boolean, onStar
         PrimaryButton(
             when {
                 busy -> "处理中"
-                authorized && !stopped -> "已授权"
+                authorized && !stopped -> "已连接"
                 stopped -> "恢复服务"
                 else -> "启 动"
             },
@@ -529,9 +579,15 @@ private fun AdbTab(manualPairing: Boolean = false) {
     var fingerprint by remember { mutableStateOf<String?>(null) }
     var showPair by remember { mutableStateOf(false) }
     var pairHint by remember { mutableStateOf<String?>(null) }
+    var hintNeedsAdb by remember { mutableStateOf(false) }
+    LaunchedEffect(hintNeedsAdb, PrivilegeService.running, PrivilegeService.source) {
+        if (hintNeedsAdb && (!PrivilegeService.running || PrivilegeService.source != "ADB")) {
+            hintNeedsAdb = false
+            pairHint = "ADB 本地服务已断开或已切换通道"
+        }
+    }
     val pairPrefs = remember { context.getSharedPreferences("adb_pairing", Context.MODE_PRIVATE) }
     var adbPaired by remember { mutableStateOf(pairPrefs.getBoolean("paired", false)) }
-    var restoreWireless by remember { mutableStateOf(WirelessDebuggingSettings.restoreWhenOff(context)) }
     val main = remember { Handler(Looper.getMainLooper()) }
     var showPairHelp by remember { mutableStateOf(false) }
     var showManualPair by rememberSaveable { mutableStateOf(manualPairing) }
@@ -541,22 +597,33 @@ private fun AdbTab(manualPairing: Boolean = false) {
     val lifecycleOwner = LocalLifecycleOwner.current
     var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var pendingPairing by remember { mutableStateOf(false) }
+    var pendingHotspot by remember { mutableStateOf(false) }
+    fun offerHotspot(lost: Network? = null) = WirelessDebuggingSettings.HOTSPOT_ENABLED &&
+        WirelessDebuggingSettings.offerHotspotEntry(
+            android.os.Build.VERSION.SDK_INT, WirelessDebuggingSettings.wifiConnected(context, lost)
+        )
+    var offlineHotspot by remember { mutableStateOf(offerHotspot()) }
+    val hotspotRunning = AdbPairService.hotspotRunning
     val permissions = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
     ) {
         val action = pendingAction
         pendingAction = null
         if (action == null) return@rememberLauncherForActivityResult
-        if (adbPermissions(context, pendingPairing).isEmpty()) action()
+        val requiredGranted = if (pendingPairing || pendingHotspot) {
+            adbPermissions(context, pairing = pendingPairing, hotspot = pendingHotspot).isEmpty()
+        } else AdbDiscovery.hasLocalNetworkPermission(context)
+        if (requiredGranted) action()
         else pairHint = "ADB 所需权限未允许；请在系统应用权限中允许后重试。"
     }
     // 权限对话框只由用户主动配对或启动触发。
-    fun withAdbPermissions(pairing: Boolean = false, action: () -> Unit) {
+    fun withAdbPermissions(pairing: Boolean = false, hotspot: Boolean = false, action: () -> Unit) {
         if (pendingAction != null) return
-        val missing = adbPermissions(context, pairing)
+        val missing = adbPermissions(context, pairing, hotspot)
         if (missing.isEmpty()) action()
         else {
             pendingPairing = pairing
+            pendingHotspot = hotspot
             pendingAction = action
             permissions.launch(missing.toTypedArray())
         }
@@ -586,9 +653,22 @@ private fun AdbTab(manualPairing: Boolean = false) {
             }
         }
     }
+    fun beginHotspot() {
+        networkNextStep = false
+        withAdbPermissions(pairing = true, hotspot = true) {
+            offlineHotspot = offerHotspot()
+            if (offlineHotspot) {
+                pairHint = "正在申请临时本地热点…"
+                AdbPairService.start(context, hotspot = true)
+            } else {
+                pairHint = "网络状态已变化，请重新选择配对或启动。"
+            }
+        }
+    }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_START) {
+                offlineHotspot = offerHotspot()
                 adbPaired = pairPrefs.getBoolean("paired", false)
                 PrivilegeService.refreshAdbState()
                 if (resumePairAfterNetwork) {
@@ -603,8 +683,25 @@ private fun AdbTab(manualPairing: Boolean = false) {
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
+        val manager = if (WirelessDebuggingSettings.HOTSPOT_ENABLED && android.os.Build.VERSION.SDK_INT >= 33)
+            context.getSystemService(ConnectivityManager::class.java) else null
+        val wifiChanged = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                offlineHotspot = !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && offerHotspot()
+            }
+            override fun onLost(network: Network) {
+                // ConnectivityManager 的同步快照此时可能仍含刚断开的网络。
+                offlineHotspot = offerHotspot(lost = network)
+            }
+        }
+        val observingWifi = manager != null && android.os.Build.VERSION.SDK_INT >= 33 && runCatching {
+            val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+            manager.registerNetworkCallback(request, wifiChanged, main)
+        }.isSuccess
+        offlineHotspot = offerHotspot()
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            if (observingWifi) runCatching { manager.unregisterNetworkCallback(wifiChanged) }
             pendingAction = null
         }
     }
@@ -619,9 +716,13 @@ private fun AdbTab(manualPairing: Boolean = false) {
             override fun onReceive(c: android.content.Context?, i: android.content.Intent?) {
                 val title = i?.getStringExtra(AdbPairService.EXTRA_STATUS) ?: return
                 val text = i.getStringExtra(AdbPairService.EXTRA_TEXT).orEmpty()
+                hintNeedsAdb = title == "ADB 已启动"
                 pairHint = if (text.isBlank() || text == title) title else "$title：$text"
                 // 配对成功后把「无线调试 未配对」那行改掉
                 if (title.contains("配对成功")) adbPaired = true
+                if (AdbPairService.hotspotRunning && i.getBooleanExtra(AdbPairService.EXTRA_OPEN_WIRELESS_SETTINGS, false)) {
+                    showNetworkTrust = true
+                }
             }
         }
         val filter = android.content.IntentFilter(AdbPairService.EVENT)
@@ -674,21 +775,37 @@ private fun AdbTab(manualPairing: Boolean = false) {
         }
         Spacer(Modifier.height(LsSpace.card))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(LsSpace.groupAfter)) {
-            PrimaryButton("1、配对", modifier = Modifier.weight(1f), onClick = {
-                pairHint = null
-                beginPairing()
-            })
+            PrimaryButton(
+                when {
+                    hotspotRunning -> "停止热点"
+                    offlineHotspot -> "启动热点"
+                    else -> "1、配对"
+                },
+                modifier = Modifier.weight(1f),
+                enabled = hotspotRunning || (!PrivilegeService.adbStarting && pendingAction == null),
+                onClick = {
+                    pairHint = null
+                    offlineHotspot = offerHotspot()
+                    when {
+                        hotspotRunning -> AdbPairService.stop(context)
+                        offlineHotspot -> beginHotspot()
+                        else -> beginPairing()
+                    }
+                }
+            )
             PrimaryButton(
                 if (PrivilegeService.adbStarting) "2、启动中…" else if (PrivilegeService.running && PrivilegeService.source == "ADB") "2、已启动 · 断开" else "2、启动",
-                modifier = Modifier.weight(2f), enabled = !PrivilegeService.adbStarting,
+                modifier = Modifier.weight(2f), enabled = !PrivilegeService.adbStarting && !hotspotRunning,
                 onClick = {
                     if (PrivilegeService.running && PrivilegeService.source == "ADB") {
-                        PrivilegeService.stopAdb()
-                        pairHint = "ADB 已断开"
+            com.sheepskip.app.priv.stopSelectedPrivilege(
+                PrivilegeService.running, PrivilegeService.source, PrivilegeService.adbStarting,
+                stop = { PrivilegeService.stop("ADB") }, stopAdb = { PrivilegeService.stopAdb() })
+            pairHint = if (PrivilegeService.stoppedByUser) "特权服务已停止，不会自动恢复连接" else "ADB 已断开"
                     } else {
                         withAdbPermissions {
                             pairHint = "正在启动 ADB…"
-                            PrivilegeService.startAdb(context) { _, message -> pairHint = message }
+                            PrivilegeService.startAdb(context) { ok, message -> hintNeedsAdb = ok; pairHint = message }
                         }
                     }
                 }
@@ -703,28 +820,17 @@ private fun AdbTab(manualPairing: Boolean = false) {
             Spacer(Modifier.height(LsSpace.groupAfter))
             Text(it, fontSize = 11.sp, lineHeight = 17.sp, color = c.textSecondary)
         }
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
-            Spacer(Modifier.height(LsSpace.groupAfter))
-            LSHorizontalDivider()
-            SettingRow(
-                title = "断线后临时开启无线调试",
-                subtitle = "解锁且连接 Wi-Fi 时尝试恢复自动化，之后关回。需 WSS，网络由系统确认。",
-                trailing = {
-                    LSSwitch(checked = restoreWireless, onCheckedChange = {
-                        WirelessDebuggingSettings.setRestoreWhenOff(context, it)
-                        restoreWireless = it
-                    })
-                }
-            )
-        }
     }
 
     if (showNetworkTrust) {
         AdbNetworkTrustDialog(
-            onDismiss = { showNetworkTrust = false },
+            onDismiss = {
+                showNetworkTrust = false
+                if (hotspotRunning) AdbPairService.stop(context)
+            },
             onOpenSettings = {
                 showNetworkTrust = false
-                resumePairAfterNetwork = true
+                resumePairAfterNetwork = !hotspotRunning
                 if (!WirelessDebuggingSettings.open(context)) {
                     resumePairAfterNetwork = false
                     pairHint = "无法打开系统设置，请手动进入开发者选项，开启无线调试。"
@@ -816,7 +922,7 @@ private fun AdbTab(manualPairing: Boolean = false) {
             text = {
                 Text(
                     "内置的无线ADB调试能力与Shizuku完全相同，两者操作流一样，使用任意一个即可。\n\n" +
-                        "1. 点击「配对」并允许所需权限。无线调试未开启时，在系统设置开启并确认当前网络；取消后再点配对会重新请求。\n" +
+                        "1. 连接 Wi-Fi 后点击「配对」，按系统提示开启无线调试并允许当前网络。\n" +
                         "2. 当前无线调试已开启时不再提示；系统已记住的网络可直接启用。首次确认时可勾选「始终允许在此网络上」，再选择「使用配对码配对设备」。\n" +
                         "3. 保持配对码窗口打开，下拉通知栏输入六位配对码。若未发现服务，输入「配对端口 配对码」（空格分隔），或点通知中的「手动配对」打开表单。\n" +
                         "4. 通知显示「配对成功」后，关闭通知栏，系统会记忆羊跳跳的设备指纹，方便下次连接。\n\n" +
@@ -1172,7 +1278,11 @@ private fun CustomCommandSection(context: Context) {
 }
 
 /** 连接仅需本地网络；通知权限只在用户主动配对时申请。 */
-private fun adbPermissions(context: Context, pairing: Boolean): List<String> = buildList {
+private fun adbPermissions(context: Context, pairing: Boolean, hotspot: Boolean = false): List<String> = buildList {
+    if (WirelessDebuggingSettings.HOTSPOT_ENABLED && android.os.Build.VERSION.SDK_INT >= 33 &&
+        (hotspot || (!pairing && PrivilegeService.needsStartupHotspot(context))) &&
+        context.checkSelfPermission(android.Manifest.permission.NEARBY_WIFI_DEVICES) != android.content.pm.PackageManager.PERMISSION_GRANTED
+    ) add(android.Manifest.permission.NEARBY_WIFI_DEVICES)
     if (pairing && android.os.Build.VERSION.SDK_INT >= 33 &&
         context.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED
     ) add("android.permission.POST_NOTIFICATIONS")

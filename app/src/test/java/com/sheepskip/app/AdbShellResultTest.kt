@@ -12,6 +12,152 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class AdbShellResultTest {
+    @Test fun networkRecoveryReconnectsTransportWithoutSpawnOrReplace() {
+        val code = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+        val opportunity = code.substringAfter("internal fun onAdbOpportunity(").substringBefore("private fun observeWifi(")
+        assertTrue(opportunity.contains("if (!hasAdbRecoveryIntent(app) || stoppedByUser) return"))
+        assertFalse(opportunity.contains("if (!hasAdbRecoveryIntent(app) || adbAvailable()"))
+        val recover = code.substringAfter("internal fun recoverAdb(").substringBefore("private val adbMain")
+        assertTrue(recover.contains("if (adbStarting || AdbPairService.running || !stillNeeded() ||"))
+        assertTrue(recover.contains("!hasAdbRecoveryIntent(context) || stoppedByUser || !AdbKey.hasStoredIdentity(context)"))
+        val start = code.substringAfter("private fun startAdb(").substringBefore("private fun stopLocalAdbServer(")
+        assertTrue(start.contains("val keepServer = if (adbAvailable() && recovery != null) localAdbServer() else null"))
+        assertTrue(start.contains("keepOwner = keepServer?.lifecycleBinder"))
+        assertTrue(start.contains("check(keepOwner == null)"))
+        assertTrue(start.contains("if (keepOwner != null && existing.lifecycleBinder !== keepOwner)"))
+    }
+
+    @Test fun tabDisconnectPersistsUserStopAndDoesNotRelabelPendingStart() {
+        var fullStops = 0
+        var adbStops = 0
+        com.sheepskip.app.priv.stopSelectedPrivilege(true, "ADB", false, { fullStops++ }, { adbStops++ })
+        assertEquals(1, fullStops)
+        assertEquals(0, adbStops)
+        com.sheepskip.app.priv.stopSelectedPrivilege(false, null, false, { fullStops++ }, { adbStops++ })
+        assertEquals(1, fullStops)
+        assertEquals(0, adbStops)
+        com.sheepskip.app.priv.stopSelectedPrivilege(false, null, true, { fullStops++ }, { adbStops++ })
+        assertEquals(1, adbStops)
+        assertEquals(1, fullStops)
+        val code = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+        val stop = code.substringAfter("fun stopAdb()").substringBefore("val stoppableSource")
+        val lock = stop.indexOf("synchronized(intentLock)")
+        assertTrue(lock >= 0 && lock < stop.indexOf("stopLocalAdbServer(owner)"))
+        assertTrue(stop.substring(lock, stop.indexOf("stopLocalAdbServer(owner)")).contains("stopped = true"))
+        assertTrue(stop.contains("putBoolean(\"service_stopped\", true)"))
+        assertTrue(stop.contains("putBoolean(\"last_start_adb\", false)"))
+        assertTrue(stop.contains("AutomationRuntime.stop(\"特权通道已停止\")"))
+        val reconcile = code.substringAfter("internal fun reconcileLocalShell(").substringBefore("val ticket = setupTicket")
+        assertTrue(reconcile.contains("if (stoppedByUser) return"))
+        val page = File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText()
+        val button = page.substringAfter("if (PrivilegeService.running && PrivilegeService.source == \"ADB\") {")
+            .substringBefore("withAdbPermissions")
+        assertTrue(button.contains("stop = { PrivilegeService.stop(\"ADB\") }"))
+        assertTrue(button.contains("不会自动恢复连接"))
+        val touch = File("src/main/java/com/sheepskip/app/priv/PrivilegedTouch.kt").readText()
+            .substringAfter("fun prepare(").substringBefore("private suspend fun inject")
+        assertTrue(touch.contains("!PrivilegeService.isCurrent(privilegeTicket) || PrivilegeService.stoppedByUser"))
+    }
+
+    @Test fun hotspotDiscoveryIsNetworkScopedAndStopsWithSession() {
+        val endpoint = com.sheepskip.app.priv.LocalAdbEndpoint
+        for (name in listOf("wlan2", "ap0", "swlan0", "softap0")) assertTrue(endpoint.isWifiInterface(name))
+        for (name in listOf("lo", "rmnet_data0", "tun0", "eth0")) assertFalse(endpoint.isWifiInterface(name))
+        val source = File("src/main/java/com/sheepskip/app/priv/AdbDiscovery.kt").readText()
+        assertTrue(source.contains("hotspot && Build.VERSION.SDK_INT >= 35"))
+        assertTrue(source.contains("NetworkCapabilities.NET_CAPABILITY_LOCAL_NETWORK"))
+        assertTrue(source.contains("setNetwork(scope)"))
+        assertTrue(source.contains("generation != session || hotspotNetwork != network"))
+        assertTrue(source.contains("unregisterNetworkCallback(callback)"))
+        assertTrue(source.contains("NetworkInterface.getByInetAddress(address) != null"))
+        assertFalse(source.contains("bindProcessToNetwork"))
+    }
+
+    @Test fun hotspotReadsOnlyValidPublishedTlsPorts() {
+        val endpoint = com.sheepskip.app.priv.LocalAdbEndpoint
+        assertEquals(41687, endpoint.tlsPort("41687\n"))
+        for (invalid in listOf(null, "", "0", "-1", "65536", "port=41687", "1234 5678"))
+            assertNull(endpoint.tlsPort(invalid))
+    }
+
+    @Test fun hotspotDnsRequiresMatchingLiveLocalAdbRecords() {
+        val endpoint = com.sheepskip.app.priv.LocalAdbEndpoint
+        fun reply(type: String = "_adb-tls-connect", id: String = "one", ttl: Int = 60): ByteArray {
+            fun label(s: String) = byteArrayOf(s.length.toByte()) + s.toByteArray()
+            val header = byteArrayOf(0,0,132.toByte(),0,0,0,0,1,0,0,0,1)
+            val name = label(type) + label("_tcp") + label("local") + byteArrayOf(0)
+            val pointer = byteArrayOf(192.toByte(), 12)
+            val ptr = name + byteArrayOf(0,12,0,1,0,0,0,60,0,6) + label("one") + pointer
+            val srv = label(id) + pointer + byteArrayOf(0,33,0,1,0,0,0,ttl.toByte(),0,8,0,0,0,0,0x12,0x34) + pointer
+            return header + ptr + srv
+        }
+        val valid = reply()
+        assertEquals(0x1234, endpoint.connectPort(valid))
+        assertNull(endpoint.connectPort(reply(type = "_adb-tls-pairing")))
+        assertNull(endpoint.connectPort(reply(id = "two")))
+        assertNull(endpoint.connectPort(reply(ttl = 0)))
+        for (length in valid.indices) assertNull(endpoint.connectPort(valid.copyOf(length)))
+        assertNull(endpoint.connectPort(valid.apply { this[12] = 192.toByte(); this[13] = 12 }))
+    }
+
+    @Test fun shellReuseRequiresBothOwnershipAndVerifiedCommand() {
+        val owner = Any()
+        fun accepts(live: Any? = owner, uid: Int = 2000, pid: Int? = 10516, alive: Boolean = true,
+            current: Boolean = true, authorized: Boolean = true, executed: Int? = 2000) =
+            com.sheepskip.app.priv.canReuseShell(owner, live, uid, 10516, pid, alive, current, authorized, executed)
+        assertTrue(accepts())
+        assertFalse(accepts(live = Any()))
+        assertFalse(accepts(live = null))
+        assertFalse(accepts(uid = 0, executed = 0))
+        assertFalse(accepts(pid = 10517))
+        assertFalse(accepts(alive = false))
+        assertFalse(accepts(current = false))
+        assertFalse(accepts(authorized = false))
+        assertFalse(accepts(executed = null))
+        assertFalse(accepts(executed = 0))
+    }
+
+    @Test fun channelAttemptKeepsThePreviousRouteUntilSuccess() {
+        val code = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+        val begin = code.substringAfter("internal fun beginStart(").substringBefore("internal fun rootServerChanged")
+        assertTrue(begin.contains("ShizukuHandoff(ticket, it.uid, it.external, it.owner)"))
+        val root = code.substringAfter("private fun startRootWithTicket").substringBefore("fun startShizuku(")
+        assertFalse(root.contains("running = false"))
+        assertFalse(root.contains("source = null"))
+        assertTrue(root.contains("publishRoot(ticket, server, selected = true)"))
+    }
+
+    @Test fun wssSuccessRequiresAppReadbackRegardlessOfCommandExit() {
+        val setup = com.sheepskip.app.priv.BrandSetup
+        val ok = Privilege.Result(true, 0, "", Privilege.Channel.ADB)
+        val denied = ok.copy(ok = false, exitCode = 255, error = "android.permission.GRANT_RUNTIME_PERMISSIONS")
+        assertFalse(setup.verifiedWssResult(ok, false, false).ok)
+        assertTrue(setup.verifiedWssResult(ok, false, true).ok)
+        assertTrue(setup.verifiedWssResult(ok, true, true).output.contains("无需重复"))
+        assertFalse(setup.verifiedWssResult(ok, true, false).ok)
+        assertEquals(denied, setup.verifiedWssResult(denied, false, false))
+        val verified = setup.verifiedWssResult(denied, false, true)
+        assertTrue(verified.ok)
+        assertFalse(setup.needsXiaomiWssHelp(setup.WSS_COMMAND, verified, "Xiaomi", "Redmi"))
+    }
+
+    @Test
+    fun xiaomiWssHelpOnlyForShellGrantDenial() {
+        val setup = com.sheepskip.app.priv.BrandSetup
+        val denial = "java.lang.SecurityException: Neither user 2000 nor current process has android.permission.GRANT_RUNTIME_PERMISSIONS"
+        val failure = Privilege.Result(false, 255, denial, Privilege.Channel.ADB)
+        fun matches(result: Privilege.Result = failure, brand: String = "Xiaomi", command: String = setup.WSS_COMMAND) =
+            setup.needsXiaomiWssHelp(command, result, "unknown", brand)
+        for (brand in listOf("Xiaomi", "REDMI", "POCO")) assertTrue(matches(brand = brand))
+        assertTrue(setup.needsXiaomiWssHelp(setup.WSS_COMMAND, failure.copy(output = "", error = denial,
+            channel = Privilege.Channel.SHIZUKU), "xiaomi", "unknown"))
+        assertFalse(matches(brand = "OPPO"))
+        assertFalse(matches(command = "other"))
+        assertFalse(matches(failure.copy(ok = true)))
+        assertFalse(matches(failure.copy(channel = Privilege.Channel.ROOT)))
+        assertFalse(matches(failure.copy(output = "SecurityException: another permission")))
+    }
+
     @Test
     fun rootOutputPipeClosedDuringReadDoesNotEscapeTheReaderThread() {
         val reading = java.util.concurrent.CountDownLatch(1)
@@ -180,9 +326,12 @@ class AdbShellResultTest {
         assertTrue(launch.contains("permissions.launch("))
         val callback = tab.substringAfter("ActivityResultContracts.RequestMultiplePermissions()").substringBefore("fun withAdbPermissions(")
         assertTrue(callback.contains("pendingAction = null"))
-        assertTrue(callback.contains("if (adbPermissions(context, pendingPairing).isEmpty()) action()"))
+        assertTrue(callback.contains("if (pendingPairing || pendingHotspot)"))
+        assertTrue(callback.contains("adbPermissions(context, pairing = pendingPairing, hotspot = pendingHotspot).isEmpty()"))
+        assertTrue(callback.contains("else AdbDiscovery.hasLocalNetworkPermission(context)"))
+        assertTrue(callback.contains("if (requiredGranted) action()"))
         assertFalse(callback.contains("permissions.launch("))
-        assertEquals(3, Regex("withAdbPermissions(?:\\(| \\{)").findAll(tab).count() - 1)
+        assertEquals(4, Regex("withAdbPermissions(?:\\(| \\{)").findAll(tab).count() - 1)
         val permissions = source.substringAfter("private fun adbPermissions(")
         assertTrue(permissions.contains("if (pairing &&"))
         assertTrue(permissions.contains("AdbDiscovery.hasLocalNetworkPermission(context)"))
@@ -208,7 +357,7 @@ class AdbShellResultTest {
         val source = File("src/main/java/com/sheepskip/app/priv/AdbPairService.kt").readText()
         val notification = source.substringAfter("private fun buildNotification()")
         assertFalse(notification.contains("if (target != null && !pairing)"))
-        assertTrue(notification.contains("if (!pairing)"))
+        assertTrue(notification.contains("if (!pairing && !useSavedPairing && (!hotspotRunning || hotspot != null))"))
         assertTrue(notification.contains("手动配对"))
         assertTrue(notification.contains("配对端口 配对码"))
     }
@@ -320,16 +469,91 @@ class AdbShellResultTest {
     }
 
     @Test
-    fun automaticRecoveryOnlyRequestsWirelessEnableWithOptInWssAndWifi() {
+    fun hiddenHotspotSkipsEntryPermissionsAndBothStartupPaths() {
+        assertFalse(com.sheepskip.app.priv.WirelessDebuggingSettings.HOTSPOT_ENABLED)
+        val app = File("src/main/java/com/sheepskip/app")
+        val page = app.resolve("ui/pages/PrivilegePage.kt").readText()
+        assertTrue(page.substringAfter("fun offerHotspot(").substringBefore("var offlineHotspot")
+            .contains("WirelessDebuggingSettings.HOTSPOT_ENABLED &&"))
+        assertTrue(page.substringAfter("private fun adbPermissions(").substringBefore("NEARBY_WIFI_DEVICES")
+            .contains("WirelessDebuggingSettings.HOTSPOT_ENABLED &&"))
+        assertFalse(page.contains("「启动热点」"))
+        val startup = app.resolve("priv/PrivilegeService.kt").readText().substringAfter("fun needsStartupHotspot(")
+        assertTrue(startup.substringBefore("fun skip(").contains("if (!WirelessDebuggingSettings.HOTSPOT_ENABLED) return false"))
+        val pairing = app.resolve("priv/AdbPairService.kt").readText().substringAfter("ACTION_START ->")
+        assertTrue(pairing.substringBefore("startSession(hotspotMode)").contains("hotspotMode && !WirelessDebuggingSettings.HOTSPOT_ENABLED"))
+    }
+
+    @Test
+    fun explicitHotspotEntryRequiresAndroid13AndKnownOfflineState() {
+        val settings = com.sheepskip.app.priv.WirelessDebuggingSettings
+        for (sdk in listOf(30, 32, 33, 37)) {
+            for (wifi in listOf(null, false, true)) {
+                assertEquals(sdk >= 33 && wifi == false, settings.offerHotspotEntry(sdk, wifi))
+            }
+        }
+        val page = File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText()
+        assertTrue(page.contains("offlineHotspot -> \"启动热点\""))
+        assertTrue(page.contains("offlineHotspot -> beginHotspot()"))
+        assertTrue(page.contains("withAdbPermissions(pairing = true, hotspot = true)"))
+        assertTrue(page.contains("AdbPairService.start(context, hotspot = true)"))
+        assertTrue(page.contains("hotspotRunning -> AdbPairService.stop(context)"))
+    }
+
+    @Test
+    fun explicitHotspotKeepsTheReservationThroughPairingAndReleasesItOnSessionEnd() {
+        val service = File("src/main/java/com/sheepskip/app/priv/AdbPairService.kt").readText()
+        val hotspot = service.substringAfter("private fun startHotspot()").substringBefore("private fun startSearchSession()")
+        assertTrue(hotspot.indexOf("hotspot = reservation") in 0 until hotspot.indexOf("requestNetworkConfirmation("))
+        assertTrue(hotspot.contains("if (!active || session != attempt) {\n                    closeHotspot(reservation)"))
+        assertTrue(hotspot.contains("main.postDelayed(hotspotTimeout, HOTSPOT_TIMEOUT_MS)"))
+        assertTrue(hotspot.contains("startSearchSession()"))
+        assertTrue(hotspot.contains("watchWireless(attempt)"))
+        assertTrue(service.contains("stopWatchingWireless()"))
+        assertTrue(service.contains("PrivilegeService.cancelPendingAdb()"))
+        val discovery = service.substringAfter("private fun startSearch()").substringBefore("private fun doPair(")
+        assertTrue(discovery.contains("it.type == AdbDiscovery.TYPE_CONNECT"))
+        assertTrue(discovery.contains("WirelessDebuggingSettings.enabled(this) == true) {\n                startAfterPairing()"))
+        val startup = service.substringAfter("private fun startAfterPairing()").substringBefore("private fun restorePairingWireless()")
+        assertTrue(startup.indexOf("PrivilegeService.startAdb(this)") in 0 until startup.indexOf("finish(keepResult = true)"))
+        assertFalse(startup.contains("closeHotspot("))
+        val release = service.substringAfter("private fun release()").substringBefore("private fun finish(")
+        assertTrue(release.indexOf("session++") in 0 until release.indexOf("closeHotspot(reservation)"))
+        assertTrue(release.contains("main.removeCallbacks(hotspotTimeout)"))
+        assertTrue(release.contains("restorePairingWireless()"))
+    }
+
+    @Test
+    fun hotspotRequiresKnownOfflinePairedDeviceAndPermission() {
+        val service = com.sheepskip.app.priv.WirelessDebuggingSettings
+        assertTrue(service.useStartupHotspot(33, true, false, false, true))
+        assertFalse(service.useStartupHotspot(32, true, false, false, true))
+        assertFalse(service.useStartupHotspot(33, false, false, false, true))
+        assertFalse(service.useStartupHotspot(33, true, false, false, false))
+        for (unknownOrOn in listOf(true, null)) {
+            assertFalse(service.useStartupHotspot(33, true, unknownOrOn, false, true))
+            assertFalse(service.useStartupHotspot(33, true, unknownOrOn, true, true))
+        }
+        assertFalse(service.useStartupHotspot(33, true, false, null, true))
+        for (wss in listOf(false, true)) {
+            assertTrue(service.useStartupHotspot(33, true, false, true, wss))
+            assertFalse(service.useStartupHotspot(33, false, false, true, wss))
+        }
+    }
+
+    @Test
+    fun automaticRecoveryNeverEnablesWirelessDebugging() {
         val settings = com.sheepskip.app.priv.WirelessDebuggingSettings
         val connect = com.sheepskip.app.priv.WirelessDebuggingSettings.RecoveryAction.CONNECT
-        val request = com.sheepskip.app.priv.WirelessDebuggingSettings.RecoveryAction.REQUEST_ENABLE
         val wait = com.sheepskip.app.priv.WirelessDebuggingSettings.RecoveryAction.WAIT
-        assertEquals(connect, settings.recoveryAction(true, false, false, false))
-        assertEquals(wait, settings.recoveryAction(false, false, true, true))
-        assertEquals(wait, settings.recoveryAction(false, true, false, true))
-        assertEquals(wait, settings.recoveryAction(false, true, true, false))
-        assertEquals(request, settings.recoveryAction(false, true, true, true))
+        assertEquals(connect, settings.recoveryAction(true))
+        assertEquals(wait, settings.recoveryAction(false))
+        assertEquals(wait, settings.recoveryAction(null))
+        val service = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+        assertTrue(service.contains("AdbPairService.running || !stillNeeded()"))
+        assertTrue(service.contains("onAdbOpportunity(context, \"wifi_available\")"))
+        assertTrue(service.contains("recovery = stillNeeded,\n                allowTemporaryEnable = false"))
+        assertFalse(File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText().contains("断线后临时开启无线调试"))
     }
 
     @Test
@@ -363,7 +587,10 @@ class AdbShellResultTest {
         assertTrue(start.contains("if (!cached && !attemptedPorts.add(endpoint.port)) return"))
         assertTrue(start.contains("if (current() && !connecting && discoveredEndpoints.none { it.port !in attemptedPorts })"))
         assertTrue(start.contains("first.error == AdbConnectionClient.SHELL_INCOMPLETE"))
-        assertTrue(start.contains("check(existing == null)"))
+        assertTrue(start.contains("check(verifyShell(existing)"))
+        assertTrue(start.contains("return LocalStart(existing, created = false)"))
+        assertTrue(start.contains("takeIf { it.created &&"))
+        assertTrue(start.contains("allowReuse = recovery == null"))
         assertTrue(start.contains("it?.uid == 2000 && it.lifecycleBinder.isBinderAlive"))
         assertTrue(complete.indexOf("AdbConnectionClient.close()") < complete.indexOf("restoreWirelessAfterAdb(app)"))
         assertTrue(complete.contains("BinderPrivilege.serverState.value?.lifecycleBinder === it.lifecycleBinder"))

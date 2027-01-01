@@ -15,6 +15,7 @@ import li.gkd.app.matching.diagnostics.MatchStage
 import li.gkd.app.matching.diagnostics.diagnosticText
 import li.gkd.app.matching.diagnostics.observeActionOperation
 import li.gkd.app.model.ActionResult
+import li.gkd.app.model.ScreenSize
 import li.gkd.app.priv.toHidden
 import com.sheepskip.app.SkipService
 import com.sheepskip.app.engine.checkGkdActionGuard
@@ -91,9 +92,10 @@ sealed class ActionPerformer(val action: String) {
             locationProps: RawSubscription.LocationProps,
             captureInputs: Boolean,
         ): ActionResult {
-            val position = calculateActionPosition(node, locationProps, captureInputs)
+            val screenSize = currentCoroutineContext()[ScreenUtils.Snapshot]?.size ?: ScreenUtils.getSize()
+            val position = calculateActionPosition(node, locationProps, captureInputs, screenSize)
             val (x, y) = position
-            coordinateBoundsFailure(action, position, "position")?.let {
+            coordinateBoundsFailure(action, position, "position", screenSize)?.let {
                 return it
             }
             val tap = currentCoroutineContext()[com.sheepskip.app.engine.TapContext]?.tap
@@ -177,10 +179,11 @@ sealed class ActionPerformer(val action: String) {
             locationProps: RawSubscription.LocationProps,
             captureInputs: Boolean,
         ): ActionResult {
-            val position = calculateActionPosition(node, locationProps, captureInputs)
+            val screenSize = currentCoroutineContext()[ScreenUtils.Snapshot]?.size ?: ScreenUtils.getSize()
+            val position = calculateActionPosition(node, locationProps, captureInputs, screenSize)
             val (x, y) = position
             // 某些系统的 ViewConfiguration.getLongPressTimeout() 返回 300 , 这将导致触发普通的 click 事件
-            coordinateBoundsFailure(action, position, "position")?.let {
+            coordinateBoundsFailure(action, position, "position", screenSize)?.let {
                 return it
             }
             return ActionResult(
@@ -249,17 +252,17 @@ sealed class ActionPerformer(val action: String) {
                         action = action,
                         result = false,
                     )
-            val screenSize = ScreenUtils.getSize()
+            val screenSize = currentCoroutineContext()[ScreenUtils.Snapshot]?.size ?: ScreenUtils.getSize()
             val startP = swipeArg.start.calc(rect, "swipeArg.start", captureInputs, screenSize)
             val endP = swipeArg.end?.calc(rect, "swipeArg.end", captureInputs, screenSize) ?: startP
             val startX = startP.first
             val startY = startP.second
             val endX = endP.first
             val endY = endP.second
-            coordinateBoundsFailure(action, startP, "swipeArg.start", endP)?.let {
+            coordinateBoundsFailure(action, startP, "swipeArg.start", screenSize, endP)?.let {
                 return it
             }
-            coordinateBoundsFailure(action, endP, "swipeArg.end")?.let {
+            coordinateBoundsFailure(action, endP, "swipeArg.end", screenSize)?.let {
                 return it
             }
             return run {
@@ -308,9 +311,10 @@ private fun calculateActionPosition(
     node: AccessibilityNodeInfo,
     locationProps: RawSubscription.LocationProps,
     captureInputs: Boolean,
+    screenSize: ScreenSize,
 ): Pair<Float, Float> {
     val rect = node.toHidden.boundsInScreen
-    return locationProps.position?.calc(rect, captureInputs = captureInputs)
+    return locationProps.position?.calc(rect, captureInputs = captureInputs, screenSize = screenSize)
         ?: (((rect.right + rect.left) / 2f) to ((rect.bottom + rect.top) / 2f))
 }
 
@@ -318,9 +322,10 @@ private fun coordinateBoundsFailure(
     action: String,
     position: Pair<Float, Float>,
     field: String,
+    screenSize: ScreenSize,
     resultPosition: Pair<Float, Float> = position,
 ): ActionResult? =
-    if (ScreenUtils.contains(position.first, position.second)) null
+    if (ScreenUtils.contains(position.first, position.second, screenSize)) null
     else
         ActionResult(
             action = action,

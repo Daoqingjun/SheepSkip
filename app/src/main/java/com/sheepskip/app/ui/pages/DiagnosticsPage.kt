@@ -93,7 +93,7 @@ internal fun DiagnosticsPage(settings: com.sheepskip.app.data.Settings, isCurren
                             if (LogArchives.hasRetry() && !status.busy) OutlinePill("重试保存", onClick = { LogArchives.retry() }, small = true)
                         }
                         IconButton(enabled = !status.busy && (status.active || !LogArchives.hasRetry()), onClick = {
-                            if (status.active) LogArchives.stop() else LogArchives.start(c)
+                            if (status.active) LogArchives.stop() else LogArchives.start(c, context)
                         }) {
                             Icon(if (status.active) Icons.Filled.Stop else Icons.Filled.PlayArrow,
                                 contentDescription = if (status.active) "停止并保存" else "开始录制",

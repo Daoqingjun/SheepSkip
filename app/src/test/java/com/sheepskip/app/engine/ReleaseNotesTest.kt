@@ -8,18 +8,17 @@ import org.junit.Test
 class ReleaseNotesTest {
     @Test fun approvedBundledNotesPreserveBothSectionsAndEveryUserItem() {
         val text = ReleaseNotes.currentBody
-        assertEquals("2df75f8d448fa976c50aab546c815ffcd66edc20af9a7cace3817925cd7ab2d4",
+        assertEquals("0e82e859f5fe524143eecd62eb4a5219fb9569aa5dac6a0a8c62ef71806e44c9",
             MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
                 .joinToString("") { "%02x".format(it.toInt() and 0xff) })
         assertEquals(listOf("一、功能优化", "二、问题修复"),
             text.lines().filter { it.startsWith("一、") || it.startsWith("二、") || it.startsWith("三、") })
         val sections = text.split(Regex("(?m)^[一二三]、[^\\n]+\\n")).drop(1)
-        assertEquals(listOf(5, 6), sections.map { section -> Regex("(?m)^\\d+(?:、|\\.\\s)").findAll(section).count() })
-        assertTrue(sections[0].contains("4、优化无线adb、shizuku、root断开后的逻辑，自动恢复原有状态，避免重复操作。"))
-        assertTrue(sections[0].contains("5、清理辅助源中失效的规则"))
-        assertTrue(sections[1].contains("1、修复特权服务下被断开导致服务异常关闭的问题。"))
-        assertTrue(sections[1].contains("5、修复规则页有概率异常闪退的问题。"))
-        assertTrue(sections[1].endsWith("6、修复常驻状态栏通知划走后运行异常的问题。"))
+        assertEquals(listOf(3, 3), sections.map { section -> Regex("(?m)^\\d+(?:、|\\.\\s)").findAll(section).count() })
+        assertTrue(sections[0].startsWith("1、安卓13以上使用新接口，兼容智能分辨率的机型，不再坐标错位。"))
+        assertTrue(sections[0].trim().endsWith("3、无障碍悬浮窗无法使用时，新增自动申请普通悬浮窗权限。"))
+        assertTrue(sections[1].startsWith("1、修复断开无线adb后，特权服务异常断开问题。"))
+        assertTrue(sections[1].trim().endsWith("3、修复小米机型授权wss失败的问题。"))
         assertFalse(text.contains("视觉优化"))
     }
 

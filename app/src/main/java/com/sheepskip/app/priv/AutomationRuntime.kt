@@ -400,7 +400,7 @@ object AutomationRuntime {
             recoveryExhausted = false
         }
         val wake = reason == "screen_on" || reason == "user_present" || reason == "user_unlocked"
-        val recoveryEvent = bootReady || wake || reason == "app_start" || reason == "channel_connected" ||
+        val recoveryEvent = bootReady || wake || reason == "wifi_available" || reason == "app_start" || reason == "channel_connected" ||
             reason == "root_server_connected" || reason == "activity_resume" || reason == "foreground_service" ||
             reason == "guard_restart"
         if (!recoveryEvent || status.value.busy) return

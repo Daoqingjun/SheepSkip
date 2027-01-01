@@ -91,7 +91,7 @@ internal object PrivilegedTouch {
                         // Only the explicit Root start requests su; background input never does.
                         if (channel == Privilege.Channel.ROOT) return@withLock
                         repeat(2) {
-                            if (!enabled || ticket != generation || !PrivilegeService.isCurrent(privilegeTicket)) return@withLock
+                            if (!enabled || ticket != generation || !PrivilegeService.isCurrent(privilegeTicket) || PrivilegeService.stoppedByUser) return@withLock
                             val result = Privilege.exec(context, channel, BinderPrivilege.nativeStarterCommand, 15_000L)
                             RunLog.event("privileged_input.start", "attempt" to it + 1,
                                 "commandOk" to result.ok, "exitCode" to result.exitCode)
@@ -100,7 +100,7 @@ internal object PrivilegedTouch {
                             val server = withTimeoutOrNull(8_000L) {
                                 BinderPrivilege.serverState.first { it?.lifecycleBinder?.isBinderAlive == true }
                             }
-                            if (!enabled || ticket != generation || !PrivilegeService.isCurrent(privilegeTicket)) return@withLock
+                            if (!enabled || ticket != generation || !PrivilegeService.isCurrent(privilegeTicket) || PrivilegeService.stoppedByUser) return@withLock
                             refresh(server)
                             if (available) return@withLock
                         }

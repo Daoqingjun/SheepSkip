@@ -86,16 +86,31 @@ class LogIntegrationContractTest {
     @Test fun diagnosticStartShowsOverlayAndTapStopsWithoutSeparateStartOrSaveControls() {
         val archive = source("com/sheepskip/app/data/LogArchives")
         val start = archive.substringAfter("fun start(").substringBefore("fun stop()")
-        assertTrue(start.indexOf("target.startDiagnostics(") < start.indexOf("LogControlOverlay.show(colors)"))
+        assertTrue(start.indexOf("target.startDiagnostics(") < start.indexOf("LogControlOverlay.show(colors, app)"))
         assertTrue(start.contains("target.stopDiagnostics(value.id)"))
         val overlay = source("com/sheepskip/app/data/LogControlOverlay")
         assertTrue(overlay.contains("else LogArchives.stop()"))
-        assertTrue(overlay.contains("LogArchives.start(colors)"))
+        assertTrue(overlay.contains("LogArchives.start(colors, owner.applicationContext)"))
         assertTrue(overlay.contains("standby"))
         assertTrue(overlay.contains("else if (control.isEnabled) control.performClick()"))
         assertTrue(overlay.contains("scaledTouchSlop"))
-        assertTrue(overlay.contains("LogArchives.start(colors)"))
+        assertTrue(overlay.contains("LogArchives.start(colors, owner.applicationContext)"))
         assertFalse(overlay.contains("LogArchives.saveRun("))
+    }
+
+    @Test fun manualControlsPreferAccessibilityAndRetryOnlyAfterGrant() {
+        val helper = source("com/sheepskip/app/ManualOverlay")
+        val attach = helper.substringAfter("fun attach(").substringBefore("fun request(")
+        assertTrue(attach.contains("owner is AccessibilityService"))
+        assertTrue(attach.indexOf("wm.addView(view, params)") in 0 until attach.indexOf("throw PermissionNeeded()"))
+        assertTrue(attach.indexOf("TYPE_APPLICATION_OVERLAY") > attach.indexOf("throw PermissionNeeded()"))
+        val resume = helper.substringAfter("private fun resumeControl()")
+        assertTrue(resume.contains("if (!ManualOverlay.allowed(this)) return"))
+        assertTrue(resume.contains("requestPermission = false"))
+        assertTrue(resume.contains("standby = true"))
+        assertTrue(source("com/sheepskip/app/ai/DirectMarkOverlay").contains("ManualOverlay.attach(service"))
+        assertTrue(source("com/sheepskip/app/data/LogControlOverlay").contains("ManualOverlay.attach(owner"))
+        assertFalse(source("com/sheepskip/app/SkipFeedbackOverlay").contains("ManualOverlay"))
     }
 
     @Test fun singleToggleAndAllIndexedApps() {
@@ -133,8 +148,8 @@ class LogIntegrationContractTest {
         assertTrue(page.contains("运行日志默认留存最近5分钟的规则执行事件；诊断日志可记录更详尽的匹配过程事件，方便定位问题。"))
         assertTrue(page.contains("TinyBadge"))
         assertTrue(page.contains("AppIcon"))
-        assertTrue(page.contains("LogArchives.start(c)"))
-        assertTrue(source("com/sheepskip/app/data/LogArchives").contains("LogControlOverlay.show(colors)"))
+        assertTrue(page.contains("LogArchives.start(c, context)"))
+        assertTrue(source("com/sheepskip/app/data/LogArchives").contains("LogControlOverlay.show(colors, app)"))
         assertFalse(page.contains("显示悬浮控制"))
         assertTrue(files.contains("path=\"log-archives/\""))
         val overlay = source("com/sheepskip/app/data/LogControlOverlay")

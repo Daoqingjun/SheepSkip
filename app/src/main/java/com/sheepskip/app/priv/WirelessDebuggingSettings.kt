@@ -7,35 +7,36 @@ import android.provider.Settings
 /** 与 Shizuku 相同的无线调试定位参数；厂商不支持时仍可进入开发者选项。 */
 object WirelessDebuggingSettings {
     internal enum class NetworkRequest { READY, REQUESTED, OPEN_SETTINGS }
-    internal enum class RecoveryAction { CONNECT, REQUEST_ENABLE, WAIT }
+    internal enum class RecoveryAction { CONNECT, WAIT }
 
-    internal fun restoreWhenOff(context: Context): Boolean = context
-        .getSharedPreferences("adb_pairing", Context.MODE_PRIVATE).getBoolean("restore_wireless_when_off", false)
+    internal fun recoveryAction(enabled: Boolean?) =
+        if (enabled == true) RecoveryAction.CONNECT else RecoveryAction.WAIT
 
-    internal fun setRestoreWhenOff(context: Context, enabled: Boolean) {
-        context.getSharedPreferences("adb_pairing", Context.MODE_PRIVATE).edit()
-            .putBoolean("restore_wireless_when_off", enabled).apply()
-    }
+    // 无外部 Wi-Fi 时尚未验证端口发现，暂时关闭热点配对和启动入口。
+    internal const val HOTSPOT_ENABLED = false
 
-    internal fun recoveryAction(enabled: Boolean, optedIn: Boolean, canWrite: Boolean, wifi: Boolean): RecoveryAction = when {
-        enabled -> RecoveryAction.CONNECT
-        optedIn && canWrite && wifi -> RecoveryAction.REQUEST_ENABLE
-        else -> RecoveryAction.WAIT
-    }
+    internal fun offerHotspotEntry(sdk: Int, wifi: Boolean?) = sdk >= 33 && wifi == false
 
-    internal fun prepareRecovery(context: Context, allowRequest: Boolean): RecoveryAction {
-        if (!needsNetworkConfirmation(context)) return RecoveryAction.CONNECT
-        if (!allowRequest) return RecoveryAction.WAIT
-        val optedIn = restoreWhenOff(context)
-        val canWrite = com.sheepskip.app.SkipService.canWriteSecure(context)
-        val wifi = optedIn && canWrite && runCatching {
-            val manager = context.getSystemService(android.net.ConnectivityManager::class.java)
-            manager.allNetworks.any { network ->
-                manager.getNetworkCapabilities(network)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+    internal fun wifiConnected(context: Context, lost: android.net.Network? = null): Boolean? {
+        val manager = context.getSystemService(android.net.ConnectivityManager::class.java) ?: return null
+        return runCatching {
+            @Suppress("DEPRECATION")
+            val transports = manager.allNetworks.filter { it != lost }.map { network ->
+                manager.getNetworkCapabilities(network)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
             }
-        }.getOrDefault(false)
-        return recoveryAction(false, optedIn, canWrite, wifi)
+            when {
+                true in transports -> true
+                null in transports -> null
+                else -> false
+            }
+        }.getOrNull()
     }
+
+    internal fun useStartupHotspot(sdk: Int, paired: Boolean, wifi: Boolean?, wireless: Boolean?, wss: Boolean) =
+        // 无线调试开关不代表当前有 WLAN 或可用端口。仅需改写开关时检查 WSS。
+        offerHotspotEntry(sdk, wifi) && paired && (wireless == true || (wireless == false && wss))
+
+    internal fun prepareRecovery(context: Context) = recoveryAction(enabled(context))
 
     internal fun enabled(context: Context): Boolean? = runCatching {
         Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1

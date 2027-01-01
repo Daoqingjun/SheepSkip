@@ -14,8 +14,61 @@ import android.os.Build
  * ColorOS 包名豁免命令先读原值、判重追加并回读，不覆盖其它包。
  */
 object BrandSetup {
+    internal const val WSS_COMMAND = "pm grant com.sheepskip.app android.permission.WRITE_SECURE_SETTINGS"
 
-    internal const val SHOW_SYSTEM_OPTIMIZATION = "settings put secure system_opt_enable 1"
+    internal fun verifiedWssResult(raw: Privilege.Result, before: Boolean, after: Boolean): Privilege.Result = when {
+        after -> raw.copy(ok = true, output = when {
+            before -> "已确认当前用户拥有 WSS 权限，无需重复授权"
+            !raw.ok -> "命令返回异常，但已确认当前用户拥有 WSS 权限"
+            else -> "已确认当前用户获得 WSS 权限"
+        }, error = null)
+        raw.ok -> raw.copy(ok = false, output = "", error = "命令已返回，但当前用户仍未获得 WSS 权限")
+        else -> raw
+    }
+
+    internal fun needsXiaomiWssHelp(command: String, result: Privilege.Result,
+        manufacturer: String = Build.MANUFACTURER, brand: String = Build.BRAND): Boolean {
+        if (command != WSS_COMMAND || result.ok ||
+            (result.channel != Privilege.Channel.ADB && result.channel != Privilege.Channel.SHIZUKU)) return false
+        if (listOf(manufacturer, brand).none { it.trim().lowercase() in listOf("xiaomi", "redmi", "poco") }) return false
+        return listOfNotNull(result.error, result.output).any { "android.permission.GRANT_RUNTIME_PERMISSIONS" in it }
+    }
+
+
+    internal fun setupPriority(reason: String): Int = when (reason) {
+        "shizuku_permission_granted" -> 3
+        "channel_connected", "root_server_connected" -> 2
+        "app_start", "activity_resume" -> 1
+        else -> 0
+    }
+
+    internal fun preparePermissions(current: () -> Boolean, hasWss: () -> Boolean, grant: () -> Unit,
+        colorOs: Boolean, showEntry: () -> Boolean?, exempt: () -> Boolean): String {
+        if (!current()) return "cancelled"
+        if (!hasWss() && current()) grant()
+        if (!current()) return "cancelled"
+        if (!hasWss()) return "wss=false"
+        if (!colorOs) return "wss=true"
+        val entry = showEntry()
+        if (!current()) return "cancelled"
+        return "wss=true,entry=$entry,exempt=${exempt()}"
+    }
+
+    internal const val OPTIMIZATION_ENTRY = "system_opt_enable"
+    internal const val SHOW_SYSTEM_OPTIMIZATION = "settings put secure $OPTIMIZATION_ENTRY 1"
+
+    /** 仅显示开发者选项入口，保留用户的优化开关和系统提醒设置。 */
+    internal fun prepareColorOs(context: android.content.Context, current: () -> Boolean): Boolean? {
+        if (!isColorOs() || !current() || !com.sheepskip.app.SkipService.canWriteSecure(context)) return null
+        val version = runCatching { com.sheepskip.app.ui.Device.read(context).osVersion }.getOrNull() ?: return null
+        if (!shouldShowSystemOptimization(true, version)) return null
+        return runCatching {
+            val resolver = context.contentResolver
+            fun shown() = android.provider.Settings.Secure.getInt(resolver, OPTIMIZATION_ENTRY, 0) == 1
+            if (!shown() && current()) android.provider.Settings.Secure.putInt(resolver, OPTIMIZATION_ENTRY, 1)
+            shown()
+        }.getOrDefault(false)
+    }
     internal const val A11Y_GUIDE_COMPONENT =
         "com.oplus.safecenter/.accessibility.AccessibilityGuideCloseActivity"
     internal const val DISABLE_A11Y_GUIDE = "pm disable --user 0 $A11Y_GUIDE_COMPONENT"
@@ -101,7 +154,7 @@ object BrandSetup {
         ),
         SetupCommand(
             title = "WSS 授权",
-            command = "pm grant com.sheepskip.app android.permission.WRITE_SECURE_SETTINGS",
+            command = WSS_COMMAND,
             note = "授予写入系统设置权限（WRITE_SECURE_SETTINGS），重启掉无障碍也能自愈，保障服务正常运行。（强烈推荐）"
         ),
         SetupCommand(
@@ -120,7 +173,7 @@ object BrandSetup {
     private fun genericCommands(): List<SetupCommand> = listOf(
         SetupCommand(
             title = "WSS 授权",
-            command = "pm grant com.sheepskip.app android.permission.WRITE_SECURE_SETTINGS",
+            command = WSS_COMMAND,
             note = "授予写入系统设置权限（WRITE_SECURE_SETTINGS），重启掉无障碍也能自愈，保障服务正常运行。（强烈推荐）"
         ),
         SetupCommand(

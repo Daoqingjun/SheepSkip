@@ -405,6 +405,7 @@ object A11yRestore {
         com.sheepskip.app.priv.Privilege.autoGrantWriteSecure(context, reason)
         if (com.sheepskip.app.priv.ScopedServiceController.blocks(context)) return
         reconcileInputService(context)
+        com.sheepskip.app.priv.PrivilegeService.onAdbOpportunity(context, reason)
         if (com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) {
             com.sheepskip.app.priv.AutomationRuntime.checkEvent(context, reason)
             return

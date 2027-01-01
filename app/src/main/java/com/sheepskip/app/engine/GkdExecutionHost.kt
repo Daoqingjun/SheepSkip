@@ -114,6 +114,7 @@ internal class GkdExecutionHost(
     private val contentDemand = linkedMapOf<String, Boolean>()
     private var suspended = true
     private val foregroundState = GkdForegroundRuleState()
+    private val shortDramaProtection = ShortDramaSwipeProtection()
     private var appRecordSession = java.util.UUID.randomUUID().toString()
     private var activityRecordSession = appRecordSession
     @Volatile private var closed = false
@@ -305,6 +306,7 @@ internal class GkdExecutionHost(
             val value = ForegroundRuleSnapshot(TopActivity(pkg, activity),
                 blockMatch = matchBlocked(pkg), ruleSummary = next)
             val time = runtime.now()
+            if (changed) shortDramaProtection.reset()
             if (changed || foregroundState.screenResetPending) input.invalidatePage()
             if (foregroundState.apply(runtime, currentCatalog.definitions, old, value,
                     reentered, changed, definitionsChanged, time)) {
@@ -984,6 +986,8 @@ internal class GkdExecutionHost(
             }
             return root
         }
+        fun shortDramaLandscapeHome() = ShortDramaSwipeProtection.landscapeHome(value.topActivity.activityId,
+            service.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE)
         context.rootCache.value = queryRootNode() ?: if (source == null) reader.query { readInlineRoot() } else null
         context.queryJob = currentCoroutineContext()[Job]
         context.queryPage = start.page
@@ -1000,6 +1004,18 @@ internal class GkdExecutionHost(
                 RunLog.countWork(com.sheepskip.app.data.DiagnosticWork.LIVE_QUERY_SUBMITTED)
                 return try {
                     val model = start.catalog?.identities?.get(rule)
+                    val periodicDramaSwipe = ShortDramaSwipeProtection.applies(model, rule)
+                    if (periodicDramaSwipe) {
+                        val held = synchronized(lock) {
+                            input.page === start.page && input.isCurrentWindow(node.windowId, value.topActivity.appId) &&
+                                shortDramaProtection.blocks(node.windowId)
+                        }
+                        if (shortDramaLandscapeHome() || held) {
+                            diagnostic("native.rule", if (held) "short_drama_content_seen" else "short_drama_landscape_home",
+                                value.topActivity.appId, model?.id, "engineRunId" to work.id)
+                            return null
+                        }
+                    }
                     val article = model?.let { InAppAdActionSafety.flow(it) == InAppAdActionSafety.Flow.ARTICLE } == true
                     val selectorOverride = WechatArticleEntry.forRule(model, rule)
                         ?: model?.let { ShortDramaPromptQuery.forRule(it, rule) }
@@ -1018,6 +1034,25 @@ internal class GkdExecutionHost(
                     val menu = article && ArticleMenuHandoff.isMenu(model, rule.parameters.preKeys)
                     val handoff = articleHandoff
                     reader.query {
+                        if (periodicDramaSwipe) {
+                            val evidence = synchronized(lock) { input.rootEvidence }
+                            val root = exclusionRoot()
+                            val window = root.windowId
+                            val markerSeen = ShortDramaSwipeProtection.markers.any { selector ->
+                                context.querySelfOrSelector(root, selector, rule.matchOptions)?.let { it.windowId == window } == true
+                            }
+                            synchronized(lock) {
+                                if (!rootAllowed(evidence) || window != node.windowId ||
+                                    !input.isCurrentWindow(window, value.topActivity.appId))
+                                    throw MatchQueryIncomplete(MatchQueryIncompleteReason.RootUnavailable)
+                                if (markerSeen) shortDramaProtection.remember(window)
+                            }
+                            if (markerSeen) {
+                                diagnostic("native.rule", "short_drama_content_seen", value.topActivity.appId,
+                                    model?.id, "engineRunId" to work.id)
+                                return@query null
+                            }
+                        }
                         val tail = if (menu && !forced && !rule.isPriority() &&
                             ArticleFeedback.step(model, rule) != null) articleMenuTail else null
                         if (tail != null) context.onQueryText = { _, text -> tail.observeText(text) }
@@ -1154,9 +1189,30 @@ internal class GkdExecutionHost(
                         "engineRunId" to work.id, "windowId" to node.windowId)
                     return ActionResult("none", false)
                 }
+                val screen = li.gkd.app.util.ScreenUtils.snapshot(includeComparisons = RunLog.isEnabled())
+                if (ShortDramaSwipeProtection.applies(model, rule) &&
+                    ShortDramaSwipeProtection.landscapeHome(top.activityId, screen.size.width > screen.size.height)) {
+                    diagnostic("native.action", "short_drama_landscape_home", top.appId, model.id,
+                        "engineRunId" to work.id)
+                    return ActionResult("none", false)
+                }
+                if (RunLog.isEnabled()) {
+                    val bounds = android.graphics.Rect().also(node::getBoundsInScreen)
+                    fun logScreen(source: String, size: li.gkd.app.model.ScreenSize?, reason: String) {
+                        RunLog.event("action.screen", "pkg" to top.appId, "ruleId" to model.id,
+                            "engineRunId" to work.id, "windowId" to node.windowId,
+                            "displayId" to screen.displayId, "rotation" to screen.rotation,
+                            "source" to source, "reason" to reason, "width" to size?.width, "height" to size?.height,
+                            "left" to bounds.left, "top" to bounds.top, "right" to bounds.right, "bottom" to bounds.bottom)
+                    }
+                    logScreen(screen.source, screen.size, "selected")
+                    logScreen("legacy_display", screen.legacySize, "comparison")
+                    if (android.os.Build.VERSION.SDK_INT >= 30)
+                        logScreen("maximum_window_metrics", screen.maximumSize, "comparison")
+                }
                 if (model.position != null && model.source == RuleSource.LEARNED && ":snapshot:" in model.id) {
                     val bounds = android.graphics.Rect().also(node::getBoundsInScreen)
-                    val size = li.gkd.app.util.ScreenUtils.getSize()
+                    val size = screen.size
                     if (SnapshotTapPolicy.rejects(model,node.className?.toString(),
                             GlobalSplashPolicy.Box(bounds.left,bounds.top,bounds.right,bounds.bottom),size.width,size.height)) {
                         diagnostic("native.action", "snapshot_image_surface", value.topActivity.appId, model.id,
@@ -1175,12 +1231,12 @@ internal class GkdExecutionHost(
                             input.isCurrentWindow(actionNode.windowId, actionNode.packageName?.toString()) &&
                             enabled(value.topActivity.appId, model)
                     } && safeTarget() && actionAllowed(model, node) && (actionNode == node || actionAllowed(model, actionNode))
-                } + actionContext + (model.learnedTap?.let(::TapContext) ?: kotlin.coroutines.EmptyCoroutineContext)) {
+                } + actionContext + (model.learnedTap?.let(::TapContext) ?: kotlin.coroutines.EmptyCoroutineContext) + screen) {
                     // Use the matched node directly for the same entry that skipped the menu scan.
                     val adFlow = InAppAdActionSafety.flow(model, rule.parameters.preKeys)
                     if (adFlow != null && !WechatArticleEntry.directEntry(model, rule)) {
                         // Only inspect an already matched target; no follow-up polling or post-action reads.
-                        val size = li.gkd.app.util.ScreenUtils.getSize()
+                        val size = screen.size
                         val checked = reader.query {
                             InAppAdTargetReader.inspect(adFlow, node,
                                 InAppAdActionSafety.Box(0, 0, size.width, size.height), context.rootCache.value,
@@ -1233,7 +1289,7 @@ internal class GkdExecutionHost(
                                     val selectedChildren = if (before.clickable && before.supportsClick) children(node) else null
                                     val refreshed = node.refresh()
                                     val fresh = if (refreshed) target() else before
-                                    val size = li.gkd.app.util.ScreenUtils.getSize()
+                                    val size = screen.size
                                     var valid = refreshed && SplashNodeClickPolicy.accepts(before, fresh,
                                         value.topActivity.appId, before.windowId, size.width, size.height)
                                     if (!valid && refreshed && fresh.clickable && selectedChildren != null) {

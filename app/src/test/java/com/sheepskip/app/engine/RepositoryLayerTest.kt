@@ -376,6 +376,59 @@ class RepositoryLayerTest {
         assertEquals(2, target(profileTab, episode))
     }
 
+    @Test fun hongguoPeriodicProtectionIsScopedToTheMainSwipeAndLandscapeHome() {
+        val loaded = loadedBundled()
+        val pkg = "com.phoenix.read"
+        val catalog = GkdExecutionCatalog(listOf(loaded.subscription), loaded.byApp.getValue(pkg),
+            li.gkd.app.rule.RuleRuntime(now = { 10_000L }), { null }, { _, _ -> true })
+        val rules = catalog.summary(pkg).appIdToRules.getValue(pkg).filter { it.g.group.key == 1 }
+        val explicit = rules.single { it.key == 1 }
+        val periodic = rules.single { it.key == 2 }
+        val model = catalog.identities.getValue(periodic)
+        assertTrue(ShortDramaSwipeProtection.applies(model, periodic))
+        assertFalse(ShortDramaSwipeProtection.applies(catalog.identities.getValue(explicit), explicit))
+        assertFalse(ShortDramaSwipeProtection.applies(model.copy(nativeSourceKey = "aux"), periodic))
+        assertTrue(ShortDramaSwipeProtection.landscapeHome("com.dragon.read.pages.main.MainFragmentActivity", true))
+        assertFalse(ShortDramaSwipeProtection.landscapeHome("com.dragon.read.pages.main.MainFragmentActivity", false))
+        assertFalse(ShortDramaSwipeProtection.landscapeHome(
+            "com.dragon.read.component.shortvideo.impl.fullscreen.ShortSeriesLandActivity", true))
+    }
+
+    @Test fun hongguoPeriodicProtectionKeepsObservedLabelsAfterTheyDisappear() {
+        fun marker(vararg attrs: String): Boolean {
+            val nodes = attrs.mapIndexed { i, attr ->
+                """{"id":${i+1},"pid":0,"attr":{"index":$i,"childCount":0,$attr}}"""
+            }
+            val page = kotlinx.serialization.json.Json.decodeFromString<com.sheepskip.app.ai.AiSnapshot>("""{
+                "appId":"com.phoenix.read","nodes":[
+                {"id":0,"pid":-1,"attr":{"childCount":${nodes.size}}},${nodes.joinToString(",")}] }""")
+            val adapter = com.sheepskip.app.ai.AiSnapshotAdapter(page)
+            return ShortDramaSwipeProtection.markers.any { selector ->
+                li.gkd.app.matching.query.querySingleSelector(adapter.root, selector, { adapter.root }, adapter,
+                    li.gkd.selector.MatchOptions.default, true) != null
+            }
+        }
+        val hiddenEpisode = """"vid":"apf","text":"选集","visibleToUser":false"""
+        val hiddenEntry = """"vid":"i_3","desc":"选集 · 已完结 · 全155集","visibleToUser":false"""
+        val protection = ShortDramaSwipeProtection()
+        assertFalse(protection.blocks(1353))
+        assertFalse(marker(hiddenEpisode, """"vid":"i_3","desc":"选集","visibleToUser":false"""))
+        assertTrue(marker(hiddenEpisode, hiddenEntry))
+        assertTrue(marker(""""text":"选集","visibleToUser":true"""))
+        assertTrue(marker(""""desc":"观看全集","visibleToUser":true"""))
+        assertTrue(marker(""""text":"下集预告","visibleToUser":true"""))
+        assertTrue(marker(""""desc":"预先观看","visibleToUser":true"""))
+        assertFalse(marker(""""text":"预约","visibleToUser":true"""))
+        protection.remember(1353)
+        assertTrue(protection.blocks(1353))
+        assertTrue(protection.blocks(1353))
+        assertFalse(protection.blocks(1354))
+        assertFalse(protection.blocks(1353))
+        protection.remember(1353)
+        protection.reset()
+        assertFalse(protection.blocks(1353))
+    }
+
     @Test fun hongguoPromptAdaptationPreservesFiveSecondRuleAcrossDownloadedAndArchivedVersions() {
         for (version in listOf(668, 669, 700)) {
             val original = legacyHongguo(version)
