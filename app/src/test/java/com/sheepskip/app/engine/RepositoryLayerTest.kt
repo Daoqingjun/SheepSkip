@@ -386,6 +386,9 @@ class RepositoryLayerTest {
         val periodic = rules.single { it.key == 2 }
         val model = catalog.identities.getValue(periodic)
         assertTrue(ShortDramaSwipeProtection.applies(model, periodic))
+        assertTrue(ShortDramaSwipeProtection.knownSelector(periodic))
+        assertFalse(ShortDramaSwipeProtection.knownSelector(explicit))
+        assertNull(ShortDramaSwipeProtection.cardSelector.excludeMatches)
         assertFalse(ShortDramaSwipeProtection.applies(catalog.identities.getValue(explicit), explicit))
         assertFalse(ShortDramaSwipeProtection.applies(model.copy(nativeSourceKey = "aux"), periodic))
         assertTrue(ShortDramaSwipeProtection.landscapeHome("com.dragon.read.pages.main.MainFragmentActivity", true))
@@ -394,7 +397,7 @@ class RepositoryLayerTest {
             "com.dragon.read.component.shortvideo.impl.fullscreen.ShortSeriesLandActivity", true))
     }
 
-    @Test fun hongguoPeriodicProtectionKeepsObservedLabelsAfterTheyDisappear() {
+    @Test fun hongguoOnlyVisibleControlsVetoTheCurrentAd() {
         fun marker(vararg attrs: String): Boolean {
             val nodes = attrs.mapIndexed { i, attr ->
                 """{"id":${i+1},"pid":0,"attr":{"index":$i,"childCount":0,$attr}}"""
@@ -410,23 +413,42 @@ class RepositoryLayerTest {
         }
         val hiddenEpisode = """"vid":"apf","text":"选集","visibleToUser":false"""
         val hiddenEntry = """"vid":"i_3","desc":"选集 · 已完结 · 全155集","visibleToUser":false"""
-        val protection = ShortDramaSwipeProtection()
-        assertFalse(protection.blocks(1353))
-        assertFalse(marker(hiddenEpisode, """"vid":"i_3","desc":"选集","visibleToUser":false"""))
-        assertTrue(marker(hiddenEpisode, hiddenEntry))
+        assertFalse(marker(hiddenEpisode, hiddenEntry))
+        assertTrue(marker(""""text":"5秒后可继续观看","visibleToUser":true"""))
+        assertTrue(marker(""""text":"上滑继续看短剧","visibleToUser":true"""))
         assertTrue(marker(""""text":"选集","visibleToUser":true"""))
         assertTrue(marker(""""desc":"观看全集","visibleToUser":true"""))
         assertTrue(marker(""""text":"下集预告","visibleToUser":true"""))
         assertTrue(marker(""""desc":"预先观看","visibleToUser":true"""))
         assertFalse(marker(""""text":"预约","visibleToUser":true"""))
-        protection.remember(1353)
-        assertTrue(protection.blocks(1353))
-        assertTrue(protection.blocks(1353))
-        assertFalse(protection.blocks(1354))
-        assertFalse(protection.blocks(1353))
-        protection.remember(1353)
-        protection.reset()
-        assertFalse(protection.blocks(1353))
+    }
+
+    @Test fun hongguoSameWindowGameAndCanvasRequireCurrentCardEvidence() {
+        fun detect(label: String = "", frames: Int = 1, leaf: String = "TextureView",
+                   other: String = "", adjacentVisible: Boolean = false, missing: Boolean = false): String? {
+            val nodes = mutableListOf<String>()
+            fun add(pid: Int, name: String, count: Int, text: String = "", index: Int = 0, shown: Boolean = true) {
+                nodes.add("""{"id":${nodes.size},"pid":$pid,"attr":{"index":$index,"childCount":$count,"name":"android.widget.$name","text":"$text","visibleToUser":$shown,"left":0,"top":0,"right":900,"bottom":1800,"clickable":false}}""")
+            }
+            add(-1, "RecyclerView", 2)
+            repeat(frames) { add(it, "FrameLayout", 1) }
+            add(frames, leaf, if (missing) 1 else 0, label)
+            add(0, "TextView", 0, other, 1, adjacentVisible)
+            val page = kotlinx.serialization.json.Json.decodeFromString<com.sheepskip.app.ai.AiSnapshot>(
+                """{"appId":"com.phoenix.read","nodes":[${nodes.joinToString(",")}]}""")
+            val tree = com.sheepskip.app.ai.AiSnapshotAdapter(page)
+            return ShortDramaSwipeProtection.detect(tree.root, tree)?.reason
+        }
+        assertNull(detect("选集"))
+        assertEquals("short_drama_game", detect("点击进入游戏", other = "选集"))
+        assertNull(detect(other = "立即试玩"))
+        assertNull(detect("立即试玩", adjacentVisible = true))
+        assertNull(detect("立即试玩", missing = true))
+        assertEquals("short_drama_live", detect("点击进入直播间"))
+        assertEquals("short_drama_canvas", detect(frames = 5))
+        assertNull(detect(frames = 4))
+        for (name in listOf("SeekBar", "RelativeLayout", "ImageView", "TextView")) assertNull(detect(frames = 6, leaf = name))
+        for (text in listOf("下集预告", "预先观看", "全集", "5s 后可继续上滑观看")) assertNull(detect(text, 6))
     }
 
     @Test fun hongguoPromptAdaptationPreservesFiveSecondRuleAcrossDownloadedAndArchivedVersions() {

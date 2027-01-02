@@ -370,6 +370,18 @@ object SubscriptionClient {
         return if (bundled == null || cached.subscription.version > bundled.subscription.version) cached else bundled
     }
 
+    /** Backups restore subscription definitions through the same validated file transaction as updates. */
+    internal fun restoreBackupSource(destination: File, text: String, id: Long, version: Int): Boolean {
+        val current = if (destination.isFile) runCatching { GkdNativeLoader.load(destination.readText()) }.getOrNull() else null
+        if (current != null) {
+            require(current.subscriptionId == id) { "本机订阅身份与备份不同" }
+            if (current.version > version) return false
+            if (destination.readText() == text) return true
+        }
+        writeAtomically(destination, text, id, version)
+        return true
+    }
+
     /** 校验实际写出的临时文件，在同一目录原子替换，任何校验失败都保留旧副本。 */
     private fun writeAtomically(dst: File, text: String, expectedId: Long, expectedVersion: Int): GkdNativeLoader.Loaded {
         dst.parentFile?.mkdirs()

@@ -12,6 +12,45 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SettingsSwitchTest {
+    @Test fun mayaOriginalPhotoRulesAreOptInOnBothPages() {
+        val doc = com.sheepskip.app.engine.GkdRuleDocument
+        val settings = Settings(preferences(), SELF)
+        val rules = doc.load(doc.parse(java.io.File("src/main/assets/rules_brand.json").readText())).models
+            .filter { it.pkg == "my.maya.android" && it.skipType == "feature" }
+        val group = "功能类-点击原图"
+        assertEquals(setOf(group), rules.map { it.groupName }.toSet())
+        assertEquals(1, rules.map { it.groupKey }.distinct().size)
+        assertEquals(setOf(0, 1), rules.map { it.key }.toSet())
+        val pkg = "my.maya.android"
+        assertTrue(rules.none { settings.isRuleEnabled(pkg, it) })
+        settings.setGroupEnabled(pkg, group, true)
+        assertTrue(rules.all { settings.isRuleEnabled(pkg, it) })
+        settings.setGroupEnabled(pkg, group, false)
+        assertEquals(2, rules.size)
+        rules.forEach {
+            assertFalse(settings.isRuleEnabled(it.pkg, it))
+            assertTrue(it.nativeRuleJson.orEmpty().contains("原图"))
+        }
+    }
+
+    @Test fun promotedRulesUseSplashOnlyDefaultsAndCountOnce() {
+        val doc = com.sheepskip.app.engine.GkdRuleDocument
+        val models = doc.load(doc.parse(java.io.File("src/main/assets/rules_brand.json").readText())).models
+            .filter { it.groupKey == 2027010201 }
+        val settings = Settings(preferences(), SELF)
+        assertEquals(8, models.size)
+        assertEquals(8, models.map { it.pkg }.distinct().size)
+        assertEquals(2, models.count { it.skipType == "splash" })
+        models.forEach { rule ->
+            assertEquals(rule.pkg, rule.skipType == "splash", settings.isRuleEnabled(rule.pkg, rule))
+        }
+        val own = models.map { it.copy(nativeSubscriptionId = doc.LOCAL_ID, groupName = "本地补充") }
+        val inventory = com.sheepskip.app.engine.RuleInventory.count(models.asSequence(), emptySequence(), own.asSequence())
+        assertEquals(8, inventory.total)
+        assertEquals(8, inventory.byApp.size)
+        assertEquals(8, inventory.local)
+    }
+
     @Test fun hykbCopiesHaveIndependentSwitchesAndOneEligibleWinnerAfterReload() {
         val pkg = "com.xmcy.hykb"
         val prefs = preferences()
@@ -380,6 +419,30 @@ class SettingsSwitchTest {
         assertTrue(unrelated.none { it.isHiddenBiliMiddleAd })
         assertTrue(settings.isRuleGroupEnabled(pkg, first.copy(groupKey = 15)))
         assertEquals(before, prefs.all)
+    }
+
+    @Test fun douyinAutoplayIsOptInAndEachAppKeepsItsOwnThreeSteps() {
+        val loaded = com.sheepskip.app.engine.GkdNativeLoader.load(java.io.File("src/main/assets/gkd.json5").readText())
+        val prefs = preferences()
+        val settings = Settings(prefs, SELF, hasDedicatedSplash = { true }, hasDedicatedTeen = { true },
+            hasGlobalSplash = { false }, hasGlobalSplashCandidate = { false })
+        val groups = mapOf("com.ss.android.ugc.aweme" to 40, "com.ss.android.ugc.aweme.lite" to 19)
+        for ((pkg, key) in groups) {
+            val steps = loaded.byApp.getValue(pkg).filter { it.groupKey == key }
+            assertEquals(3, steps.size)
+            assertTrue(steps.none { settings.isRuleGroupEnabled(pkg, it) })
+            settings.setAppEnabled(pkg, true)
+            settings.setGroupEnabled(pkg, steps.first().groupName, true)
+            settings.setTypeEnabledFromAppDetail(pkg, SkipType.FEATURE.key, true)
+            val graph = com.sheepskip.app.engine.GkdExecutionCatalog(listOf(loaded.subscription),
+                loaded.byApp.values.flatten() + loaded.global, li.gkd.app.rule.RuleRuntime(now = { 10_000L }),
+                { null }, settings::isRuleGroupEnabled)
+            val current = li.gkd.app.matching.ForegroundRuleSnapshot(li.gkd.app.rule.TopActivity(pkg,
+                "com.ss.android.ugc.aweme.main.MainActivity"), false, graph.summary(pkg))
+            assertEquals(listOf(1, 2, 3), current.activityRules.filter { it.g.group.key == key }.map { it.key })
+            settings.setGroupEnabled(pkg, steps.first().groupName, false)
+            assertTrue(steps.none { settings.isRuleGroupEnabled(pkg, it) })
+        }
     }
 
     @Test fun douyinPromotionDefaultsOffUntilExplicitlyEnabled() {

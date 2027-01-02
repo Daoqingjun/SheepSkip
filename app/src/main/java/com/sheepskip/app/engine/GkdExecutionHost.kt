@@ -114,7 +114,6 @@ internal class GkdExecutionHost(
     private val contentDemand = linkedMapOf<String, Boolean>()
     private var suspended = true
     private val foregroundState = GkdForegroundRuleState()
-    private val shortDramaProtection = ShortDramaSwipeProtection()
     private var appRecordSession = java.util.UUID.randomUUID().toString()
     private var activityRecordSession = appRecordSession
     @Volatile private var closed = false
@@ -130,6 +129,7 @@ internal class GkdExecutionHost(
     @Volatile private var articleHandoff: ArticleMenuHandoff? = null
     @Volatile private var articleMenuTail: ArticleMenuHandoff? = null
     private var articlePaths: CandidatePaths? = null
+    @Volatile private var autoplayHandoff: AutoplayHandoff? = null
     @Volatile private var articleFeedback: ArticleFeedback? = null
     private var queryRoot: PageNode? = null
     private var rootRequest: Job? = null
@@ -306,7 +306,6 @@ internal class GkdExecutionHost(
             val value = ForegroundRuleSnapshot(TopActivity(pkg, activity),
                 blockMatch = matchBlocked(pkg), ruleSummary = next)
             val time = runtime.now()
-            if (changed) shortDramaProtection.reset()
             if (changed || foregroundState.screenResetPending) input.invalidatePage()
             if (foregroundState.apply(runtime, currentCatalog.definitions, old, value,
                     reentered, changed, definitionsChanged, time)) {
@@ -316,6 +315,7 @@ internal class GkdExecutionHost(
             } else if (changed) {
                 activityRecordSession = java.util.UUID.randomUUID().toString()
             }
+            autoplayHandoff = null
             summary = next
             snapshot = value
             foregroundRulesFlow.value = value
@@ -989,6 +989,26 @@ internal class GkdExecutionHost(
         fun shortDramaLandscapeHome() = ShortDramaSwipeProtection.landscapeHome(value.topActivity.activityId,
             service.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE)
         context.rootCache.value = queryRootNode() ?: if (source == null) reader.query { readInlineRoot() } else null
+        // Only a new, confirmed root can carry the acknowledgement into the current run.
+        val awaitingPanel = if (autoplayHandoff == null) null else synchronized(lock) {
+            autoplayHandoff?.let { receipt ->
+                val now = android.os.SystemClock.uptimeMillis()
+                val root = context.rootCache.value
+                if (!receipt.valid(snapshot, now, work.policy.followUpWindowMillis)) {
+                    autoplayHandoff = null
+                } else if (snapshot === value && root != null && rootAllowed(input.rootEvidence) &&
+                    input.capturePackage(root.windowId) == value.topActivity.appId &&
+                    receipt.commit(value, root.packageName?.toString(), root.windowId, now, work.policy.followUpWindowMillis) {
+                        coordinator.canCommit(work.id, it)
+                    }) {
+                    autoplayHandoff = null
+                    diagnostic("native.rule", if (value.topActivity.appId == "com.coolapk.market")
+                        "coolapk_entry_committed" else "autoplay_press_committed", value.topActivity.appId,
+                        start.catalog?.identities?.get(receipt.rule)?.id, "engineRunId" to work.id, "windowId" to root.windowId)
+                }
+            }
+            autoplayHandoff?.rule
+        }
         context.queryJob = currentCoroutineContext()[Job]
         context.queryPage = start.page
         var refreshedSource: AccessibilityNodeInfo? = null
@@ -1000,21 +1020,16 @@ internal class GkdExecutionHost(
             override fun appId(node: AccessibilityNodeInfo) = node.packageName?.toString()
             override suspend fun refresh(node: AccessibilityNodeInfo) = context.refresh(node).also { refreshedSource = it }
             override suspend fun match(rule: ResolvedRule, node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+                if (rule === awaitingPanel) return null // Do not long-press again while the old window is visible.
                 queryRoute = GkdQueryRoute()
                 RunLog.countWork(com.sheepskip.app.data.DiagnosticWork.LIVE_QUERY_SUBMITTED)
                 return try {
                     val model = start.catalog?.identities?.get(rule)
                     val periodicDramaSwipe = ShortDramaSwipeProtection.applies(model, rule)
-                    if (periodicDramaSwipe) {
-                        val held = synchronized(lock) {
-                            input.page === start.page && input.isCurrentWindow(node.windowId, value.topActivity.appId) &&
-                                shortDramaProtection.blocks(node.windowId)
-                        }
-                        if (shortDramaLandscapeHome() || held) {
-                            diagnostic("native.rule", if (held) "short_drama_content_seen" else "short_drama_landscape_home",
-                                value.topActivity.appId, model?.id, "engineRunId" to work.id)
-                            return null
-                        }
+                    if (periodicDramaSwipe && shortDramaLandscapeHome()) {
+                        diagnostic("native.rule", "short_drama_landscape_home", value.topActivity.appId,
+                            model?.id, "engineRunId" to work.id)
+                        return null
                     }
                     val article = model?.let { InAppAdActionSafety.flow(it) == InAppAdActionSafety.Flow.ARTICLE } == true
                     val selectorOverride = WechatArticleEntry.forRule(model, rule)
@@ -1034,24 +1049,32 @@ internal class GkdExecutionHost(
                     val menu = article && ArticleMenuHandoff.isMenu(model, rule.parameters.preKeys)
                     val handoff = articleHandoff
                     reader.query {
-                        if (periodicDramaSwipe) {
+                        if (periodicDramaSwipe && ShortDramaSwipeProtection.knownSelector(rule)) {
                             val evidence = synchronized(lock) { input.rootEvidence }
                             val root = exclusionRoot()
                             val window = root.windowId
                             val markerSeen = ShortDramaSwipeProtection.markers.any { selector ->
                                 context.querySelfOrSelector(root, selector, rule.matchOptions)?.let { it.windowId == window } == true
                             }
+                            val card = if (markerSeen) null else ShortDramaSwipeProtection.detect(root, context.queryNodes)
+                            val target = card?.let {
+                                context.queryRule(rule, it.node, coordinator.diagnostics, exclusionRoot = { root },
+                                    selectorOverride = ShortDramaSwipeProtection.cardSelector)
+                            }
                             synchronized(lock) {
                                 if (!rootAllowed(evidence) || window != node.windowId ||
-                                    !input.isCurrentWindow(window, value.topActivity.appId))
+                                    !input.isCurrentWindow(window, value.topActivity.appId) ||
+                                    (target != null && target.windowId != window))
                                     throw MatchQueryIncomplete(MatchQueryIncompleteReason.RootUnavailable)
-                                if (markerSeen) shortDramaProtection.remember(window)
                             }
-                            if (markerSeen) {
-                                diagnostic("native.rule", "short_drama_content_seen", value.topActivity.appId,
-                                    model?.id, "engineRunId" to work.id)
-                                return@query null
+                            val reason = when {
+                                markerSeen -> "short_drama_content_seen"
+                                card == null -> "short_drama_no_ad_card"
+                                target == null -> "short_drama_excluded"
+                                else -> card.reason
                             }
+                            diagnostic("native.rule", reason, value.topActivity.appId, model?.id, "engineRunId" to work.id)
+                            return@query target
                         }
                         val tail = if (menu && !forced && !rule.isPriority() &&
                             ArticleFeedback.step(model, rule) != null) articleMenuTail else null
@@ -1115,8 +1138,15 @@ internal class GkdExecutionHost(
                                     }
                                 }
                             } else null
-                            // Only the remaining article exclusions need the window root.
-                            val target = context.queryRule(rule, node, coordinator.diagnostics,
+                            // The menu row can be a sibling of the event source. Never search the previous window.
+                            val searchNode = if (model?.pkg == "com.coolapk.market" &&
+                                (coolapkFeedStep(model, rule) ?: 0) > 0 && (node === source || node === refreshedSource)) {
+                                exclusionRoot().also {
+                                    if (it.windowId != node.windowId || it.packageName?.toString() != model.pkg)
+                                        throw MatchQueryIncomplete(MatchQueryIncompleteReason.RootUnavailable)
+                                }
+                            } else node
+                            val target = context.queryRule(rule, searchNode, coordinator.diagnostics,
                                 exclusionRoot = if (article) ::exclusionRoot else null,
                                 batchTextExclusions = menu && model?.key == 25,
                                 selectorOverride = selectorOverride)
@@ -1190,6 +1220,24 @@ internal class GkdExecutionHost(
                     return ActionResult("none", false)
                 }
                 val screen = li.gkd.app.util.ScreenUtils.snapshot(includeComparisons = RunLog.isEnabled())
+                if (ComicAdSwipe.applies(model, rule)) {
+                    val before = android.graphics.Rect().also(node::getBoundsInScreen)
+                    val sameAd = reader.query {
+                        reader.read(coordinator.policy.value.rootWaitMillis, block = {
+                            val copy = AccessibilityNodeInfo.obtain(node)
+                            try {
+                                copy.refresh() && copy.windowId == node.windowId && copy.packageName?.toString() == model.pkg &&
+                                    android.graphics.Rect().also(copy::getBoundsInScreen) == before &&
+                                    ComicAdSwipe.valid(top.activityId, copy.isVisibleToUser, copy.contentDescription?.toString(),
+                                        before.left, before.top, before.right, before.bottom, screen.size.width, screen.size.height)
+                            } finally { copy.recycle() }
+                        })
+                    }
+                    if (!sameAd) {
+                        diagnostic("native.action", "comic_ad_changed", top.appId, model.id, "engineRunId" to work.id)
+                        return ActionResult("none", false)
+                    }
+                }
                 if (ShortDramaSwipeProtection.applies(model, rule) &&
                     ShortDramaSwipeProtection.landscapeHome(top.activityId, screen.size.width > screen.size.height)) {
                     diagnostic("native.action", "short_drama_landscape_home", top.appId, model.id,
@@ -1378,6 +1426,7 @@ internal class GkdExecutionHost(
                         articleMenuTail = null
                         articlePaths = null
                         articleFeedback = null
+                        autoplayHandoff = null // A newer success always supersedes a pending prerequisite.
                         if (input.page === start.page && input.foreground.pending == null &&
                             coordinator.canCommit(work.id, rule)) {
                             rule.trigger()
@@ -1386,6 +1435,11 @@ internal class GkdExecutionHost(
                             if (entry) articleHandoff = ArticleMenuHandoff(start.page, target.windowId, committedAt,
                                 coordinator.policy.value.followUpWindowMillis)
                             if (WechatArticleEntry.directEntry(model, rule)) articleMenuTail = articleHandoff
+                        } else if (input.page !== start.page && snapshot === value && !closed && !suspended &&
+                            allowed() && input.foreground.pending == null && !foregroundState.screenResetPending &&
+                            input.foreground.confirmed.appId == value.topActivity.appId && revision == settings.revision.intValue) {
+                            autoplayHandoff = AutoplayHandoff.capture(model, rule, result, value, target.windowId,
+                                android.os.SystemClock.uptimeMillis())
                         }
                     }
                     // Always associate a physical result with the captured execution owner,
@@ -1423,6 +1477,7 @@ internal class GkdExecutionHost(
     fun rulesChanged() {
         synchronized(lock) {
             definitionGeneration = Any()
+            autoplayHandoff = null
             revision = -1
             contentDemand.clear()
             input.windowEvidenceChanged()
@@ -1463,6 +1518,7 @@ internal class GkdExecutionHost(
             articleMenuTail = null
             articlePaths = null
             articleFeedback = null
+            autoplayHandoff = null
             rootRequest?.cancel()
         }
         resume()
@@ -1495,6 +1551,7 @@ internal class GkdExecutionHost(
             articleMenuTail = null
             articlePaths = null
             articleFeedback = null
+            autoplayHandoff = null
             rootRequest?.cancel()
             coordinator.invalidate(MatchInvalidationReason.ScreenOff)
         }

@@ -42,11 +42,11 @@ class ServiceDocumentIntegrationTest {
         val source = File("src/main/java/com/sheepskip/app/data/RuleBackup.kt").readText()
         val write = source.substring(source.indexOf("    fun writeDocument("), source.indexOf("    fun readDocument("))
         assertTrue(write.contains("openOutputStream(uri, \"wt\")"))
-        assertTrue(write.contains("?: throw java.io.IOException"))
+        assertTrue(write.contains("?: throw IOException"))
         assertTrue(write.indexOf("output.use") < write.indexOf("return summary"))
         val ui = File("src/main/java/com/sheepskip/app/ui/pages/RulesPage.kt").readText()
-        assertTrue(ui.contains("backup.writeDocument(uri, store.nativeRulesText(), settings)"))
-        assertTrue(ui.contains("backup.readDocument(uri)"))
+        assertTrue(ui.contains("RuleBackup.writeDocument(context, uri, store.nativeRulesText(), settings, selected)"))
+        assertTrue(ui.contains("RuleBackup.readDocument(context, uri)"))
         assertFalse(ui.contains("openOutputStream(uri)?.use"))
     }
 }

@@ -4,7 +4,16 @@ import android.content.Context
 import com.sheepskip.app.engine.ActionKind
 import com.sheepskip.app.engine.GkdRuleDocument
 import com.sheepskip.app.engine.LttNativeImport
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.*
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.util.zip.ZipEntry
+import java.io.File
+import java.io.OutputStream
+import java.util.zip.CRC32
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 import com.sheepskip.app.engine.Rule
 import com.sheepskip.app.engine.RuleCategory
 import com.sheepskip.app.engine.RuleRepository
@@ -15,189 +24,309 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/**
- * 规则的本地导出备份与导入。
- *
- * 导出内容: 自学习规则 + 手动规则 + 分类开关配置 + 统计,
- * 打包成一个 JSON 文件 (通过 SAF 写到用户选择的位置, 如「下载」目录)。
- * 导入时: 合并或覆盖, 并恢复分类开关。
- */
-class RuleBackup(private val context: Context) {
-
-    companion object {
-        const val FILE_VERSION = 2
-        const val MIME = "application/json"
-        /** TXT/JSON share the same content parser; only an explicit BOM selects UTF-16. */
-        internal fun decodeDocument(bytes: ByteArray): String {
-            val charset = when {
-                bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
-                bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
-                else -> Charsets.UTF_8
-            }
-            return charset.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
-                .removePrefix("\uFEFF").also { require(it.isNotBlank()) { "规则文档为空" } }
-        }
-
-        internal fun knownPackages(snapshot: RuleRepository.NativeSnapshot): Set<String> = buildSet {
-            val subscriptions = snapshot.sources.map { it.subscription } +
-                listOfNotNull(snapshot.brand?.subscription, snapshot.local?.subscription)
-            for (subscription in subscriptions) {
-                subscription.apps.mapTo(this) { it.id }
-                for (group in subscription.globalGroups) {
-                    group.apps.orEmpty().mapTo(this) { it.id }
-                    for (rule in group.rules) rule.apps.orEmpty().mapTo(this) { it.id }
-                }
-            }
-            snapshot.models.mapTo(this) { it.pkg }
-            remove("")
-        }
+/** User-selected rule exports and portable data backup via the Storage Access Framework. */
+internal object RuleBackup {
+    enum class Scope(val title: String, val mime: String = "application/json", val extension: String = "json") {
+        LOCAL("导出本地规则"), ALL("导出所有规则"), FULL("导出全部数据", "application/zip", "zip")
     }
 
-    data class Summary(
-        val learned: Int,
-        val user: Int,
-        val settings: Int,
-        val exportedAt: Long
-    )
+    const val FILE_VERSION = 3
+    private const val RULES_ENTRY = "rules.json"
+    private const val SETTINGS_ENTRY = "settings.json"
+    private const val MAX_DOCUMENT_BYTES = 64 * 1024 * 1024
 
-    /**
-     * 生成备份 JSON 文本。
-     */
-    fun buildBackup(
-        nativeRulesText: String,
-        settings: Settings
-    ): Pair<String, Summary> {
+    /** TXT/JSON share the same content parser; only an explicit BOM selects UTF-16. */
+    internal fun decodeDocument(bytes: ByteArray): String {
+        val charset = when {
+            bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE
+            bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() -> Charsets.UTF_16BE
+            else -> Charsets.UTF_8
+        }
+        return charset.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+            .removePrefix("\uFEFF").also { require(it.isNotBlank()) { "规则文档为空" } }
+    }
+
+    internal fun knownPackages(snapshot: RuleRepository.NativeSnapshot): Set<String> = buildSet {
+        val subscriptions = snapshot.sources.map { it.subscription } +
+            listOfNotNull(snapshot.brand?.subscription, snapshot.local?.subscription)
+        for (subscription in subscriptions) {
+            subscription.apps.mapTo(this) { it.id }
+            for (group in subscription.globalGroups) {
+                group.apps.orEmpty().mapTo(this) { it.id }
+                for (rule in group.rules) rule.apps.orEmpty().mapTo(this) { it.id }
+            }
+        }
+        snapshot.models.mapTo(this) { it.pkg }
+        remove("")
+    }
+
+    /** Called on IO dispatcher. The backup stores definitions and portable preferences only. */
+    fun writeDocument(context: Context, uri: android.net.Uri, nativeRulesText: String, settings: Settings, scope: Scope): String {
         val native = GkdRuleDocument.load(GkdRuleDocument.parse(nativeRulesText))
-        val learned = native.models.distinctBy { it.pkg to it.id }.filter { it.source == RuleSource.LEARNED }
-        val user = native.models.distinctBy { it.pkg to it.id }.filter { it.source != RuleSource.LEARNED }
-        val now = System.currentTimeMillis()
-        val root = JSONObject()
-        root.put("app", "sheepskip")
-        root.put("formatVersion", FILE_VERSION)
-        root.put("exportedAt", now)
-        root.put("exportedAtText", SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(now)))
-
-        root.put("rules", JSONObject(native.document.toString()))
-
-        // 分类开关配置
-        val s = JSONObject()
-        s.put("gkdSplash", settings.gkdSplash)
-        s.put("gkdPopup", settings.gkdPopup)
-        s.put("gkdInapp", settings.gkdInapp)
-        s.put("lttEnabled", settings.lttEnabled)
-        s.put("learningEnabled", settings.learningEnabled)
-        s.put("recordEnabled", settings.recordEnabled)
-        s.put("vibrateEnabled", settings.vibrateEnabled)
-        s.put("toastEnabled", settings.toastEnabled)
-        s.put("fluidCloudEnabled", settings.fluidCloudEnabled)
-        s.put("toastText", settings.toastText)
-        s.put("themeMode", settings.themeMode)
-        root.put("settings", s)
-
-        // 已禁用的细分场景 / 类型
-        /*
-         * 分组黑名单从 2026-11-18 起改为**按应用**存（disabled_groups_<pkg>），
-         * 没有「全局分组」这个概念了，所以不再导出 disabledGroups。
-         * 旧备份里的这个字段仍能解析（见 parseBackup），只是不再写回。
-         */
-        root.put("disabledTypes", JSONArray(settings.disabledTypeKeys().toList()))
-        // 默认关闭的类型 (权限弹窗) 里被显式打开的那些, 也要一起备份, 否则换机后权限类会退回默认关
-        root.put("enabledTypes", JSONArray(settings.enabledTypeKeys().toList()))
-
-        val summary = Summary(learned.size, user.size, s.length(), now)
-        return root.toString(2) to summary
-    }
-
-    /** Called on IO dispatcher. A provider returning null is a failure, never an exported backup. */
-    fun writeDocument(uri: android.net.Uri, nativeRulesText: String, settings: Settings): Summary {
-        val (text, summary) = buildBackup(nativeRulesText, settings)
+        val packages = native.models.mapTo(hashSetOf()) { it.pkg }
+        val configs = if (scope == Scope.LOCAL) null else settings.backupAuxSources()
+        val rules = buildJsonObject {
+            put("app", "sheepskip")
+            put("formatVersion", FILE_VERSION)
+            put("exportedAt", System.currentTimeMillis())
+            put("scope", scope.name)
+            put("rules", native.document)
+            put("switches", settings.backupPreferences(full = false, packages = packages.takeIf { scope == Scope.LOCAL },
+                localRuleKeys = native.models.mapTo(hashSetOf()) { "${it.pkg}|${it.id}" }))
+            if (configs != null) {
+                put("auxSources", configs)
+                put("sourceRules", BackupRuleSources.build(context, configs))
+            }
+        }
         val output = context.contentResolver.openOutputStream(uri, "wt")
-            ?: throw java.io.IOException("无法打开目标文档")
-        output.use { it.write(text.toByteArray(Charsets.UTF_8)); it.flush() }
+            ?: throw IOException("无法打开目标文档")
+        output.use { stream ->
+            if (scope == Scope.FULL) ZipOutputStream(stream.buffered()).use { zip ->
+                writeEntry(zip, RULES_ENTRY, rules)
+                writeEntry(zip, SETTINGS_ENTRY, buildJsonObject {
+                    put("app", "sheepskip")
+                    put("formatVersion", FILE_VERSION)
+                    put("preferences", settings.backupPreferences(full = true))
+                    put("overlayPositions", RuleBackupPreferences.exportOverlay(
+                        context.getSharedPreferences("overlay_positions", Context.MODE_PRIVATE).all))
+                })
+            } else stream.write(rules.toString().toByteArray(Charsets.UTF_8))
+        }
+        val summary = when (scope) {
+            Scope.LOCAL -> "导出成功，已保存 ${native.models.distinctBy { it.pkg to it.id }.size} 条本地规则及开关"
+            Scope.ALL -> "导出成功，已保存所有规则及开关"
+            Scope.FULL -> "导出成功，已保存全部规则和应用设置"
+        }
         return summary
     }
 
-    /** Called on IO dispatcher; accept UTF-8 and BOM-marked UTF-16, regardless of extension. */
-    fun readDocument(uri: android.net.Uri): String {
-        val input = context.contentResolver.openInputStream(uri)
-            ?: throw java.io.IOException("无法打开规则文档")
-        return input.use { decodeDocument(it.readBytes()) }
+    private fun writeEntry(zip: ZipOutputStream, name: String, value: JsonObject) {
+        zip.putNextEntry(ZipEntry(name))
+        zip.write(value.toString().toByteArray(Charsets.UTF_8))
+        zip.closeEntry()
     }
 
-    /** 备份文件名: 羊跳跳-规则备份-20260101-120000.json */
-    fun suggestedFileName(): String {
+    data class Input(val rules: String?, val settings: String? = null, val issues: List<String> = emptyList())
+
+    fun readDocument(context: Context, uri: android.net.Uri): Input {
+        val input = context.contentResolver.openInputStream(uri) ?: throw IOException("无法打开规则文档")
+        return input.buffered().use { readInput(it, context.cacheDir) }
+    }
+
+    internal fun readInput(input: InputStream, tempDirectory: File? = null): Input {
+        val stream = if (input.markSupported()) input else input.buffered()
+        stream.mark(4)
+        val zipSignature = stream.read() == 'P'.code && stream.read() == 'K'.code
+        stream.reset()
+        if (!zipSignature) return Input(decodeDocument(readLimited(stream, MAX_DOCUMENT_BYTES)))
+        var rules: String? = null
+        var settings: String? = null
+        var remaining = MAX_DOCUMENT_BYTES
+        val issues = mutableListOf<String>()
+        val seen = hashSetOf<String>()
+        val temp = File.createTempFile("sheepskip-import-", ".zip", tempDirectory)
+        try {
+            temp.outputStream().use { copyLimited(stream, it, MAX_DOCUMENT_BYTES) }
+            ZipFile(temp).use { zip ->
+                for (entry in zip.entries()) {
+                    if (entry.name !in setOf(RULES_ENTRY, SETTINGS_ENTRY) || entry.isDirectory) continue
+                    if (!seen.add(entry.name)) {
+                        issues += "${entry.name}：备份条目重复"
+                        continue
+                    }
+                    runCatching {
+                        require(entry.size in 0..remaining.toLong()) { "备份条目超过可读取大小" }
+                        val bytes = zip.getInputStream(entry).use { readLimited(it, remaining) }
+                        remaining -= bytes.size
+                        require(CRC32().apply { update(bytes) }.value == entry.crc) { "备份条目校验失败" }
+                        decodeDocument(bytes)
+                    }.onSuccess {
+                        if (entry.name == RULES_ENTRY) rules = it else settings = it
+                    }.onFailure { issues += "${entry.name}：${it.message ?: "无法读取此条目"}" }
+                }
+            }
+        } finally {
+            temp.delete()
+        }
+        require(seen.isNotEmpty()) { issues.firstOrNull() ?: "ZIP 内没有羊跳跳备份数据" }
+        for (missing in setOf(RULES_ENTRY, SETTINGS_ENTRY) - seen) issues += "$missing：备份中缺少此条目"
+        return Input(rules, settings, issues)
+    }
+
+    private fun readLimited(input: InputStream, limit: Int): ByteArray = ByteArrayOutputStream().let {
+        copyLimited(input, it, limit)
+        it.toByteArray()
+    }
+
+    private fun copyLimited(input: InputStream, output: OutputStream, limit: Int) {
+        val buffer = ByteArray(8192)
+        var remaining = limit
+        while (true) {
+            val count = input.read(buffer)
+            if (count == -1) return
+            if (count > remaining) throw IOException("备份超过可读取大小")
+            output.write(buffer, 0, count)
+            remaining -= count
+        }
+    }
+
+    fun suggestedFileName(scope: Scope): String {
         val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.getDefault()).format(Date())
-        return "羊跳跳-规则备份-$ts.json"
+        return "羊跳跳-${scope.title.removePrefix("导出")}-$ts.${scope.extension}"
     }
 
-    /**
-     * 解析备份文件。
-     * @return 解析结果, 失败时抛异常
-     */
-    fun parseBackup(text: String, knownPackages: Set<String> = emptySet()): Parsed {
+    fun parseBackup(input: Input, knownPackages: Set<String>): Parsed {
+        val issues = input.issues.toMutableList()
+        val zip = input.settings != null || input.issues.isNotEmpty()
+        val parsed = input.rules?.let { text ->
+            runCatching { parseRulesDocument(text, knownPackages) }.getOrElse {
+                if (!zip) throw it
+                issues += "rules.json：${it.message.orEmpty().take(180)}"
+                null
+            }
+        } ?: Parsed(sourceLabel = "羊跳跳完整备份")
+        val settings = input.settings?.let { raw ->
+            runCatching {
+                val root = GkdRuleDocument.parse(raw)
+                require(checkVersion(root) == FILE_VERSION && root.containsKey("preferences")) { "设置备份格式有误" }
+                RuleBackupPreferences.parse(root["preferences"], full = true, issues) to
+                    RuleBackupPreferences.parseOverlay(root["overlayPositions"], issues)
+            }.onFailure { issues += "settings.json：${it.message.orEmpty().take(180)}" }.getOrNull()
+        }
+        return parsed.copy(appSettings = parsed.appSettings + settings?.first.orEmpty(),
+            overlayPositions = settings?.second.orEmpty(), issues = parsed.issues + issues)
+    }
+
+    private fun checkVersion(json: JsonObject): Int {
+        val version = json["formatVersion"]?.jsonPrimitive?.int ?: 1
+        require((json["app"] as? JsonPrimitive)?.content == "sheepskip" && version in 1..FILE_VERSION) {
+            "不支持的规则或备份格式"
+        }
+        return version
+    }
+
+    private fun parseRulesDocument(text: String, knownPackages: Set<String>): Parsed {
         val content = text.removePrefix("\uFEFF")
         val json = runCatching { GkdRuleDocument.parse(content) }.getOrNull()
-        if (json == null || (!GkdRuleDocument.isNative(json) && json["app"]?.jsonPrimitive?.content != "sheepskip")) {
+        if (json == null || (!GkdRuleDocument.isNative(json) && (json["app"] as? JsonPrimitive)?.content != "sheepskip")) {
             val result = LttNativeImport.parse(content, knownPackages)
             val models = GkdRuleDocument.load(result.document).models.distinctBy { it.pkg to it.id }
-            return Parsed(emptyList(), models, result.document.toString(), null, emptySet(), emptySet(),
-                formatVersion = FILE_VERSION, sourceLabel = "李跳跳规则库", issues = result.issues, notices = result.notices)
+            return Parsed(models, result.document.toString(), sourceLabel = "李跳跳规则库",
+                issues = result.issues, notices = result.notices)
         }
         val direct = GkdRuleDocument.isNative(json)
-        val root = if (direct) JSONObject() else JSONObject(json.toString())
-        if (!direct) require(root.optString("app") == "sheepskip" &&
-            root.optInt("formatVersion", 1) in 1..FILE_VERSION) { "不支持的规则或备份格式" }
-        val document = when {
-            direct -> json
-            root.has("rules") -> GkdRuleDocument.parse(root.getJSONObject("rules").toString())
-            else -> GkdRuleDocument.fromModels(parseRules(root.optJSONArray("learnedRules")) +
-                parseRules(root.optJSONArray("userRules")))
-        }
-        val models = GkdRuleDocument.load(document).models.distinctBy { it.pkg to it.id }
-        val learned = models.filter { it.source == RuleSource.LEARNED }
-        val user = models.filter { it.source != RuleSource.LEARNED }
-        val s = root.optJSONObject("settings")
-        val disabledGroups = root.optJSONArray("disabledGroups")
-            ?.let { a -> (0 until a.length()).map { a.getString(it) } }?.toSet() ?: emptySet()
-        val disabledTypes = root.optJSONArray("disabledTypes")
-            ?.let { a -> (0 until a.length()).map { a.getString(it) } }?.toSet() ?: emptySet()
-        val enabledTypes = root.optJSONArray("enabledTypes")
-            ?.let { a -> (0 until a.length()).map { a.getString(it) } }?.toSet() ?: emptySet()
+        val version = if (direct) FILE_VERSION else checkVersion(json)
+        val scope = if (!direct && version == FILE_VERSION) {
+            Scope.entries.firstOrNull { it.name == (json["scope"] as? JsonPrimitive)?.content }
+                ?: error("备份范围有误")
+        } else null
+        val issues = mutableListOf<String>()
+        val damaged = mutableSetOf<Pair<String, Int>>()
+        val document = runCatching {
+            when {
+                direct -> GkdRuleDocument.checkImport(json, issues, "GKD 规则库", damaged)
+                "rules" in json -> {
+                    val entry = json.getValue("rules")
+                    val rules = if (entry is JsonPrimitive && entry.isString) GkdRuleDocument.parse(entry.content)
+                        else entry as? JsonObject ?: error("规则数据应为对象")
+                    GkdRuleDocument.checkImport(rules, issues, "本地规则", damaged)
+                }
+                version < FILE_VERSION -> {
+                    val legacy = listOf("learnedRules", "userRules").flatMap { key ->
+                        val entry = json[key]
+                        when (entry) {
+                            null -> emptyList()
+                            is JsonArray -> parseRules(JSONArray(entry.toString()), issues, key)
+                            else -> { issues += "$key：应为数组"; emptyList() }
+                        }
+                    }.distinctBy { it.pkg to it.id }
+                    GkdRuleDocument.load(runCatching { GkdRuleDocument.fromModels(legacy) }.getOrElse {
+                        val valid = legacy.filter { rule ->
+                            runCatching { GkdRuleDocument.fromModels(listOf(rule)) }.onFailure {
+                                issues += "${rule.pkg} / ${rule.id}：${it.message.orEmpty().take(180)}"
+                            }.isSuccess
+                        }
+                        GkdRuleDocument.fromModels(valid)
+                    })
+                }
+                else -> error("备份中缺少规则数据")
+            }
+        }.onFailure { issues += "规则数据：${it.message.orEmpty().take(180)}" }.getOrNull()
+        val models = document?.models.orEmpty().distinctBy { it.pkg to it.id }
+        val packages = models.mapTo(hashSetOf()) { it.pkg }
         return Parsed(
-            learned = learned,
-            user = user,
-            nativeRulesText = document.toString(),
-            settings = s,
-            disabledGroups = disabledGroups,
-            disabledTypes = disabledTypes,
-            enabledTypes = enabledTypes,
-            exportedAt = root.optLong("exportedAt", 0L),
-            formatVersion = root.optInt("formatVersion", 1),
-            sourceLabel = if (direct) "GKD 规则库" else "羊跳跳备份"
+            models = models,
+            nativeRulesText = document?.document?.toString(),
+            switches = if (version < FILE_VERSION) {
+                val ltt = (json["settings"] as? JsonObject)?.get("lttEnabled")
+                RuleBackupPreferences.parse(ltt?.let { JsonObject(mapOf("cat_ltt" to it)) }, full = false, issues)
+            } else RuleBackupPreferences.parse(json["switches"], full = false, issues).filterKeys { key ->
+                scope != Scope.LOCAL || packages.isNotEmpty() && RuleBackupPreferences.withinLocalScope(key, packages)
+            },
+            appSettings = if (version < FILE_VERSION) parseLegacySettings(json["settings"], issues) else emptyMap(),
+            disabledTypes = if (version < FILE_VERSION) legacyTypeKeys(json["disabledTypes"], "已关闭分类", issues) else emptySet(),
+            enabledTypes = if (version < FILE_VERSION) legacyTypeKeys(json["enabledTypes"], "已开启分类", issues) else emptySet(),
+            sources = BackupRuleSources.parse(json["sourceRules"], issues),
+            auxSources = BackupRuleSources.configs(json["auxSources"], issues),
+            damagedGroups = damaged,
+            localScope = scope == Scope.LOCAL,
+            sourceLabel = if (direct) "GKD 规则库" else when (scope) {
+                Scope.LOCAL -> "羊跳跳本地规则"
+                Scope.ALL -> "羊跳跳所有规则"
+                Scope.FULL -> "羊跳跳完整备份"
+                null -> "羊跳跳旧版备份"
+            },
+            issues = issues,
         )
     }
 
     data class Parsed(
-        val learned: List<Rule>,
-        val user: List<Rule>,
-        val nativeRulesText: String,
-        val settings: JSONObject?,
-        val disabledGroups: Set<String>,
-        val disabledTypes: Set<String>,
-        /** 默认关闭的类型里被显式打开的 */
+        val models: List<Rule> = emptyList(),
+        val nativeRulesText: String? = null,
+        val switches: Map<String, Any> = emptyMap(),
+        val appSettings: Map<String, Any> = emptyMap(),
+        val overlayPositions: Map<String, Float> = emptyMap(),
+        val disabledTypes: Set<String> = emptySet(),
         val enabledTypes: Set<String> = emptySet(),
-        val exportedAt: Long = 0L,
-        val formatVersion: Int,
+        val sources: List<BackupRuleSources.Source> = emptyList(),
+        val auxSources: BackupRuleSources.Configs? = null,
+        val damagedGroups: Set<Pair<String, Int>> = emptySet(),
+        val localScope: Boolean = false,
         val sourceLabel: String,
         val issues: List<String> = emptyList(),
         val notices: List<String> = emptyList(),
-    )
+    ) {
+        val hasData get() = models.isNotEmpty() || switches.isNotEmpty() || appSettings.isNotEmpty() || overlayPositions.isNotEmpty() ||
+            disabledTypes.isNotEmpty() || enabledTypes.isNotEmpty() || sources.isNotEmpty() ||
+            auxSources?.let { !it.partial || it.values.isNotEmpty() } == true
+    }
 
-    private fun parseRules(arr: JSONArray?): List<Rule> {
-        if (arr == null) return emptyList()
-        val out = mutableListOf<Rule>()
-        for (i in 0 until arr.length()) {
-            val o = arr.getJSONObject(i)
+    private fun legacyTypeKeys(raw: JsonElement?, label: String, issues: MutableList<String>): Set<String> {
+        if (raw == null) return emptySet()
+        if (raw !is JsonArray) { issues += "$label：应为数组"; return emptySet() }
+        return raw.mapIndexedNotNull { index, item ->
+            (item as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?.takeIf { it.substringBefore('|').isNotBlank() && it.substringAfter('|', "").isNotBlank() }
+                ?: run { issues += "$label / 第 ${index + 1} 项：分类标识无效"; null }
+        }.toSet()
+    }
+
+    private fun parseLegacySettings(raw: JsonElement?, issues: MutableList<String>): Map<String, Any> {
+        if (raw == null) return emptyMap()
+        if (raw !is JsonObject) { issues += "旧版应用设置：应为对象"; return emptyMap() }
+        val appKeys = mapOf("recordEnabled" to "record", "vibrateEnabled" to "vibrate", "toastEnabled" to "toast_enabled",
+            "fluidCloudEnabled" to "fluid_cloud_enabled", "toastText" to "toast_text", "themeMode" to "theme_mode")
+        val migrated = raw.mapNotNull { (old, value) -> appKeys[old]?.let { it to value } }.toMap()
+        return RuleBackupPreferences.parse(JsonObject(migrated), full = true, issues)
+    }
+
+    private fun parseRules(arr: JSONArray, issues: MutableList<String>, label: String): List<Rule> =
+        (0 until arr.length()).mapNotNull { i ->
+            runCatching { parseLegacyRule(arr.getJSONObject(i), i) }
+                .onFailure { issues += "$label / 第 ${i + 1} 条：${it.message.orEmpty().take(180)}" }.getOrNull()
+        }
+
+    private fun parseLegacyRule(o: JSONObject, i: Int): Rule {
             val rule = Rule(
                 id = o.optString("id", "imported:$i:${System.currentTimeMillis()}"),
                 source = runCatching { RuleSource.valueOf(o.optString("src", "LEARNED")) }
@@ -251,49 +380,59 @@ class RuleBackup(private val context: Context) {
             require(rule.matchSelector.isNotBlank() || pointRule) { "旧备份第 ${i + 1} 条规则缺少匹配条件" }
             rule.compile()
             require(rule.valid) { "旧备份规则无效：${rule.id}" }
-            out.add(rule)
-        }
-        return out
+            return rule
     }
 
-    /**
-     * 应用导入结果。
-     * @param replace true = 覆盖现有规则; false = 合并 (按 id 去重)
-     */
-    fun applyBackup(parsed: Parsed, settings: Settings, replace: Boolean) {
-        if (replace) {
-            settings.setTypeEnabledBulk(parsed.disabledTypes, disabled = true)
-        } else {
-            // 合并: 现有禁用项 + 导入项
-            val merged = settings.disabledTypeKeys().toMutableSet()
-            merged.addAll(parsed.disabledTypes)
-            settings.setTypeEnabledBulk(merged, disabled = true)
+    data class Imported(val rules: Int, val settings: Int, val sources: Int, val issues: List<String>,
+                        val notices: List<String>) {
+        val hasData get() = rules + settings + sources > 0
+        val message get() = if (hasData) "导入成功 · 本地规则 $rules 条 · 设置 $settings 项 · 订阅 $sources 份"
+            else "未导入任何数据"
+    }
+
+    fun applyBackup(context: Context, parsed: Parsed, settings: Settings, store: Store, repo: RuleRepository): Imported {
+        val issues = parsed.issues.toMutableList()
+        val notices = parsed.notices.toMutableList()
+        fun <T> restore(label: String, action: () -> T): T? = runCatching(action)
+            .onFailure { issues += "$label：${it.message.orEmpty().take(180)}" }.getOrNull()
+        val rules = if (parsed.models.isEmpty()) 0 else restore("本地规则") {
+            store.importNativeRules(checkNotNull(parsed.nativeRulesText), parsed.damagedGroups, issues)
+        } ?: 0
+        var savedSettings = 0
+        val packages = parsed.models.mapTo(hashSetOf()) { it.pkg }.takeIf { parsed.localScope }
+        restore("规则开关") {
+            settings.restoreBackupPreferences(parsed.switches, packages,
+                parsed.models.mapTo(hashSetOf()) { "${it.pkg}|${it.id}" })
+            if (parsed.disabledTypes.isNotEmpty()) settings.setTypeEnabledBulk(parsed.disabledTypes, disabled = true)
+            if (parsed.enabledTypes.isNotEmpty()) settings.setTypeEnabledBulk(parsed.enabledTypes, disabled = false)
+            savedSettings += parsed.switches.size + parsed.disabledTypes.size + parsed.enabledTypes.size
         }
-        // 显式打开过的权限类: 备份里带了就恢复 (这是用户自己点开的选择, 不能丢)
-        if (parsed.enabledTypes.isNotEmpty()) {
-            settings.setTypeEnabledBulk(parsed.enabledTypes, disabled = false)
+        parsed.auxSources?.takeIf { !it.partial || it.values.isNotEmpty() }?.let {
+            restore("辅助订阅源设置") {
+                settings.restoreBackupAuxSources(it.values, it.partial)
+                savedSettings++
+            }
         }
-        parsed.settings?.let { s ->
-            s.optBoolean("gkdSplash", settings.gkdSplash).takeIf { s.has("gkdSplash") }
-                ?.let { settings.gkdSplash = it }
-            s.optBoolean("gkdPopup", settings.gkdPopup).takeIf { s.has("gkdPopup") }
-                ?.let { settings.gkdPopup = it }
-            s.optBoolean("gkdInapp", settings.gkdInapp).takeIf { s.has("gkdInapp") }
-                ?.let { settings.gkdInapp = it }
-            s.optBoolean("lttEnabled", settings.lttEnabled).takeIf { s.has("lttEnabled") }
-                ?.let { settings.lttEnabled = it }
-            s.optBoolean("learningEnabled", settings.learningEnabled).takeIf { s.has("learningEnabled") }
-                ?.let { settings.learningEnabled = it }
-            s.optBoolean("recordEnabled", settings.recordEnabled).takeIf { s.has("recordEnabled") }
-                ?.let { settings.recordEnabled = it }
-            s.optBoolean("vibrateEnabled", settings.vibrateEnabled).takeIf { s.has("vibrateEnabled") }
-                ?.let { settings.vibrateEnabled = it }
-            s.optBoolean("toastEnabled", settings.toastEnabled).takeIf { s.has("toastEnabled") }
-                ?.let { settings.toastEnabled = it }
-            s.optBoolean("fluidCloudEnabled", settings.fluidCloudEnabled).takeIf { s.has("fluidCloudEnabled") }
-                ?.let { settings.fluidCloudEnabled = it }
-            s.optString("toastText", "").takeIf { it.isNotEmpty() }?.let { settings.toastText = it }
-            s.optString("themeMode", "").takeIf { it.isNotEmpty() }?.let { settings.themeMode = it }
+        val sources = parsed.sources.sortedBy { it.slot == "main" }.count { source ->
+            restore(source.slot) {
+                BackupRuleSources.restore(context, settings, source).also { used ->
+                    if (!used) notices += "${source.slot}：已使用本机较新规则"
+                }
+            } == true
         }
+        if (sources > 0 || parsed.auxSources != null || "sub_enabled" in parsed.switches) {
+            restore("重新加载订阅") { repo.reload() }
+        }
+        restore("应用设置") {
+            settings.restoreBackupPreferences(parsed.appSettings)
+            savedSettings += parsed.appSettings.size
+        }
+        if (parsed.overlayPositions.isNotEmpty()) restore("悬浮控件位置") {
+            val editor = context.getSharedPreferences("overlay_positions", Context.MODE_PRIVATE).edit()
+            parsed.overlayPositions.forEach { (key, value) -> editor.putFloat(key, value) }
+            check(editor.commit()) { "无法保存悬浮控件位置" }
+            savedSettings += parsed.overlayPositions.size
+        }
+        return Imported(rules, savedSettings, sources, issues, notices)
     }
 }

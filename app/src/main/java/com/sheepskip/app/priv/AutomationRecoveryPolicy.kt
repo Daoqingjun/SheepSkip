@@ -8,8 +8,10 @@ internal class AutomationRecoveryPolicy {
 
     @Synchronized fun reset() { retries = 0 }
 
+    class ChannelStartFailure(cause: Throwable) : Exception(cause.message, cause)
+
     @Synchronized fun nextDelay(error: Throwable, allowed: Boolean): Long? {
-        if (!allowed || !isConnectionTimeout(error)) return null
+        if (!allowed || (!isConnectionTimeout(error) && error !is ChannelStartFailure)) return null
         val next = when (retries) { 0 -> 2_000L; 1 -> 6_000L; else -> return null }
         retries++
         return next

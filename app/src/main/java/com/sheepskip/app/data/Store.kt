@@ -730,13 +730,16 @@ class Store(private val context: Context) {
     fun nativeRulesText(): String = synchronized(localRulesLock) { readNativeRuleDocument().toString() }
 
     /** One validated rule-document transaction; settings are applied only after this returns. */
-    fun importNativeRules(text: String) {
-        synchronized(localRulesLock) {
+    internal fun importNativeRules(text: String, damaged: Set<Pair<String, Int>>, issues: MutableList<String>): Int {
+        val count = synchronized(localRulesLock) {
+            val current = readNativeRuleDocument()
             val incoming = GkdRuleDocument.parse(text)
-            val next = GkdRuleDocument.merge(readNativeRuleDocument(), incoming)
-            writeLocalRuleDocument(JSONObject(next.toString()))
+            val (next, imported) = GkdRuleDocument.mergeImport(current, incoming, damaged, issues)
+            if (next != current) writeLocalRuleDocument(JSONObject(next.toString()))
+            imported
         }
-        (context.applicationContext as? com.sheepskip.app.SkipApp)?.repo?.reloadLocal()
+        if (count > 0) (context.applicationContext as? com.sheepskip.app.SkipApp)?.repo?.reloadLocal()
+        return count
     }
 
     /** Review and atomic document replacement share the same lock as every other local writer. */

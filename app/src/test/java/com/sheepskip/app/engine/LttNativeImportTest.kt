@@ -233,14 +233,14 @@ class LttNativeImportTest {
         assertTrue(launch.contains("type = \"*/*\""))
         assertFalse(launch.contains("Intent.EXTRA_MIME_TYPES"))
         assertTrue(ui.contains("JSON / JSON5 / TXT"))
-        assertTrue(ui.contains("backup.readDocument(uri)"))
+        assertTrue(ui.contains("RuleBackup.readDocument(context, uri)"))
         val parse = ui.substringAfter("        LaunchedEffect(importText)").substringBefore("        val p = parsed")
         assertTrue(parse.contains("withContext(Dispatchers.IO)"))
         assertTrue(parse.contains("getInstalledApplications(0)"))
         assertTrue(parse.contains("RuleBackup.knownPackages(repo.nativeSnapshot())"))
         assertFalse(parse.contains("installedApps"))
         val backup = File("src/main/java/com/sheepskip/app/data/RuleBackup.kt").readText()
-        assertTrue(backup.contains("input.use { decodeDocument(it.readBytes()) }"))
+        assertTrue(backup.contains("decodeDocument(readLimited(stream, MAX_DOCUMENT_BYTES))"))
         assertTrue(backup.contains("val content = text.removePrefix(\"\\uFEFF\")"))
     }
 

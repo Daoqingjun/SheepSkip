@@ -824,6 +824,7 @@ class A11yQueryContext(
     }
 
     private val adapter = A11yNodeAdapter()
+    internal val queryNodes: NodeAdapter<AccessibilityNodeInfo> get() = adapter
 
     fun querySelfOrSelector(
         node: AccessibilityNodeInfo,

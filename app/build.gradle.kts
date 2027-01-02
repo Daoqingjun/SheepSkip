@@ -51,8 +51,8 @@ android {
          * 就是版本号分不清导致的。
          */
         // 末位号跨月、跨中版本连续递增，仅升级大版本时从 1 开始。
-        versionCode = 2027010202
-        versionName = "2.6.226"
+        versionCode = 2027010205
+        versionName = "2.6.229"
         // 用户确认的待发布原文可先内置，不改写仍在线上的版本清单。
         buildConfigField("String", "BUNDLED_RELEASE_NOTES", groovy.json.JsonOutput.toJson(
             rootProject.file("update/sheepskip-next-notes.txt").readText().trim()))

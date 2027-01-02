@@ -1,12 +1,12 @@
 {
   "_comment": "羊跳跳版本描述。每次发版更新 versionCode/versionName/url/size/sha256/github_url/notes；sub_url 控制订阅源地址。",
-  "versionCode": 2027010202,
-  "versionName": "2.6.226",
-  "url": "https://www.daoqing.fun:2053/upload/sheepskip-2.6.226.apk",
-  "size": 6209966,
+  "versionCode": 2027010205,
+  "versionName": "2.6.229",
+  "url": "https://www.daoqing.fun:2053/upload/sheepskip-2.6.229.apk",
+  "size": 6246830,
   "changelog": "https://www.daoqing.fun:2053/upload/sheepskip-changelog.txt",
   "sub_url": "https://gkd-subscription-667.pages.dev/gkd.json5",
-  "github_url": "https://github.com/Daoqingjun/SheepSkip/releases/download/v2.6.226/SheepSkip-2.6.226.apk",
-  "sha256": "2bf3c1de1d262f49434f6aa8fed9acca8faf9537dacdcb721cc4ab1cdb9bed38",
-  "notes": "一、功能优化\n1、安卓13以上使用新接口，兼容智能分辨率的机型，不再坐标错位。\n2、优化关闭adb调试后，特权服务不再自动断开，由本地服务自动接管。\n3、无障碍悬浮窗无法使用时，新增自动申请普通悬浮窗权限。\n二、问题修复\n1、修复断开无线adb后，特权服务异常断开问题。\n2、修复部分机型连接shizuku异常失败的问题。\n3、修复小米机型授权wss失败的问题。"
+  "github_url": "https://github.com/Daoqingjun/SheepSkip/releases/download/v2.6.229/SheepSkip-2.6.229.apk",
+  "sha256": "52ba14a6af34f905a03b931fcddea329a5f46d000509c5a45f0085730a783b5b",
+  "notes": "一、功能优化\n1、备份与恢复新增导出所有规则和应用全部数据；导入时自动跳过错误项，继续导入其他正常数据。\n2、优化特权服务的持久化连接，降低用户的重复操作。\n3、优化抖音、红果、酷安的跳广告规则，降低误触。\n4、新增数个App的专属规则，提升使用体验。\n5、通知栏羊跳跳磁贴改成单击开启/关闭无障碍，长按打开羊跳跳。\n6、运行权限检测取消检测电池优化豁免，避免首页弹出运行不完整。\n二、问题修复\n1、修复抖音的自动连播规则失效问题。\n2、修复个别机型异常掉特权服务的问题。\n3、修复红果平板端的规则失效的问题。"
 }

@@ -452,6 +452,7 @@ object A11yRestore {
         invalidateRecovery()
         prefs(context).edit().putBoolean(KEY_OFF, true).putBoolean(KEY_OFF_CONFIRMED, result).remove(KEY_PENDING).commit()
         com.sheepskip.app.priv.ScopedServiceController.onUserStopped(context)
+        com.sheepskip.app.priv.PrivilegeService.resetLocalRecovery(context)
         append(context, "explicit_user_disable", "user_action", if (result) "success" else "failed")
     }
 
@@ -644,7 +645,12 @@ object A11yRestore {
         append(context, token.substringBefore(':'), "system_event_$token", if (isMainAuthorized(context)) "already_authorized" else "detected_off")
         if (shouldSchedule && com.sheepskip.app.priv.AutomationRuntime.isSelected(context)) {
             com.sheepskip.app.priv.AutomationRuntime.checkEvent(context, token)
-        } else if (shouldSchedule) requestRecovery(context, token, delayedCheck = true)
+        } else if (shouldSchedule) {
+            if (token.startsWith("boot:") || token.startsWith("framework:")) {
+                com.sheepskip.app.priv.PrivilegeService.onAdbOpportunity(context, token)
+            }
+            requestRecovery(context, token, delayedCheck = true)
+        }
         BootJobService.scheduleRetry(context)
     }
 

@@ -145,9 +145,11 @@ internal fun RulesPage(
     androidx.activity.compose.BackHandler(enabled = learningPage) { onBack() }
 
     // 备份与恢复
-    val backup = remember { RuleBackup(context) }
-    var backupMsg by remember { mutableStateOf("") }
-    var pendingImportText by remember { mutableStateOf<String?>(null) }
+    var backupMsg by rememberSaveable { mutableStateOf("") }
+    var pendingImportText by remember { mutableStateOf<RuleBackup.Input?>(null) }
+    var importResult by remember { mutableStateOf<RuleBackup.Imported?>(null) }
+    var backupBusy by remember { mutableStateOf(false) }
+    var exportScopeName by rememberSaveable { mutableStateOf(RuleBackup.Scope.LOCAL.name) }
     val scope = rememberCoroutineScope()
 
     // 导出: SAF 创建文件
@@ -155,16 +157,17 @@ internal fun RulesPage(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val uri = result.data?.data ?: return@rememberLauncherForActivityResult
+        val selected = RuleBackup.Scope.valueOf(exportScopeName)
+        backupBusy = true
         scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                try {
-                    val summary = backup.writeDocument(uri, store.nativeRulesText(), settings)
-                    "已导出 ${summary.learned + summary.user} 条规则"
-                } catch (e: Exception) {
-                    "导出失败：${e.message ?: "未知错误"}"
+            try {
+                backupMsg = withContext(Dispatchers.IO) {
+                    runCatching { RuleBackup.writeDocument(context, uri, store.nativeRulesText(), settings, selected) }
+                        .getOrElse { "导出失败：${it.message ?: "未知错误"}" }
                 }
+            } finally {
+                backupBusy = false
             }
-            backupMsg = res
         }
     }
 
@@ -173,19 +176,25 @@ internal fun RulesPage(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val uri = result.data?.data ?: return@rememberLauncherForActivityResult
+        backupBusy = true
         scope.launch {
-            val read = withContext(Dispatchers.IO) { runCatching { backup.readDocument(uri) } }
-            read.onSuccess { pendingImportText = it }
-                .onFailure { backupMsg = "读取文件失败：${it.message ?: "未知错误"}" }
+            try {
+                val read = withContext(Dispatchers.IO) { runCatching { RuleBackup.readDocument(context, uri) } }
+                read.onSuccess { pendingImportText = it }
+                    .onFailure { backupMsg = "读取文件失败：${it.message ?: "未知错误"}" }
+            } finally {
+                backupBusy = false
+            }
         }
     }
 
-    fun launchExport() {
+    fun launchExport(selected: RuleBackup.Scope) {
+        exportScopeName = selected.name
         exportLauncher.launch(
             Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
-                type = RuleBackup.MIME
-                putExtra(Intent.EXTRA_TITLE, backup.suggestedFileName())
+                type = selected.mime
+                putExtra(Intent.EXTRA_TITLE, RuleBackup.suggestedFileName(selected))
             }
         )
     }
@@ -350,20 +359,35 @@ internal fun RulesPage(
                  * 的 SettingRow（15sp 标题 + 2dp 间距 + 10dp 行内上下留白）不是一套。
                  * 现在两张卡同构，左边距与行距自然一致。
                  */
+                var exportExpanded by remember { mutableStateOf(false) }
                 LSCard {
                     SettingRow(
-                        title = "导出为 JSON 文件",
-                        subtitle = "自学习 $learnedCount 条 · 手动 $manualCount 条 · 含开关配置",
+                        title = "导出规则与数据",
+                        subtitle = "规则含开关状态 · 全部数据含应用设置",
                         trailing = {
-                            GreenPill("导出", small = true, onClick = { launchExport() })
+                            Box {
+                                GreenPill("导出 ▾", small = true, onClick = { if (!backupBusy) exportExpanded = true })
+                                LsDropdownMenu(expanded = exportExpanded, onDismissRequest = { exportExpanded = false }) {
+                                    RuleBackup.Scope.entries.forEach { option ->
+                                        LsMenuChoice(
+                                            text = option.title,
+                                            selected = option.name == exportScopeName,
+                                            onClick = {
+                                                exportExpanded = false
+                                                launchExport(option)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
                         }
                     )
                     LSHorizontalDivider()
                     SettingRow(
                         title = "导入规则与恢复备份",
-                        subtitle = "支持 JSON / JSON5 / TXT；按内容识别 GKD、李跳跳规则或羊跳跳备份",
+                        subtitle = "支持 JSON / JSON5 / TXT / ZIP",
                         trailing = {
-                            OutlinePill("导入", small = true, onClick = { launchImport() })
+                            OutlinePill("导入", small = true, onClick = { if (!backupBusy) launchImport() })
                         }
                     )
                     if (localRuleError != null) {
@@ -635,83 +659,94 @@ internal fun RulesPage(
     // 导入确认
     val importText = pendingImportText
     if (importText != null) {
-        var parsed by remember { mutableStateOf<RuleBackup.Parsed?>(null) }
-        var parseErr by remember { mutableStateOf<String?>(null) }
-        var acceptPartial by remember(importText) { mutableStateOf(false) }
+        var parsed by remember(importText) { mutableStateOf<RuleBackup.Parsed?>(null) }
+        var parseErr by remember(importText) { mutableStateOf<String?>(null) }
         LaunchedEffect(importText) {
             try {
                 val knownPackages = withContext(Dispatchers.IO) {
                     context.packageManager.getInstalledApplications(0).mapTo(hashSetOf()) { it.packageName } +
                         RuleBackup.knownPackages(repo.nativeSnapshot())
                 }
-                parsed = withContext(Dispatchers.Default) {
-                    backup.parseBackup(importText, knownPackages)
-                }
+                parsed = withContext(Dispatchers.Default) { RuleBackup.parseBackup(importText, knownPackages) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 parseErr = e.message ?: "文件格式不正确"
             }
         }
         val p = parsed
         LsAlertDialog(
-            onDismissRequest = { pendingImportText = null },
-            title = { Text("导入规则", fontSize = 18.sp, fontWeight = FontWeight.Bold) },
+            onDismissRequest = { if (!backupBusy) pendingImportText = null },
+            title = { Text("导入规则与数据", fontSize = 18.sp, fontWeight = FontWeight.Bold) },
             text = {
-                if (parseErr != null) {
-                    Text("无法解析该文件：$parseErr", fontSize = 13.sp, color = c.textSecondary)
-                } else if (p != null) {
-                    Column(Modifier.verticalScroll(rememberScrollState())) {
-                        Text(
-                            "已识别：${p.sourceLabel}\n· 自学习规则 ${p.learned.size} 条\n· 本地规则 ${p.user.size} 条\n" +
-                                "\n按应用、分组 key 合并；同 key 同名组整体替换，其余原样保留。" +
-                                (if (p.settings != null) "\n同时恢复备份中的分类配置。" else "\n不会更改现有分类配置。"),
-                            fontSize = 13.sp, color = c.textSecondary
-                        )
-                        if (p.notices.isNotEmpty()) {
-                            Text("\n转换说明：\n${p.notices.joinToString("\n")}", fontSize = 12.sp, color = c.textSecondary)
-                        }
-                        if (p.issues.isNotEmpty() || p.notices.isNotEmpty()) {
-                            if (p.issues.isNotEmpty()) Text("\n以下 ${p.issues.size} 项未转换：\n${p.issues.joinToString("\n")}", fontSize = 12.sp, color = c.textSecondary)
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(checked = acceptPartial, onCheckedChange = { acceptPartial = it })
-                                Text("我已了解转换说明，仅导入上述规则", fontSize = 12.sp, color = c.textSecondary)
-                            }
-                        }
+                val status = when {
+                    backupBusy -> "正在导入…"
+                    parseErr != null -> "无法解析该文件：$parseErr"
+                    p == null -> "正在校验…"
+                    !p.hasData -> "文件里没有可导入的项目"
+                    else -> buildString {
+                        append("已识别${p.sourceLabel}，可导入 ${p.models.size} 条本地规则")
+                        if (p.sources.isNotEmpty()) append("、${p.sources.size} 份订阅")
+                        if (p.switches.isNotEmpty() || p.appSettings.isNotEmpty() || p.overlayPositions.isNotEmpty() || p.auxSources != null ||
+                            p.disabledTypes.isNotEmpty() || p.enabledTypes.isNotEmpty()) append("及备份设置")
+                        append("。\n同 key 同名的完整分组会更新本机规则。")
                     }
-                } else {
-                    Text("解析中…", fontSize = 13.sp, color = c.textSecondary)
+                }
+                Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
+                    Text(status, fontSize = 13.sp, color = c.textSecondary)
+                    if (p != null && !p.hasData && p.issues.isNotEmpty()) {
+                        Text(p.issues.joinToString("\n"), Modifier.padding(top = LsSpace.listGap),
+                            fontSize = 12.sp, color = c.textSecondary)
+                    }
                 }
             },
             confirmButton = {
-                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), 
+                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), enabled = !backupBusy && p?.hasData == true,
                     onClick = {
-                        val pp = p
-                        if (pp != null) {
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    try {
-                                        // Validate and atomically save the complete native document first.
-                                        store.importNativeRules(pp.nativeRulesText)
-                                        if (pp.settings != null) backup.applyBackup(pp, settings, replace = false)
-                                        "已导入 ${pp.learned.size + pp.user.size} 条规则"
-                                    } catch (e: Exception) {
-                                        "导入失败：${e.message ?: "未知错误"}"
-                                    }
-                                }
-                                backupMsg = res
+                        val checked = p ?: return@TextButton
+                        backupBusy = true
+                        scope.launch {
+                            try {
+                                val result = withContext(Dispatchers.IO) { RuleBackup.applyBackup(context, checked, settings, store, repo) }
+                                backupMsg = result.message + if (result.issues.isEmpty()) "" else " · 未导入 ${result.issues.size} 项"
                                 pendingImportText = null
-                                reloadAll()
+                                importResult = result
+                                if (result.hasData) reloadAll()
+                            } finally {
+                                backupBusy = false
                             }
-                        } else {
-                            pendingImportText = null
                         }
-                    },
-                    enabled = p != null && (p.learned.isNotEmpty() || p.user.isNotEmpty() || p.settings != null) &&
-                        ((p.issues.isEmpty() && p.notices.isEmpty()) || acceptPartial)
-                ) { Text("导入", color = c.accentText) }
+                    }
+                ) { Text("导入", color = if (!backupBusy && p?.hasData == true) c.accentText else c.textTertiary) }
             },
             dismissButton = {
-                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = { pendingImportText = null }) {
-                    Text("取消", color = c.choicePillText)
+                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), enabled = !backupBusy,
+                    onClick = { pendingImportText = null }) { Text("取消", color = c.choicePillText) }
+            }
+        )
+    }
+    importResult?.let { result ->
+        LsAlertDialog(
+            onDismissRequest = { importResult = null },
+            title = { Text(if (result.hasData) "导入成功" else "未导入数据", fontSize = 18.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
+                    if (result.hasData) Text("本地规则 ${result.rules} 条 · 设置 ${result.settings} 项 · 订阅 ${result.sources} 份",
+                        fontSize = 13.sp, color = c.textPrimary)
+                    if (result.issues.isNotEmpty()) {
+                        Text("以下 ${result.issues.size} 项未导入", Modifier.padding(top = LsSpace.listGap),
+                            fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+                        Text(result.issues.joinToString("\n"), fontSize = 12.sp, color = c.textSecondary)
+                    }
+                    if (result.notices.isNotEmpty()) {
+                        Text(result.notices.joinToString("\n"), Modifier.padding(top = LsSpace.listGap),
+                            fontSize = 12.sp, color = c.textSecondary)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = { importResult = null }) {
+                    Text("完成", color = c.accentText)
                 }
             }
         )

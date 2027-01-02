@@ -420,11 +420,12 @@ class GkdRuleDocumentTest {
         assertTrue(source.contains("gkd_local.pre-native.json"))
         assertTrue(source.contains("localRulesError.value = e.message"))
         val backup = File("src/main/java/com/sheepskip/app/data/RuleBackup.kt").readText()
-        assertTrue(backup.contains("root.put(\"rules\", JSONObject(native.document.toString()))"))
+        assertTrue(backup.contains("put(\"rules\", native.document)"))
         assertFalse(backup.contains("fun ruleToJson"))
+        assertTrue(backup.contains("store.importNativeRules(checkNotNull(parsed.nativeRulesText), parsed.damagedGroups, issues)"))
         val ui = File("src/main/java/com/sheepskip/app/ui/pages/RulesPage.kt").readText()
-        assertTrue(ui.contains("store.importNativeRules(pp.nativeRulesText)"))
-        assertTrue(ui.contains("p.issues.isEmpty() && p.notices.isEmpty()"))
-        assertTrue(ui.contains("|| acceptPartial"))
+        assertTrue(ui.contains("RuleBackup.applyBackup(context, checked, settings, store, repo)"))
+        assertTrue(ui.contains("p?.hasData == true"))
+        assertFalse(ui.contains("acceptPartial"))
     }
 }

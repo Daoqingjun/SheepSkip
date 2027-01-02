@@ -96,6 +96,10 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
 
         <!-- 无界面应急入口：把被禁用的 MainActivity 重新启用（见 RecoverActivity） -->
@@ -224,14 +228,14 @@
             </intent-filter>
         </receiver>
 
-        <!-- 通知栏快捷磁贴：显示状态，点按打开羊跳跳，不切换服务。 -->
+        <!-- 单击切换普通无障碍，长按通过 QS_TILE_PREFERENCES 返回应用。 -->
         <service
             android:name=".SkipTileService"
             android:exported="true"
             android:icon="@drawable/ic_sheep_tile"
-            android:label="打开羊跳跳"
+            android:label="羊跳跳"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
-            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="false" />
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true" />
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
@@ -293,5 +297,6 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <receiver android:name=".priv.RecoveryRetryReceiver" android:exported="false" />
     </application>
 </manifest>

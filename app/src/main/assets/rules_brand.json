@@ -262,6 +262,38 @@
               }
             }
           ]
+        },
+        {
+          "key": 2027010201,
+          "name": "开屏广告-广告容器跳过",
+          "enable": true,
+          "ignoreGlobalGroupMatch": true,
+          "rules": [
+            {
+              "key": 0,
+              "action": "clickCenter",
+              "matches": [
+                "[vid=\"ad_container\"][visibleToUser=true]",
+                "[vid=\"sdm_myoffer_splash_skip\"][text~=\"^\\\\Q\\\\E[0-9]{1,2}\\\\Qs | 跳过\\\\E$\"][name=\"android.widget.TextView\"][visibleToUser=true]"
+              ],
+              "actionCd": 1000,
+              "fastQuery": false,
+              "actionMaximum": 1,
+              "matchTime": 10000,
+              "resetMatch": "activity",
+              "activityIds": [
+                "com.coolapk.market.view.splash.SplashAdActivity"
+              ],
+              "_sheepskip": {
+                "id": "learned:com.coolapk.market:snapshot:1797592979121:window:26895",
+                "appName": "酷安",
+                "category": "SPLASH",
+                "type": "splash",
+                "source": "LEARNED",
+                "note": "广告容器跳过"
+              }
+            }
+          ]
         }
       ]
     },
@@ -909,6 +941,37 @@
               }
             }
           ]
+        },
+        {
+          "key": 2027010201,
+          "name": "全屏广告-首页图片弹窗",
+          "enable": false,
+          "ignoreGlobalGroupMatch": true,
+          "rules": [
+            {
+              "key": 0,
+              "action": "click",
+              "matches": [
+                "[vid=\"homepage_popup_window_image\"][visibleToUser=true]",
+                "[vid=\"homepage_popup_window_close_btn\"][name=\"android.widget.FrameLayout\"][visibleToUser=true]"
+              ],
+              "actionCd": 1000,
+              "fastQuery": false,
+              "actionMaximum": 1,
+              "resetMatch": "activity",
+              "activityIds": [
+                "cn.damai.homepage.MainActivity"
+              ],
+              "_sheepskip": {
+                "id": "learned:cn.damai:1797432940262",
+                "appName": "大麦",
+                "category": "POPUP",
+                "type": "full_ad",
+                "source": "LEARNED",
+                "note": "首页图片弹窗"
+              }
+            }
+          ]
         }
       ]
     },
@@ -936,6 +999,37 @@
                 "type": "splash",
                 "note": "天猫精灵开屏（优量汇）顶部左侧有「跳过 5」胶囊，文案可读时优先点它。",
                 "appName": ""
+              }
+            }
+          ]
+        },
+        {
+          "key": 2027010201,
+          "name": "通知提示-欢迎页忽略",
+          "enable": false,
+          "ignoreGlobalGroupMatch": true,
+          "rules": [
+            {
+              "key": 0,
+              "action": "click",
+              "matches": [
+                "[vid=\"tv_ignore\"][name=\"android.widget.TextView\"][visibleToUser=true]"
+              ],
+              "actionCd": 1000,
+              "fastQuery": false,
+              "actionMaximum": 1,
+              "matchTime": 10000,
+              "resetMatch": "activity",
+              "activityIds": [
+                "com.alibaba.ailabs.tg.splash.WelcomeActivity"
+              ],
+              "_sheepskip": {
+                "id": "learned:com.alibaba.ailabs.tg:snapshot:1797573044519:window:25930",
+                "appName": "天猫精灵",
+                "category": "POPUP",
+                "type": "notify",
+                "source": "LEARNED",
+                "note": "欢迎页忽略"
               }
             }
           ]
@@ -1345,6 +1439,37 @@
                 "type": "splash",
                 "note": "2026-11-14 实测: 节点 text='3 跳过'(含数字前缀), 纯 vid 选择器未命中, 改用包含匹配。Rect 245x107, clickable。",
                 "appName": ""
+              }
+            }
+          ]
+        },
+        {
+          "key": 2027010201,
+          "name": "全屏广告-首页广告关闭",
+          "enable": false,
+          "ignoreGlobalGroupMatch": true,
+          "rules": [
+            {
+              "key": 0,
+              "action": "click",
+              "matches": [
+                "[desc=\"广告\"][visibleToUser=true]",
+                "[vid=\"close_btn\"][name=\"android.widget.ImageView\"][visibleToUser=true]"
+              ],
+              "actionCd": 1000,
+              "fastQuery": false,
+              "actionMaximum": 1,
+              "resetMatch": "activity",
+              "activityIds": [
+                "com.mc10086.cmcc.view.tabs.AppTabFragment"
+              ],
+              "_sheepskip": {
+                "id": "learned:com.greenpoint.android.mc10086.activity:snapshot:1797838289396:window:65",
+                "appName": "中国移动",
+                "category": "POPUP",
+                "type": "full_ad",
+                "source": "LEARNED",
+                "note": "首页广告关闭"
               }
             }
           ]
@@ -1881,6 +2006,189 @@
                 "type": "full_ad",
                 "note": "根据 2026-12-14 用户快照：仅在盛京银行首页 Activity 匹配资源 ID 为 com.csii:id/im_close_popupwindow 的可见关闭控件。首页持续处理后续弹窗，动作冷却 1500 毫秒。",
                 "appName": "盛京银行"
+              }
+            }
+          ]
+        },
+        {
+          "key": 2027010201,
+          "name": "全屏广告-首页广告关闭",
+          "enable": false,
+          "ignoreGlobalGroupMatch": true,
+          "rules": [
+            {
+              "key": 0,
+              "action": "click",
+              "matches": [
+                "[vid=\"ads_page_user\"][visibleToUser=true]",
+                "[vid=\"im_close_popwindow\"][name=\"android.widget.ImageView\"][visibleToUser=true]"
+              ],
+              "actionCd": 1000,
+              "fastQuery": false,
+              "actionMaximum": 1,
+              "resetMatch": "activity",
+              "activityIds": [
+                "com.csii.iap.ui.HomeActivity"
+              ],
+              "_sheepskip": {
+                "id": "learned:com.shengjingbank.mobile.cust:snapshot:1797952278084:window:9334",
+                "appName": "盛京银行",
+                "category": "POPUP",
+                "type": "full_ad",
+                "source": "LEARNED",
+                "note": "首页广告关闭"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cn.kaiheila",
+      "groups": [
+        {
+          "key": 2027010201,
+          "name": "全屏广告-首页活动弹窗",
+          "enable": false,
+          "ignoreGlobalGroupMatch": true,
+          "rules": [
+            {
+              "key": 0,
+              "action": "click",
+              "matches": [
+                "[vid=\"ivActiveClose\"][name=\"android.widget.ImageView\"][visibleToUser=true]"
+              ],
+              "actionCd": 1000,
+              "fastQuery": false,
+              "actionMaximum": 1,
+              "resetMatch": "activity",
+              "activityIds": [
+                "cn.kaiheila.ui.mvvm.MainActivity"
+              ],
+              "_sheepskip": {
+                "id": "learned:cn.kaiheila:snapshot:1798764080633:window:4422:target:487946342e5e196d4a95269509666fb31714813243b92f8a65c937f1995aba82",
+                "appName": "KOOK",
+                "category": "POPUP",
+                "type": "full_ad",
+                "source": "LEARNED",
+                "note": "首页活动弹窗"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "my.maya.android",
+      "groups": [
+        {
+          "key": 2027010202,
+          "name": "功能类-点击原图",
+          "enable": false,
+          "ignoreGlobalGroupMatch": true,
+          "rules": [
+            {
+              "key": 0,
+              "action": "clickCenter",
+              "matches": ["[vid=\"fhs\"][text=\"原图\"][name=\"android.widget.TextView\"][visibleToUser=true]"],
+              "actionCd": 1000,
+              "fastQuery": false,
+              "actionMaximum": 1,
+              "resetMatch": "activity",
+              "activityIds": ["com.ss.android.ugc.aweme.main.MainActivity"],
+              "_sheepskip": {
+                "id": "learned:my.maya.android:snapshot:1797956028932:window:9449",
+                "appName": "多闪",
+                "category": "INAPP",
+                "type": "feature",
+                "source": "LEARNED",
+                "note": "聊天点击原图"
+              }
+            },
+            {
+              "key": 1,
+              "action": "clickCenter",
+              "matches": ["[vid=\"a7a\"][text=\"原图\"][name=\"android.widget.TextView\"][visibleToUser=true]"],
+              "actionCd": 1000,
+              "fastQuery": false,
+              "actionMaximum": 1,
+              "resetMatch": "activity",
+              "activityIds": ["com.ss.android.ugc.aweme.im.business.mediaselectpage.choose.MediaChooseActivity"],
+              "_sheepskip": {
+                "id": "learned:my.maya.android:snapshot:1797956154730:window:9475",
+                "appName": "多闪",
+                "category": "INAPP",
+                "type": "feature",
+                "source": "LEARNED",
+                "note": "相册点击原图"
+              }
+            }
+          ]
+        },
+        {
+          "key": 2027010201,
+          "name": "更新提示-以后再说",
+          "enable": false,
+          "ignoreGlobalGroupMatch": true,
+          "rules": [
+            {
+              "key": 0,
+              "action": "click",
+              "matches": [
+                "[text=\"立即升级\"][visibleToUser=true]",
+                "[text=\"以后再说\"][name=\"android.widget.Button\"][visibleToUser=true]"
+              ],
+              "actionCd": 1000,
+              "fastQuery": false,
+              "actionMaximum": 1,
+              "resetMatch": "app",
+              "activityIds": [
+                "com.ss.android.ugc.aweme.main.MainActivity"
+              ],
+              "_sheepskip": {
+                "id": "learned:my.maya.android:snapshot:1798764908400:window:4522:target:4ffd9d873cad47492f5aff5cdb570644342af0d79c0bae210392a4b83140bc78",
+                "appName": "多闪",
+                "category": "POPUP",
+                "type": "update",
+                "source": "LEARNED",
+                "note": "以后再说"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "com.ximalaya.ting.android",
+      "groups": [
+        {
+          "key": 2027010201,
+          "name": "开屏广告-首页广告跳过",
+          "enable": true,
+          "ignoreGlobalGroupMatch": true,
+          "rules": [
+            {
+              "key": 0,
+              "action": "clickCenter",
+              "matches": [
+                "[vid=\"main_show_tags_and_ad_layout\"][visibleToUser=true]",
+                "[text=\"跳过\"][name=\"android.widget.TextView\"][visibleToUser=true]"
+              ],
+              "actionCd": 1000,
+              "fastQuery": false,
+              "actionMaximum": 1,
+              "matchTime": 10000,
+              "resetMatch": "activity",
+              "activityIds": [
+                "com.ximalaya.ting.android.host.activity.MainActivity"
+              ],
+              "_sheepskip": {
+                "id": "learned:com.ximalaya.ting.android:snapshot:1798762524993:window:4100:target:c825d6e70f5b28f87b1b2b1916420461f5ca7e789b2c07273c1b10796be9cd78",
+                "appName": "喜马拉雅",
+                "category": "SPLASH",
+                "type": "splash",
+                "source": "LEARNED",
+                "note": "首页广告跳过"
               }
             }
           ]

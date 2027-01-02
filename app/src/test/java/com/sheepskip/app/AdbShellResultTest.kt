@@ -1,5 +1,6 @@
 package com.sheepskip.app
 
+import com.sheepskip.app.priv.adbLossReason
 import com.sheepskip.app.priv.AdbConnectionClient
 import com.sheepskip.app.priv.Privilege
 import org.junit.Assert.*
@@ -12,6 +13,66 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class AdbShellResultTest {
+    @Test fun localLossSeparatesDeadBinderFromRegistryChange() {
+        val reason = ::adbLossReason
+        assertEquals("user_stop", reason(false, null, true))
+        assertEquals("binder_dead", reason(false, null, false))
+        assertEquals("registry_empty", reason(true, null, false))
+        assertEquals("binder_replaced", reason(true, false, false))
+        assertEquals("identity_changed", reason(true, true, false))
+        assertEquals("owner_missing", reason(null, false, false))
+    }
+
+    @Test fun localRecoverySkipsHealthyConnectionsAndIgnoresWirelessCooldown() {
+        val code = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+        val base = File("src/main/java/com/sheepskip/app")
+        assertTrue(File(base, "A11yRestore.kt").readText().contains("PrivilegeService.onAdbOpportunity(context, token)"))
+        assertTrue(File(base, "priv/AutomationRuntime.kt").readText().contains("reason.startsWith(\"framework:\")"))
+        val local = code.substringAfter("internal fun recoverAdb(").substringBefore("private fun recoverWireless(")
+        assertTrue(local.indexOf("if (adbAvailable()) return@post") in 0 until local.indexOf("BinderPrivilege.connectReadyServer()"))
+        assertFalse(local.contains("adbRecoveryAllowedAt"))
+        val wireless = code.substringAfter("private fun recoverWireless(").substringBefore("private val adbMain")
+        assertTrue(wireless.contains("running || liveRecoveryServer() != null"))
+        assertTrue(wireless.contains("adbRecoveryAllowedAt"))
+        val loss = code.substringAfter("fun refreshAdbState()").substringBefore("internal fun cancelPendingAdb()")
+        assertTrue(loss.contains("!stoppedByUser && !adbStopping && !adbStarting && !AutomationRuntime.isSelected(context)"))
+        assertTrue(loss.contains("onAdbOpportunity(context, \"local_disconnected\")"))
+    }
+
+    @Test fun automaticShizukuFailureRetriesTwiceUnlessStopped() {
+        val policy = com.sheepskip.app.priv.AutomationRecoveryPolicy()
+        val failure = com.sheepskip.app.priv.AutomationRecoveryPolicy.ChannelStartFailure(IllegalStateException())
+        assertTrue(policy.nextDelay(failure, false) == null)
+        assertEquals(2000L, policy.nextDelay(failure, true))
+        assertEquals(6000L, policy.nextDelay(failure, true))
+        assertTrue(policy.nextDelay(failure, true) == null)
+    }
+
+    @Test fun localRecoveryStopsAfterThreeFailuresAndRearmsForNewChannel() {
+        val budget = com.sheepskip.app.priv.LocalRecoveryBudget()
+        assertEquals(3000L, budget.failed())
+        assertEquals(6000L, budget.failed())
+        assertFalse(budget.exhausted)
+        assertTrue(budget.failed() == null && budget.exhausted)
+        assertTrue(budget.failed() == null && budget.failures == 3)
+        budget.reset()
+        assertFalse(budget.exhausted)
+        assertEquals(3000L, budget.failed())
+    }
+
+    @Test fun unlockChecksLocalBeforeWirelessAndRechecksStop() {
+        val code = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
+        val gate = code.substringAfter("private fun unlocked(").substringBefore("internal fun recoverAdb(")
+        assertTrue(gate.contains("isInteractive == true") && gate.contains("isKeyguardLocked == false"))
+        val path = code.substringAfter("internal fun recoverAdb(").substringBefore("private fun recoverWireless(")
+        val check = path.indexOf("BinderPrivilege.connectReadyServer()")
+        assertTrue(check > 0 && check < path.indexOf("recoverWireless("))
+        val after = path.substringAfter("adbMain.post ready@{").substringBefore("reconcileLocalShell(context)")
+        listOf("!isCurrent(ticket)", "!stillNeeded()", "!unlocked(context)", "!hasAdbRecoveryIntent(context)")
+            .forEach { assertTrue(after.contains(it)) }
+        assertFalse(path.contains("stopAdb("))
+    }
+
     @Test fun networkRecoveryReconnectsTransportWithoutSpawnOrReplace() {
         val code = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
         val opportunity = code.substringAfter("internal fun onAdbOpportunity(").substringBefore("private fun observeWifi(")
@@ -552,7 +613,7 @@ class AdbShellResultTest {
         val service = File("src/main/java/com/sheepskip/app/priv/PrivilegeService.kt").readText()
         assertTrue(service.contains("AdbPairService.running || !stillNeeded()"))
         assertTrue(service.contains("onAdbOpportunity(context, \"wifi_available\")"))
-        assertTrue(service.contains("recovery = stillNeeded,\n                allowTemporaryEnable = false"))
+        assertTrue(service.contains("recovery = stillNeeded,\n            allowTemporaryEnable = false"))
         assertFalse(File("src/main/java/com/sheepskip/app/ui/pages/PrivilegePage.kt").readText().contains("断线后临时开启无线调试"))
     }
 
@@ -563,7 +624,7 @@ class AdbShellResultTest {
         val prepare = recover.indexOf("WirelessDebuggingSettings.prepareRecovery(")
         assertTrue(prepare > 0)
         listOf("!stillNeeded()", "!hasAdbRecoveryIntent(context)", "!AdbKey.hasStoredIdentity(context)",
-            "isInteractive != true", "isKeyguardLocked != false", "!AdbDiscovery.hasLocalNetworkPermission(context)")
+            "!unlocked(context)", "!AdbDiscovery.hasLocalNetworkPermission(context)")
             .forEach { assertTrue(recover.substring(0, prepare).contains(it)) }
         assertTrue(service.contains("reuseOnly = recovery != null || adbPrefs(app).getBoolean(\"paired\", false), allowed = ::current"))
         assertTrue(service.contains("if (!current() || !adbStarting)"))

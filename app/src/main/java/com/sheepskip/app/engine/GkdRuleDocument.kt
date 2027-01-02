@@ -77,6 +77,113 @@ internal object GkdRuleDocument {
         return Loaded(root, subscription, models)
     }
 
+    /** Import validation is tolerant only at the file boundary. Storage and execution stay strict. */
+    fun checkImport(root: JsonObject, issues: MutableList<String>, label: String,
+                    damagedGroups: MutableSet<Pair<String, Int>> = mutableSetOf()): Loaded {
+        runCatching { load(root) }.getOrNull()?.let { return it }
+        require(isNative(root)) { "不是原生 GKD 订阅格式" }
+        var header = JsonObject(root - "apps" - "globalGroups")
+        if (header["categories"] != null && runCatching { load(header) }.isFailure) {
+            val categories = list(header["categories"])
+            val valid = categories.mapIndexedNotNull { index, entry ->
+                val probe = JsonObject(header + ("categories" to JsonArray(listOf(entry))))
+                if (runCatching { load(probe) }.isSuccess) entry else {
+                    issues += "$label 分类 ${index + 1}：格式有误"
+                    null
+                }
+            }
+            header = JsonObject(header + ("categories" to JsonArray(valid)))
+        }
+        load(header)
+        val ids = HashSet<Pair<String, String>>()
+        fun withGroups(app: JsonObject?, groups: List<JsonElement>): JsonObject = if (app == null) {
+            JsonObject(header + ("globalGroups" to JsonArray(groups)))
+        } else JsonObject(header + ("apps" to JsonArray(listOf(JsonObject(app + ("groups" to JsonArray(groups)))))))
+
+        fun checkedGroups(value: JsonElement?, app: JsonObject?, pkg: String): JsonArray {
+            val keys = HashSet<Int>()
+            val groups = list(value).mapIndexedNotNull { index, raw ->
+                val group = raw as? JsonObject
+                val key = (group?.get("key") as? JsonPrimitive)?.intOrNull
+                val path = "$label ${pkg.ifEmpty { "全局规则" }} / ${key ?: "第 ${index + 1} 组"}"
+                if (group == null || key == null || key in keys) {
+                    issues += "$path：分组格式有误或 key 重复"
+                    return@mapIndexedNotNull null
+                }
+                fun probe(entry: JsonObject) = load(withGroups(app, listOf(entry)))
+                fun identify(entry: Loaded) = entry.models.map { it.pkg to it.id }.toSet()
+                val original = runCatching { probe(group) }.getOrNull()
+                val accepted = if (original != null && identify(original).none { it in ids }) group else {
+                    damagedGroups += pkg to key
+                    val rules = list(group["rules"])
+                    val empty = JsonObject(group + ("rules" to JsonArray(emptyList())))
+                    val groupError = runCatching { probe(empty) }.exceptionOrNull()
+                    if (groupError != null) {
+                        issues += "$path：${groupError.message.orEmpty().take(180)}"
+                        return@mapIndexedNotNull null
+                    }
+                    val ruleKeys = HashSet<Int>()
+                    val ruleIds = HashSet<Pair<String, String>>()
+                    val good = rules.mapIndexedNotNull { ruleIndex, rule ->
+                        val objectRule = ruleObject(rule)
+                        val ruleKey = (objectRule["key"] as? JsonPrimitive)?.intOrNull
+                        val checked = runCatching {
+                            probe(JsonObject(group + ("rules" to JsonArray(listOf(rule)))))
+                        }
+                        val explicitId = ((objectRule[META] as? JsonObject)?.get("id") as? JsonPrimitive)?.content
+                        val identity = pkg to (explicitId ?: "local:$pkg:$key:${ruleKey ?: "index$ruleIndex"}")
+                        if (checked.isFailure || ruleKey != null && !ruleKeys.add(ruleKey) ||
+                            identity in ids || !ruleIds.add(identity)) {
+                            issues += "$path / 第 ${ruleIndex + 1} 条：${checked.exceptionOrNull()?.message?.take(180) ?: "规则身份重复"}"
+                            null
+                        } else ruleIndex to rule
+                    }.toMutableList()
+                    // Dropping a referenced step must not relax preconditions or shared action limits.
+                    val originalKeys = rules.mapNotNull { (ruleObject(it)["key"] as? JsonPrimitive)?.intOrNull }.toSet()
+                    var removed: Boolean
+                    do {
+                        val present = good.mapNotNull { (_, rule) -> (ruleObject(rule)["key"] as? JsonPrimitive)?.intOrNull }.toSet()
+                        val missing = originalKeys - present
+                        removed = good.removeAll { (ruleIndex, rule) ->
+                            val obj = ruleObject(rule)
+                            val references = list(obj["preKeys"]) + list(obj["actionCdKey"] ?: group["actionCdKey"]) +
+                                list(obj["actionMaximumKey"] ?: group["actionMaximumKey"])
+                            references.any { (it as? JsonPrimitive)?.intOrNull in missing }.also {
+                                if (it) issues += "$path / 第 ${ruleIndex + 1} 条：依赖的规则已跳过"
+                            }
+                        }
+                    } while (removed)
+                    if (good.isEmpty()) return@mapIndexedNotNull null
+                    JsonObject(group + ("rules" to JsonArray(good.map { it.second })))
+                }
+                val validated = runCatching { probe(accepted) }
+                val acceptedIds = validated.getOrNull()?.let(::identify)
+                if (acceptedIds == null || acceptedIds.any { it in ids }) {
+                    issues += "$path：${validated.exceptionOrNull()?.message?.take(180) ?: "规则身份重复"}"
+                    return@mapIndexedNotNull null
+                }
+                ids.addAll(acceptedIds)
+                keys.add(key)
+                accepted
+            }
+            return JsonArray(groups)
+        }
+
+        val packages = HashSet<String>()
+        val apps = list(root["apps"]).mapIndexedNotNull { index, entry ->
+            val app = entry as? JsonObject
+            val pkg = (app?.get("id") as? JsonPrimitive)?.takeIf { it.isString }?.content
+            if (app == null || pkg.isNullOrBlank() || !packages.add(pkg)) {
+                issues += "$label 第 ${index + 1} 个应用：包名缺失、格式有误或重复"
+                return@mapIndexedNotNull null
+            }
+            val groups = checkedGroups(app["groups"], app, pkg)
+            if (groups.isEmpty()) null else JsonObject(app + ("groups" to groups))
+        }
+        return load(JsonObject(header + mapOf("apps" to JsonArray(apps),
+            "globalGroups" to checkedGroups(root["globalGroups"], null, ""))))
+    }
+
     /** Legacy Rule conversion belongs only at the creation/import/migration boundary. */
     fun fromModels(models: List<Rule>, id: Long = LOCAL_ID, name: String = "用户本地规则"): JsonObject {
         for (entries in models.groupBy { it.pkg to it.id }.values) {
@@ -218,6 +325,75 @@ internal object GkdRuleDocument {
         }
         val ids = original.mapTo(hashSetOf()) { it.pkg to it.id }
         return replace(root, emptyList()) { it.pkg to it.id in ids }
+    }
+
+    fun mergeImport(root: JsonObject, incoming: JsonObject, damaged: Set<Pair<String, Int>>,
+                    issues: MutableList<String>): Pair<JsonObject, Int> {
+        fun count(document: JsonObject) = load(document).models.distinctBy { it.pkg to it.id }.size
+        if (damaged.isEmpty()) runCatching { merge(root, incoming) to count(incoming) }.getOrNull()?.let { return it }
+        val existing = load(root).models.groupBy { it.pkg to it.groupKey }
+        val existingGroups = buildMap {
+            for (app in list(root["apps"]).map { it.jsonObject }) {
+                val pkg = app.getValue("id").jsonPrimitive.content
+                for (raw in list(app["groups"])) put(pkg to raw.jsonObject.getValue("key").jsonPrimitive.int, raw.jsonObject)
+            }
+            for (raw in list(root["globalGroups"])) put("" to raw.jsonObject.getValue("key").jsonPrimitive.int, raw.jsonObject)
+        }
+        val ids = existing.values.flatten().associate { (it.pkg to it.id) to it.groupKey }.toMutableMap()
+        val imported = load(incoming).models.groupBy { it.pkg to it.groupKey }
+        var importedCount = 0
+        fun groups(pkg: String, raw: JsonElement?): JsonArray = JsonArray(list(raw).mapNotNull { entry ->
+            val group = entry.jsonObject
+            val key = group.getValue("key").jsonPrimitive.int
+            val identity = pkg to key
+            val original = existing[identity].orEmpty()
+            val oldGroup = existingGroups[identity]
+            val next = imported[identity].orEmpty().distinctBy { it.id }
+            val incomplete = oldGroup != null && identity in damaged
+            val path = "${pkg.ifEmpty { "全局规则" }} / $key"
+            val error = when {
+                oldGroup != null && oldGroup["name"] != group["name"] -> "分组 key 与本机冲突"
+                incomplete && (checkNotNull(oldGroup) - "rules") != (group - "rules") -> "备份分组不完整，且分组配置与本机不同"
+                next.any { rule -> ids[rule.pkg to rule.id]?.let { it != key } == true } -> "规则 ID 与本机其他分组冲突"
+                else -> null
+            }
+            if (error != null) {
+                issues += "$path：$error"
+                return@mapNotNull null
+            }
+            if (incomplete) {
+                val outdated = list(checkNotNull(oldGroup)["rules"])
+                val updates = list(group["rules"]).mapNotNull { rule ->
+                    ruleObject(rule)["key"]?.let { it to rule }
+                }.toMap().toMutableMap()
+                val stable = next.filter { rule ->
+                    val previous = original.firstOrNull { it.id == rule.id }
+                    rule.key != null && (previous == null || previous.key == rule.key) &&
+                        original.none { it.key == rule.key && it.id != rule.id }
+                }
+                val stableKeys = stable.mapTo(hashSetOf()) { JsonPrimitive(it.key!!) }
+                updates.keys.retainAll(stableKeys)
+                if (stable.size != next.size) issues += "$path：${next.size - stable.size} 条规则缺少稳定 key 或与本机规则冲突"
+                if (updates.isEmpty()) return@mapNotNull null
+                val merged = outdated.map { rule -> updates.remove(ruleObject(rule)["key"]) ?: rule } + updates.values
+                importedCount += stable.size
+                stable.forEach { ids[it.pkg to it.id] = key }
+                JsonObject(group + ("rules" to JsonArray(merged)))
+            } else {
+                original.forEach { ids.remove(it.pkg to it.id) }
+                next.forEach { ids[it.pkg to it.id] = key }
+                importedCount += next.size
+                group
+            }
+        })
+        val apps = list(incoming["apps"]).mapNotNull { entry ->
+            val app = entry.jsonObject
+            val accepted = groups(app.getValue("id").jsonPrimitive.content, app["groups"])
+            if (accepted.isEmpty()) null else JsonObject(app + ("groups" to accepted))
+        }
+        val accepted = JsonObject(incoming + mapOf("apps" to JsonArray(apps),
+            "globalGroups" to groups("", incoming["globalGroups"])))
+        return (if (importedCount == 0) root else merge(root, accepted)) to importedCount
     }
 
     /** Native imports replace whole matching groups, never round-trip through the UI model. */

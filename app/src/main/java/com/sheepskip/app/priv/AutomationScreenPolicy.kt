@@ -5,8 +5,13 @@ internal object AutomationScreenPolicy {
     fun reconciles(reason: String): Boolean = reason in setOf(
         "screen_on", "screen_off", "user_present", "user_unlocked", "activity_resume", "foreground_service"
     )
-    fun usable(reason: String, powerInteractive: Boolean, keyguardLocked: Boolean): Boolean =
-        reason != "screen_off" && powerInteractive && !keyguardLocked
+    // Broadcast delivery can lag a complete sleep/wake cycle. Only the live state opens the gate.
+    fun usable(powerInteractive: Boolean, keyguardLocked: Boolean): Boolean =
+        powerInteractive && !keyguardLocked
+
+    fun shouldCheckWindow(interactive: Boolean, eventType: Int): Boolean = !interactive &&
+        (eventType == android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            eventType == android.view.accessibility.AccessibilityEvent.TYPE_WINDOWS_CHANGED)
     fun needsSettledCheck(reason: String, usable: Boolean): Boolean = !usable && reason in setOf(
         "screen_on", "user_present", "user_unlocked", "activity_resume"
     )

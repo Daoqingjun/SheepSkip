@@ -1506,7 +1506,7 @@ class GkdNativePrimaryTest {
     @Test fun allBundledBrandDefinitionsTranslateAndCompileWithoutPerAppPatches() {
         val loaded = GkdRuleDocument.load(GkdRuleDocument.parse(File("src/main/assets/rules_brand.json").readText()), RuleSource.GKD)
         val nativeCount = loaded.subscription.apps.sumOf { a -> a.groups.sumOf { it.rules.size } }
-        assertEquals(70, nativeCount)
+        assertEquals(80, nativeCount)
         assertTrue(loaded.models.none { it.id == "brand_hongguo_drawn_ad_swipe" })
         assertEquals(nativeCount, loaded.models.size)
         loaded.subscription.apps.forEach { a -> a.groups.forEach { assertNull(it.validationError) } }

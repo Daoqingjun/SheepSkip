@@ -73,7 +73,17 @@ internal data class RuleInventory(
                 }
                 return seen.size
             }
-            return RuleInventory(layer(main), layer(auxiliary), layer(local), global, apps)
+            // 已提升的单步学习规则保留原 ID。与执行目录一致，同包本机副本优先。
+            val own = local.toList()
+            val promoted = own.asSequence().filter {
+                it.valid && !it.isHiddenSubscriptionGroup && it.nativeSubscriptionId == GkdRuleDocument.LOCAL_ID &&
+                    it.id.startsWith("learned:") && it.preKeys.isEmpty() && !it.groupName.startsWith("多步录制-")
+            }.map { it.pkg to it.id }.toHashSet()
+            val distinctMain = main.filterNot {
+                it.nativeSubscriptionId == GkdRuleDocument.BUILTIN_ID && it.preKeys.isEmpty() &&
+                    (it.pkg to it.id) in promoted
+            }
+            return RuleInventory(layer(distinctMain), layer(auxiliary), layer(own.asSequence()), global, apps)
         }
     }
 }

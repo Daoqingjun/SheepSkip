@@ -872,6 +872,16 @@ class SettingsLayoutTest {
         assertTrue(main.contains("FaqPage(onBack = { showHomeFaq = false })"))
     }
 
+    @Test fun onlyConfirmedMissingAccessibilityShowsHomePrompt() {
+        for (authorized in listOf(true, false, null)) for (bound in listOf(true, false)) {
+            fun missing(auto: Boolean, silent: Boolean) = com.sheepskip.app.ui.pages.homeMissingPermissions(
+                auto, authorized, bound, silent).isNotEmpty()
+            assertFalse(missing(true, false))
+            assertFalse(missing(false, true))
+            assertEquals(authorized == false && !bound, missing(false, false))
+        }
+    }
+
     @Test fun mondayWeekKeysHandleYearAndMonthBoundaries() {
         val zone = TimeZone.getTimeZone("Asia/Shanghai")
         val format = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT).apply { timeZone = zone }

@@ -74,6 +74,118 @@ class GkdExecutionCatalogTest {
         }
     }
 
+    @Test fun coolapkReceiptAndComicAdAreScopedToRealSubscription() {
+        val graph = catalog(File("src/main/assets/gkd.json5").readText(), RuleRuntime(now = { 10_000L }))
+        val pkg = "com.coolapk.market"
+        val current = ForegroundRuleSnapshot(TopActivity(pkg, "$pkg.view.feed.FeedDetailActivityV8"), false, graph.summary(pkg))
+        val steps = current.activityRules.filter { it.g.group.key == 0 }.associateBy { it.key }
+        for (key in 0..2) {
+            val step = steps.getValue(key)
+            assertEquals(key, coolapkFeedStep(graph.identities.getValue(step), step))
+        }
+        val entry = steps.getValue(0)
+        val model = graph.identities.getValue(entry)
+        fun receipt(ok: Boolean) = AutoplayHandoff.capture(model, entry, ActionResult("clickNode", ok), current, 10, 10000L)
+        assertNull(receipt(false))
+        val pending = checkNotNull(receipt(true))
+        assertFalse(pending.commit(current, pkg, 10, 10100, 3000) { true })
+        assertFalse(pending.commit(current, "other", 11, 10100, 3000) { true })
+        assertFalse(pending.commit(current, pkg, 11, 13000, 3000) { true })
+        assertTrue(pending.commit(current, pkg, 11, 10100, 3000) { true })
+        assertEquals(RuleStatus.Ready, steps.getValue(1).status)
+        val comic = graph.summary("com.kylin.read").appIdToRules.getValue("com.kylin.read").single { it.g.group.key == 1 }
+        assertTrue(ComicAdSwipe.applies(graph.identities.getValue(comic), comic))
+        fun valid(page: String? = ComicAdSwipe.PLAYER, visible: Boolean = true, desc: String = "广告", y: Int = 20) =
+            ComicAdSwipe.valid(page, visible, desc, 10, y, 40, y + 20, 100, 200)
+        assertTrue(valid())
+        assertFalse(valid(null))
+        assertFalse(valid(visible = false))
+        assertFalse(valid(desc = "预告"))
+        assertFalse(valid(y = 190))
+    }
+
+    @Test fun autoplayLongPressBeforePanelConfirmationReleasesOnlyTheMatchingBranch() = runBlocking {
+        val raw = File("src/main/assets/gkd.json5").readText()
+        for (alreadyOn in listOf(false, true)) {
+            val graph = catalog(raw, RuleRuntime(now = { 10_000L }))
+            for ((pkg, group) in mapOf("com.ss.android.ugc.aweme" to 40, "com.ss.android.ugc.aweme.lite" to 19)) {
+                val top = TopActivity(pkg, "com.ss.android.ugc.aweme.main.MainActivity")
+                val summary = graph.summary(pkg)
+                val rules = summary.appIdToRules.getValue(pkg).filter { it.g.group.key == group }
+                fun snapshot() = ForegroundRuleSnapshot(top, false, summary.copy(
+                    globalRules = emptyList(), appIdToRules = mapOf(pkg to rules)))
+                val current = snapshot()
+                val entry = current.currentRules.single { it.key == 1 }
+                val model = graph.identities.getValue(entry)
+                val result = ActionResult("longClickCenter", true)
+                fun pending() = checkNotNull(AutoplayHandoff.capture(model, entry, result, current, 3476, 10_000L))
+                assertNull(AutoplayHandoff.capture(model, entry, ActionResult("longClickCenter", false), current, 3476, 10_000L))
+                assertNull(AutoplayHandoff.capture(model.copy(nativeSourceKey = "aux:other"), entry, result, current, 3476, 10_000L))
+                assertFalse(pending().commit(snapshot(), pkg, 3482, 10_026L, 3000L) { true })
+                assertFalse(pending().commit(current, "other.app", 3482, 10_026L, 3000L) { true })
+                assertFalse(pending().commit(current, pkg, 3476, 10_026L, 3000L) { true })
+                assertFalse(pending().commit(current, pkg, 3482, 13_000L, 3000L) { true })
+                assertFalse(pending().commit(current, pkg, 3482, 10_026L, 3000L) { false })
+                assertEquals(RuleStatus.Ready, entry.status)
+                assertTrue(rules.drop(1).all { it.status == RuleStatus.PrerequisitePending })
+                // PJD110 run 16653: focus changed 44 ms before the action result. The next
+                // query confirms the panel 26 ms later. The invalidated work must still stop.
+                val policy = MatchTimingPolicy()
+                var now = 9_459L
+                val input = GkdExecutionInput(li.gkd.app.matching.input.ForegroundIdentity(pkg, top.activityId), { now }) {}
+                input.windowState(3476, pkg, top.activityId, now, policy)
+                val page = input.page
+                var receipt: AutoplayHandoff? = null
+                val press = object : RuleQueryNodes<Int> {
+                    override suspend fun root() = 3476
+                    override fun appId(node: Int) = pkg
+                    override suspend fun refresh(node: Int) = node
+                    override suspend fun match(rule: ResolvedRule, node: Int) = node.takeIf { rule === entry }
+                    override suspend fun perform(rule: ResolvedRule, node: Int): ActionResult {
+                        now = 9_956L
+                        input.windowEvidenceChanged()
+                        now = 10_000L
+                        return result
+                    }
+                }
+                val error = runCatching {
+                    queryRules(MatchWork(1, policy, MatchDiagnostics()) { input.page === page }, current,
+                        press, null, false, { input.page === page }, { _, _, _ -> }, {}, { rule, node, outcome ->
+                            if (input.page === page) rule.trigger()
+                            else receipt = AutoplayHandoff.capture(model, rule, outcome, current, node, now)
+                        })
+                }.exceptionOrNull()
+                assertEquals("execution_context_changed", error?.message)
+                assertEquals(RuleStatus.PrerequisitePending, rules[1].status)
+                now += 26L
+                assertFalse(input.acceptRoot(page, 3476, pkg, policy))
+                assertTrue(input.acceptRoot(input.page, 3482, pkg, policy))
+                val acknowledged = checkNotNull(receipt)
+                assertTrue(acknowledged.commit(current, input.capturePackage(3482), 3482, now, policy.followUpWindowMillis) { it === entry })
+                assertFalse(acknowledged.commit(current, pkg, 3482, 10_027L, 3000L) { true })
+                assertEquals(RuleStatus.ActionLimitReached, entry.status)
+                assertTrue(rules.drop(1).all { it.status == RuleStatus.Ready })
+                val performed = mutableListOf<Int?>()
+                val nodes = object : RuleQueryNodes<Int> {
+                    override suspend fun root() = 3482
+                    override fun appId(node: Int) = pkg
+                    override suspend fun refresh(node: Int) = node
+                    override suspend fun match(rule: ResolvedRule, node: Int): Int? {
+                        assertEquals(3482, node)
+                        return node.takeIf { rule.key == 1 || rule.key == (if (alreadyOn) 3 else 2) }
+                    }
+                    override suspend fun perform(rule: ResolvedRule, node: Int): ActionResult {
+                        performed.add(rule.key)
+                        return ActionResult(rule.parameters.action ?: "click", true)
+                    }
+                }
+                repeat(2) { queryRules(MatchWork(2, MatchTimingPolicy(), MatchDiagnostics()) { true }, current,
+                    nodes, null, false, { true }, { _, _, _ -> }, {}, { rule, _, _ -> rule.trigger() }) }
+                assertEquals(listOf(if (alreadyOn) 3 else 2), performed)
+            }
+        }
+    }
+
     @Test fun danmuUsesOneActionPerAppWithoutChangingDedicatedSplash() {
         val pkg = "tv.danmaku.bili"
         val raw = File("src/main/assets/gkd.json5").readText()

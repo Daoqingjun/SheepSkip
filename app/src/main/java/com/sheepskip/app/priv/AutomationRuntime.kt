@@ -46,6 +46,8 @@ object AutomationRuntime {
         if (delayMs == null) {
             recoveryExhausted = true
             status.value = Status(message = "自动化连接超时，有限恢复未成功；请手动启动重试")
+            timeoutExhausted = true
+            if (ticket == generation.get() && desired(context)) RecoveryNotice.show(context, automation = true)
             KeepAliveDiagnostics.record(context, "automation_recovery", "connect_timeout", "exhausted")
             return
         }
@@ -69,6 +71,7 @@ object AutomationRuntime {
     val active: Boolean get() = session?.effective == true && status.value.connected
     internal fun contextForScreen(): Context? = session?.takeIf { it.effective }?.context
 
+    @Volatile private var timeoutExhausted = false
     private fun recoveryChannelAvailable(): Boolean =
         BinderPrivilege.serverState.value?.lifecycleBinder?.isBinderAlive == true ||
             Privilege.shizukuReady()
@@ -233,9 +236,15 @@ object AutomationRuntime {
                                 ticket == generation.get() && PrivilegeService.isCurrent(privilegeTicket)
                             })
                         else Privilege.exec(context, channel, BinderPrivilege.nativeStarterCommand, 15_000L)
-                        check(result.ok) { result.error ?: result.output.ifBlank { "特权 Binder 服务启动失败" } }
-                        withTimeout(8_000L) {
-                            BinderPrivilege.serverState.first { it != null }!!
+                        try {
+                            check(result.ok) { result.error ?: result.output.ifBlank { "特权 Binder 服务启动失败" } }
+                            withTimeout(8_000L) {
+                                BinderPrivilege.serverState.first { it != null }!!
+                            }
+                        } catch (error: Exception) {
+                            if (explicit || channel != Privilege.Channel.SHIZUKU ||
+                                (error is kotlinx.coroutines.CancellationException && error !is kotlinx.coroutines.TimeoutCancellationException)) throw error
+                            throw AutomationRecoveryPolicy.ChannelStartFailure(error)
                         }
                     }
                     check(ticket == generation.get() && PrivilegeService.isCurrent(privilegeTicket)) { "启动已取消" }
@@ -279,8 +288,14 @@ object AutomationRuntime {
                     recoveryExhausted = false
                     if (explicit && startedChannel != Privilege.Channel.NONE)
                         PrivilegeService.rememberChannel(context, privilegeTicket, startedChannel)
+                    timeoutExhausted = false
+                    PrivilegeService.resetLocalRecovery(context)
                     if (explicit) A11yRestore.recordExplicitEnable(context, true)
-                    else KeepAliveDiagnostics.record(context, "automation_recovery", "connected", "observed")
+                    else {
+                        // 已通过会话初始化与代次校验。独立的成功重连不应累计成连续失败。
+                        A11yRestore.resetRecoveryBudget(context)
+                        KeepAliveDiagnostics.record(context, "automation_recovery", "connected", "observed")
+                    }
                     status.value = Status(connected = true, matching = candidate.canMatch(), message = "自动化已连接")
                     AppState.serviceRunning.value = true
                     candidate.store.publishRuleHits()
@@ -315,7 +330,7 @@ object AutomationRuntime {
                             status.value = Status(message = "特权通道暂不可用，等待通道恢复")
                             KeepAliveDiagnostics.record(context, "automation_recovery", "waiting_channel", "connect_interrupted")
                             retainForegroundForAdbRecovery(context)
-                        } else if (AutomationRecoveryPolicy.isConnectionTimeout(error)) {
+                        } else if (AutomationRecoveryPolicy.isConnectionTimeout(error) || error is AutomationRecoveryPolicy.ChannelStartFailure) {
                             // Keep the user's ON intent; each retry builds a fresh connection/client.
                             scheduleConnectionRecovery(context, ticket, error)
                         } else {
@@ -395,15 +410,19 @@ object AutomationRuntime {
         if (AutomationScreenPolicy.reconciles(reason)) session?.screenChanged(reason)
         val bootReady = reason.startsWith("boot:")
         // markSystemEvent deduplicates this boot token; a late BOOT_COMPLETED is new readiness evidence.
-        if (bootReady && !active && !status.value.busy) {
+        val newOpportunity = reason == "wireless_enabled" || reason == "shizuku_ready" || reason == "notice_retry"
+        if ((bootReady || (newOpportunity && timeoutExhausted)) && !active && !status.value.busy) {
+            timeoutExhausted = false
             recoveryPolicy.reset()
             recoveryExhausted = false
         }
         val wake = reason == "screen_on" || reason == "user_present" || reason == "user_unlocked"
-        val recoveryEvent = bootReady || wake || reason == "wifi_available" || reason == "app_start" || reason == "channel_connected" ||
+        val recoveryEvent = newOpportunity || bootReady || reason.startsWith("framework:") || wake || reason == "wifi_available" ||
+            reason == "app_start" || reason == "channel_connected" ||
             reason == "root_server_connected" || reason == "activity_resume" || reason == "foreground_service" ||
             reason == "guard_restart"
-        if (!recoveryEvent || status.value.busy) return
+        if (!recoveryEvent || status.value.busy || active) return
+        if (reason == "notice_retry") A11yRestore.resetRecoveryBudget(context)
         if (!recoveryChannelAvailable()) {
             val ticket = generation.get()
             PrivilegeService.recoverAdb(context, reason) {
@@ -453,6 +472,14 @@ object AutomationRuntime {
         private val screenRevision = AtomicLong()
         private val unlockSettledCheck = Runnable {
             if (effective && session === this) screenChanged("unlock_settled")
+        }
+        private val windowWakePending = java.util.concurrent.atomic.AtomicBoolean()
+        private val windowWake = Runnable {
+            try {
+                if (effective && session === this && !interactive) screenChanged("window_wake")
+            } finally {
+                windowWakePending.set(false)
+            }
         }
         private val companionRevision = AtomicLong()
         private val companionForegroundCheck = Runnable {
@@ -601,22 +628,22 @@ object AutomationRuntime {
             // A one-shot task metadata read initializes the payment-page gate without polling.
         }
         fun screenChanged(reason: String) {
-            val ticket = screenRevision.incrementAndGet()
-            if (reason == "screen_on" && !interactive) screenResetPending = true
             val powerOn = context.getSystemService(PowerManager::class.java).isInteractive
+            if (reason == "window_wake" && !powerOn) return
             val locked = context.getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
-            val on = AutomationScreenPolicy.usable(reason, powerOn, locked)
+            val on = AutomationScreenPolicy.usable(powerOn, locked)
+            // A locked window must not cancel the pending unlock check or replay its event.
+            if (reason == "window_wake" && !on) return
+            val ticket = screenRevision.incrementAndGet()
+            if (reason == "screen_on" && powerOn && !interactive) screenResetPending = true
             // A bounded follow-up handles broadcast/keyguard ordering; it never re-arms itself.
             main.removeCallbacks(unlockSettledCheck)
             handler.removeCallbacks(unlockSettledCheck)
             if (AutomationScreenPolicy.needsSettledCheck(reason, on)) main.postDelayed(unlockSettledCheck, 400L)
             if (!on) {
                 interactive = false // Close query/input gates on receipt, before queued work can run.
-                maskReady = false
-                synchronized(companionRevision) {
-                    companionRevision.incrementAndGet()
-                    PureCompanionController.onForegroundChanged(context, null)
-                }
+                // Keep the current subscription and companion scope. Invalidate only stale foreground reads.
+                synchronized(companionRevision) { companionRevision.incrementAndGet() }
                 handler.removeCallbacks(companionForegroundCheck)
                 quiet = true; host.pause(); queue.invalidate()
             }
@@ -649,8 +676,10 @@ object AutomationRuntime {
             }
         }
         private fun updateMask() {
+            // Sleep gates queries and input, not delivery. A session started locked still needs window events.
+            if (!interactive && maskReady) return
             val mask = NativeEventSubscription.mask(
-                interactive = interactive && effective, paymentQuiet = quiet,
+                interactive = effective, paymentQuiet = quiet,
                 manualRead = manualLogging(), clicks = settings.captureEnabled || manualLogging())
             maskReady = false
             runCatching { connection.setEventMask(mask); maskReady = true }.onFailure {
@@ -659,7 +688,13 @@ object AutomationRuntime {
             }
         }
         @Suppress("DEPRECATION") fun event(event: AccessibilityEvent) {
-            if (!effective || !interactive || settings.silentMode) return
+            if (!effective || session !== this) return
+            if (!interactive) {
+                if (AutomationScreenPolicy.shouldCheckWindow(interactive, event.eventType) &&
+                    windowWakePending.compareAndSet(false, true)) main.post(windowWake)
+                return
+            }
+            if (settings.silentMode) return
             if ((event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
                     event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) &&
                 event.packageName?.toString() != selectedIme) {
@@ -686,6 +721,7 @@ object AutomationRuntime {
             effective = false
             screenRevision.incrementAndGet()
             main.removeCallbacks(unlockSettledCheck)
+            main.removeCallbacks(windowWake)
             queue.close()
             host.close()
             if (receiverRegistered) runCatching { context.unregisterReceiver(receiver) }

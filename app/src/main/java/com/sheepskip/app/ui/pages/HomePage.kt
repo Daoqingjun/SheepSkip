@@ -64,6 +64,9 @@ import kotlinx.coroutines.withContext
  *
  * 一次冷启动只等一次，不随页面重新组合重置 —— 见 HomePage 里的用法。
  */
+internal fun homeMissingPermissions(automation: Boolean, authorized: Boolean?, bound: Boolean, silent: Boolean) =
+    if (!automation && authorized == false && !bound && !silent) listOf("无障碍服务") else emptyList()
+
 private object PermGate {
     @Volatile
     var armed = false
@@ -94,7 +97,6 @@ fun HomePage(
     val serviceOn = if (automationMode) automation.connected else authorized == true && serviceBound
     var authorizationPending by remember { mutableStateOf(false) }
     var switchReset by remember { mutableIntStateOf(0) }
-    var batteryOk by remember { mutableStateOf<Boolean?>(null) }
     var permDialogDismissed by rememberSaveable { mutableStateOf(false) }
     var showPermDialog by remember { mutableStateOf(false) }
     val todayCount by AppState.todayCount.collectAsStateWithLifecycle()
@@ -161,21 +163,14 @@ fun HomePage(
     LaunchedEffect(lifecycleOwner, context) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             AppState.accessibilityChanges.collect {
-                val (enabled, exempt) = withContext(Dispatchers.IO) {
-                    A11yRestore.isMainAuthorized(context) to isBatteryWhitelisted(context)
-                }
-                authorized = enabled
+                authorized = withContext(Dispatchers.IO) { A11yRestore.isMainAuthorized(context) }
                 serviceBound = SkipService.instance != null
-                batteryOk = exempt
             }
         }
     }
 
-    val missingPerms = buildList {
-        // 已授权但未连接不等于缺权限；静默期间也不催开启无障碍。
-        if (!automationMode && authorized == false && !silent) add("无障碍服务")
-        if (batteryOk == false) add("电池优化白名单")
-    }
+    // 电池豁免不是无障碍授权。授权回读和服务绑定异步更新，已绑定时不催用户重开。
+    val missingPerms = homeMissingPermissions(automationMode, authorized, serviceBound, silent)
     /*
      * 冷启动宽限期。
      *
@@ -201,7 +196,7 @@ fun HomePage(
     /*
      * 缺项就提醒。轮询结果没变化时，用户点了「稍后」就不再弹。
      */
-    LaunchedEffect(authorized, silent, batteryOk, permDialogDismissed, permCheckArmed) {
+    LaunchedEffect(missingPerms, permDialogDismissed, permCheckArmed) {
         if (missingPerms.isEmpty()) {
             showPermDialog = false
             permDialogDismissed = false

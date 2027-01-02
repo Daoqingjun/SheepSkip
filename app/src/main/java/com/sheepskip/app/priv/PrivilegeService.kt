@@ -39,6 +39,15 @@ internal fun stopSelectedPrivilege(running: Boolean, source: String?, stoppingAd
     else if (stoppingAdb) stopAdb()
 }
 
+internal fun adbLossReason(ownerAlive: Boolean?, sameOwner: Boolean?, stopped: Boolean) = when {
+    stopped -> "user_stop"
+    ownerAlive == null -> "owner_missing"
+    !ownerAlive -> "binder_dead"
+    sameOwner == null -> "registry_empty"
+    !sameOwner -> "binder_replaced"
+    else -> "identity_changed"
+}
+
 internal fun canReuseShell(owner: Any, connected: Any?, uid: Int, pid: Int, connectedPid: Int?,
     alive: Boolean, current: Boolean, authorized: Boolean, commandUid: Int?) =
     owner === connected && uid == 2000 && pid > 0 && pid == connectedPid && alive && current &&
@@ -236,10 +245,13 @@ object PrivilegeService {
      * 「已授权」看的是 Shizuku 侧给不给羊跳跳权限；权限过了才谈得上执行命令。
      */
     fun startShizuku(context: Context, onDone: (Boolean) -> Unit) {
-        startShizukuWithTicket(context, beginStart(context), onDone)
+        startShizukuWithTicket(context, beginStart(context), onDone = onDone)
     }
 
-    private fun startShizukuWithTicket(context: Context, ticket: Long, onDone: (Boolean) -> Unit) {
+    private fun startShizukuWithTicket(context: Context, ticket: Long, onDone: (Boolean) -> Unit) =
+        startShizukuWithTicket(context, ticket, null, onDone)
+
+    private fun startShizukuWithTicket(context: Context, ticket: Long, recovery: (() -> Boolean)?, onDone: (Boolean) -> Unit) {
         if (!isCurrent(ticket)) { onDone(false); return }
         log("启动来源：Shizuku")
         if (!Privilege.shizukuReady()) {
@@ -249,7 +261,7 @@ object PrivilegeService {
         }
         val external = rikka.shizuku.Shizuku.getBinder()
         val uid = Privilege.shizukuUid()
-        fun authorized() = isCurrent(ticket) && external != null && external.isBinderAlive &&
+        fun authorized() = isCurrent(ticket) && recovery?.invoke() != false && external != null && external.isBinderAlive &&
             rikka.shizuku.Shizuku.getBinder() === external && Privilege.shizukuReady() && Privilege.shizukuUid() == uid
         if (uid < 0) {
             log("Shizuku 已授权，但服务身份未就绪（uid=$uid），未启动；请待服务就绪后重试")
@@ -292,7 +304,9 @@ object PrivilegeService {
                 onDone(false)
                 return@post
             }
-            rememberChannel(context, ticket, Channel.SHIZUKU)
+            if (recovery != null && (!recovery() || !authorized())) { onDone(false); return@post }
+            if (recovery == null) rememberChannel(context, ticket, Channel.SHIZUKU)
+            resetLocalRecovery(context)
             adbOwner = null
             shizukuSession = ready?.let { ShizukuHandoff(ticket, uid, external, it.lifecycleBinder) }
             running = true
@@ -322,6 +336,7 @@ object PrivilegeService {
                 running = false
                 source = null
                 log("Shizuku 连接已断开，本地服务不可用")
+                app?.let { onAdbOpportunity(it, "local_disconnected") }
             } else {
                 log("Shizuku 连接已断开，已由本地特权服务接管")
                 app?.let { Privilege.autoGrantWriteSecure(it, "channel_connected", ticket) }
@@ -331,6 +346,7 @@ object PrivilegeService {
 
     /** A replacement external Binder must not inherit the previous grant or change shell/root identity. */
     internal fun shizukuReceived() {
+        main.post { app?.let { if (Privilege.shizukuReady()) newChannel(it, "shizuku_ready") } }
         val previous = shizukuSession ?: run {
             main.post { app?.let { reconcileLocalShell(it) } }
             return
@@ -431,33 +447,160 @@ object PrivilegeService {
         }
     }
 
+    private var checkingReadyAdb = false
+    private fun liveRecoveryServer() = BinderPrivilege.serverState.value?.takeIf { it.lifecycleBinder.isBinderAlive }
+
+    private fun unlocked(context: Context) =
+        context.getSystemService(android.os.PowerManager::class.java)?.isInteractive == true &&
+            context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false
+
     internal fun recoverAdb(context: Context, reason: String, stillNeeded: () -> Boolean) {
+        val ticket = setupTicket(context) ?: return
         adbMain.post {
             if (adbStarting || AdbPairService.running || !stillNeeded() ||
                 !hasAdbRecoveryIntent(context) || stoppedByUser || !AdbKey.hasStoredIdentity(context)) return@post
-            if (android.os.Build.VERSION.SDK_INT < 30 ||
-                context.getSystemService(android.os.PowerManager::class.java)?.isInteractive != true ||
-                context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false ||
-                !AdbDiscovery.hasLocalNetworkPermission(context)) return@post
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (now < adbRecoveryAllowedAt) return@post
-            val action = WirelessDebuggingSettings.prepareRecovery(context)
-            com.sheepskip.app.KeepAliveDiagnostics.record(context, "adb_recovery", reason, action.name.lowercase())
-            if (action == WirelessDebuggingSettings.RecoveryAction.WAIT) return@post
-            startAdb(context, port = null, recovery = stillNeeded,
-                allowTemporaryEnable = false) { ok, _ ->
-                adbRecoveryAllowedAt = if (ok) 0L else android.os.SystemClock.elapsedRealtime() + 3_000L
-                com.sheepskip.app.KeepAliveDiagnostics.record(context, "adb_recovery", reason,
-                    if (ok) "local_server_connected" else "local_server_failed")
-                if (ok) AutomationRuntime.checkEvent(context, "channel_connected")
+            if (!isCurrent(ticket) || adbStopping || !unlocked(context) || checkingReadyAdb) return@post
+            if (adbAvailable()) return@post
+            // A local handshake does not require a Wi-Fi listener. Never start a provider here.
+            if (running) return@post
+            if (liveRecoveryServer() == null) {
+                if (localBudget.exhausted || recoveringShizuku || AutomationRuntime.active) return@post
+                checkingReadyAdb = true
+                Thread({
+                    val result = runCatching {
+                        if (isCurrent(ticket) && liveRecoveryServer() == null && unlocked(context))
+                            BinderPrivilege.connectReadyServer()
+                    }
+                    adbMain.post ready@{
+                        checkingReadyAdb = false
+                        if (!isCurrent(ticket) || !stillNeeded() || !hasAdbRecoveryIntent(context) ||
+                            adbStarting || adbStopping || AdbPairService.running || !unlocked(context)) return@ready
+                        val server = liveRecoveryServer()
+                        com.sheepskip.app.KeepAliveDiagnostics.record(context, "adb_local_check", reason,
+                            when {
+                                server != null -> "handshake_present"
+                                result.isFailure -> "handshake_error"
+                                else -> "no_ready_server"
+                            })
+                        if (server != null) reconcileLocalShell(context)
+                        else recoverWireless(context, reason, stillNeeded)
+                    }
+                }, "adb-local-check").start()
+                return@post
             }
+            reconcileLocalShell(context)
+        }
+    }
+
+    private fun recoverWireless(context: Context, reason: String, stillNeeded: () -> Boolean) {
+        // A failed network attempt must never delay local Binder reconciliation.
+        if (running || liveRecoveryServer() != null ||
+            android.os.SystemClock.elapsedRealtime() < adbRecoveryAllowedAt) return
+        if (!stillNeeded() || AutomationRuntime.active) return
+        val ticket = setupTicket(context) ?: return
+        if (localBudget.exhausted || recoveringShizuku || adbRestoring || adbWorker != null) return
+        fun needed() = isCurrent(ticket) && stillNeeded() && !adbStopping && !AdbPairService.running && !AutomationRuntime.active
+        fun failed() {
+            if (!needed() || running || liveRecoveryServer() != null || !unlocked(context)) return
+            val delay = localBudget.failed()
+            log("本地特权服务恢复失败 ${localBudget.failures}/3")
+            if (delay == null) {
+                RecoveryNotice.show(context, automation = false)
+                return
+            }
+            adbRecoveryAllowedAt = android.os.SystemClock.elapsedRealtime() + delay
+            val round = recoveryRound
+            adbMain.postDelayed({
+                if (round == recoveryRound && needed() && !running && unlocked(context))
+                    onAdbOpportunity(context, "local_retry")
+            }, delay)
+        }
+        if (!AutomationRuntime.isSelected(context) && Privilege.shizukuReady() &&
+            (localBudget.failures == 0 && reason != "wireless_enabled" || WirelessDebuggingSettings.enabled(context) != true)) {
+            recoveringShizuku = true
+            Thread({
+                fun finish(ok: Boolean) { adbMain.post {
+                    recoveringShizuku = false
+                    if (!ok) failed()
+                } }
+                runCatching { startShizukuWithTicket(context, ticket, ::needed, ::finish) }
+                    .onFailure { finish(false) }
+            }, "local-shizuku-recovery").start()
+            return
+        }
+        if (android.os.Build.VERSION.SDK_INT < 30 || !AdbDiscovery.hasLocalNetworkPermission(context)) { failed(); return }
+        val action = WirelessDebuggingSettings.prepareRecovery(context)
+        com.sheepskip.app.KeepAliveDiagnostics.record(context, "adb_recovery", reason, action.name.lowercase())
+        // WAIT is not an ADB attempt. Count only a completed, unsuccessful local handshake.
+        if (action == WirelessDebuggingSettings.RecoveryAction.WAIT) { failed(); return }
+        startAdb(context, port = null, recovery = stillNeeded,
+            allowTemporaryEnable = false) { ok, _ ->
+            if (ok) resetLocalRecovery(context) else failed()
+            com.sheepskip.app.KeepAliveDiagnostics.record(context, "adb_recovery", reason,
+                if (ok) "local_server_connected" else "local_server_failed")
+            if (ok) AutomationRuntime.checkEvent(context, "channel_connected")
         }
     }
 
     private val adbMain = android.os.Handler(android.os.Looper.getMainLooper())
     private var adbRecoveryAllowedAt = 0L
+    private val localBudget = LocalRecoveryBudget()
+    private var recoveryRound = 0L
+    private var recoveringShizuku = false
+
+    internal fun resetLocalRecovery(context: Context) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            adbMain.post { resetLocalRecovery(context) }
+            return
+        }
+        recoveryRound++
+        localBudget.reset()
+        adbRecoveryAllowedAt = 0L
+        RecoveryNotice.clear(context)
+    }
+
+    internal fun retryFromNotice(context: Context, manualAdb: Boolean) {
+        if (RecoveryNotice.busy() || adbStarting || adbStopping || adbRestoring || recoveringShizuku || AdbPairService.running) return
+        if (setupTicket(context) == null || com.sheepskip.app.A11yRestore.isExplicitOff(context) ||
+            ScopedServiceController.blocks(context) || AutomationRuntime.active) return
+        if (!unlocked(context)) {
+            android.widget.Toast.makeText(context, "请先解锁，再点「启动」", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        resetLocalRecovery(context)
+        val automation = AutomationRuntime.isSelected(context)
+        if (!automation && (running || !hasAdbRecoveryIntent(context))) return
+        RecoveryNotice.starting(context, automation)
+        if (manualAdb && hasAdbRecoveryIntent(context) && !running && liveRecoveryServer() == null &&
+            !Privilege.shizukuReady() && WirelessDebuggingSettings.enabled(context) == false) {
+            startAdb(context) { ok, message ->
+                if (ok) {
+                    RecoveryNotice.clear(context)
+                    if (automation) AutomationRuntime.checkEvent(context, "notice_retry")
+                    if (message.contains("关闭未确认")) android.widget.Toast.makeText(context, "请检查无线调试是否已关闭", android.widget.Toast.LENGTH_LONG).show()
+                } else if (RecoveryNotice.busy() && !stoppedByUser && !com.sheepskip.app.A11yRestore.isExplicitOff(context)) {
+                    val cause = if (!AdbDiscovery.hasLocalNetworkPermission(context)) "请先授予本地网络权限。"
+                        else "未能启动，请检查 Wi-Fi、无线调试和配对状态。"
+                    RecoveryNotice.show(context, automation = false, failure = cause)
+                }
+            }
+            return
+        }
+        if (automation) AutomationRuntime.checkEvent(context, "notice_retry")
+        else onAdbOpportunity(context, "local_retry")
+    }
+
+    private fun newChannel(context: Context, reason: String) {
+        if (stoppedByUser || AutomationRuntime.active || adbStarting || AdbPairService.running) return
+        if (reason == "wireless_enabled" && !hasAdbRecoveryIntent(context)) return
+        if (!AutomationRuntime.isSelected(context) && (running || !hasAdbRecoveryIntent(context))) return
+        resetLocalRecovery(context)
+        if (AutomationRuntime.isSelected(context)) AutomationRuntime.checkEvent(context, reason)
+        else onAdbOpportunity(context, reason)
+    }
     internal fun onAdbOpportunity(context: Context, reason: String) {
-        if (reason !in setOf("user_present", "user_unlocked", "activity_resume", "wifi_available", "screen_on")) return
+        if (!reason.startsWith("boot:") && !reason.startsWith("framework:") && reason !in setOf("user_present", "user_unlocked",
+                "activity_resume", "wifi_available", "screen_on", "local_disconnected", "local_retry", "wireless_enabled", "shizuku_ready")) return
         val app = context.applicationContext
         if (!hasAdbRecoveryIntent(app) || stoppedByUser) return
         if (AutomationRuntime.isSelected(app)) {
@@ -472,6 +615,20 @@ object PrivilegeService {
     }
 
     private fun observeWifi(context: Context) {
+        if (android.os.Build.VERSION.SDK_INT >= 30) runCatching {
+            val observer = object : android.database.ContentObserver(adbMain) {
+                private var enabled = false
+                override fun onChange(selfChange: Boolean) {
+                    val current = WirelessDebuggingSettings.enabled(context) ?: return
+                    val opened = current && !enabled
+                    enabled = current
+                    if (opened) newChannel(context, "wireless_enabled")
+                }
+            }
+            context.contentResolver.registerContentObserver(
+                android.provider.Settings.Global.getUriFor("adb_wifi_enabled"), false, observer)
+            observer.onChange(false)
+        }.onFailure { log("无法监听无线调试开关，将在解锁时复核") }
         val request = android.net.NetworkRequest.Builder()
             .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI).build()
         runCatching {
@@ -571,6 +728,7 @@ object PrivilegeService {
     }
 
     private fun publishAdb(server: PrivilegeServerInfo) {
+        app?.let { resetLocalRecovery(it) }
         shizukuSession = null
         val owner = server.lifecycleBinder
         adbOwner = owner
@@ -944,11 +1102,24 @@ object PrivilegeService {
     }
 
     fun refreshAdbState() {
-        if (source == "ADB" && !adbAvailable()) {
-            adbOwner = null
-            running = false
-            source = null
-            log("ADB 本地特权服务已断开，请重新启动")
+        val owner = adbOwner
+        val live = BinderPrivilege.serverState.value
+        if (source != "ADB" || (owner != null && owner.isBinderAlive && !stoppedByUser &&
+                live?.lifecycleBinder === owner && live.uid == 2000)) return
+        val reason = adbLossReason(owner?.isBinderAlive, live?.let { it.lifecycleBinder === owner }, stoppedByUser)
+        adbOwner = null
+        running = false
+        source = null
+        log("ADB 本地特权服务已断开 ($reason)")
+        app?.let { context ->
+            // Binder death and registry changes converge here. Automation closes its own session first.
+            if (!stoppedByUser && !adbStopping && !adbStarting && !AutomationRuntime.isSelected(context)) {
+                onAdbOpportunity(context, "local_disconnected")
+            }
+            val power = context.getSystemService(android.os.PowerManager::class.java)?.isInteractive
+            val locked = context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked
+            com.sheepskip.app.KeepAliveDiagnostics.record(context, "adb_local_loss", reason,
+                "power=$power,locked=$locked,previousPid=${adbPrefs(context).getInt("local_server_pid", -1)},currentPid=${live?.pid}")
         }
     }
 
@@ -982,6 +1153,7 @@ object PrivilegeService {
         // An explicit tab disconnect is a stop intent, not merely a transient network loss.
         synchronized(intentLock) {
             stopped = true
+            main.post { app?.let { resetLocalRecovery(it) } }
             shizukuSession = null
             intentGeneration.incrementAndGet()
         }
@@ -1015,6 +1187,7 @@ object PrivilegeService {
         synchronized(intentLock) {
             if (stoppableSource != expectedSource) return
             stopped = true
+            main.post { app?.let { resetLocalRecovery(it) } }
             shizukuSession = null
             intentGeneration.incrementAndGet()
             app?.getSharedPreferences("priv_auto_grant", Context.MODE_PRIVATE)?.edit()

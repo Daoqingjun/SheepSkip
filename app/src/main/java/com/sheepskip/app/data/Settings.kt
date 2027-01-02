@@ -132,6 +132,70 @@ class Settings private constructor(
         synchronized(sharedRevision) { sharedRevision.intValue++ }
     }
 
+    internal fun backupPreferences(full: Boolean, packages: Set<String>? = null,
+                                   localRuleKeys: Set<String> = emptySet()): JsonObject = synchronized(sp) {
+        val current = sp.all.toMutableMap()
+        if (full) current.putAll(mapOf(
+            "apps_sort_order" to appsSortOrder, "apps_show_system" to appsShowSystem,
+            "apps_show_user" to appsShowUser, "apps_show_whitelist" to appsShowWhitelist,
+            "service_scope_sort_order" to scopeSortOrder(true), "service_scope_show_system" to scopeShowsSystem(true),
+            "service_scope_show_user" to scopeShowsUser(true), "service_scope_apps" to serviceScopeApps(),
+            "glass_blur" to glassBlur, "record" to recordEnabled, "vibrate" to vibrateEnabled,
+            "toast_enabled" to toastEnabled, "fluid_cloud_enabled" to fluidCloudEnabled, "toast_text" to toastText,
+            "theme_mode" to themeMode, "foreground_service" to foregroundService, "run_log_enabled" to runLogEnabled,
+            "hide_from_recents" to hideFromRecents, "update_url" to updateUrl, "skip_zone" to skipZone,
+            "scan_interval" to scanIntervalMs, "scan_window_sec" to scanWindowSec, "node_limit" to nodeLimit,
+        )) else if (packages == null) current.putAll(mapOf(
+            "sub_url" to subUrl, "sub_url_backup" to subUrlBackup, "sub_enabled" to subEnabled,
+            "fallback_enabled" to fallbackEnabled, "custom_splash_labels" to customSplashLabels(),
+            "cat_ltt" to lttEnabled, "silent_mode" to silentMode,
+        ))
+        RuleBackupPreferences.export(current, full, packages, localRuleKeys)
+    }
+
+    internal fun restoreBackupPreferences(values: Map<String, Any>, packages: Set<String>? = null,
+                                          localRuleKeys: Set<String> = emptySet()) {
+        if (values.isEmpty()) return
+        synchronized(sp) {
+            val editor = sp.edit()
+            for ((key, value) in values) when (value) {
+                is Boolean -> editor.putBoolean(key, value)
+                is Int -> {
+                    editor.putInt(key, value)
+                    if (key in setOf("scan_interval", "scan_window_sec", "node_limit")) editor.putInt("${key.removeSuffix("_sec")}_ver", 1)
+                }
+                is String -> editor.putString(key, value)
+                is Set<*> -> {
+                    val scope = packages?.takeIf { RuleBackupPreferences.isSharedSet(key) }
+                    val supplied = value.filterIsInstance<String>().filter {
+                        scope == null || RuleBackupPreferences.inScope(key, it, scope, localRuleKeys)
+                    }.toSet()
+                    val retained = if (scope == null) emptySet() else
+                        sp.getStringSet(key, emptySet()).orEmpty().filterNot {
+                            RuleBackupPreferences.inScope(key, it, scope, localRuleKeys)
+                        }.toSet()
+                    editor.putStringSet(key, retained + supplied)
+                }
+                is RuleBackupPreferences.PartialSet -> {
+                    val scope = packages?.takeIf { RuleBackupPreferences.isSharedSet(key) }
+                    val supplied = value.values.filter { scope == null || RuleBackupPreferences.inScope(key, it, scope, localRuleKeys) }
+                    editor.putStringSet(key, sp.getStringSet(key, emptySet()).orEmpty() + supplied)
+                }
+            }
+            check(editor.commit()) { "无法保存导入的应用设置" }
+            bump()
+        }
+        context?.let { app ->
+            if ("hide_from_recents" in values) RecentsVisibility.sync(app)
+            if (values["fluid_cloud_enabled"] == false) FluidCloudNotification.cancel(app)
+            if ("foreground_service" in values) com.sheepskip.app.KeepAliveService.sync(app, foregroundService)
+            if ("service_scope_apps" in values) {
+                com.sheepskip.app.priv.ScopedServiceController.changed()
+                com.sheepskip.app.PureCompanionController.onScopeChanged(app)
+            }
+        }
+    }
+
     /*
      * 所有写入都用 commit() 而不是 apply()。
      *
@@ -831,6 +895,24 @@ class Settings private constructor(
         ensureAuxSourcesSeeded()
         (sp.getString("aux_sources_v1", null)?.let(::decodeAuxSources) ?: emptyList())
             .sortedBy { it.config.key }
+    }
+
+    internal fun backupAuxSources(): JsonArray = Json.parseToJsonElement(encodeAuxSources(allAuxSources()))
+        .let { it as JsonArray }.let { array -> JsonArray(array.map { element ->
+            JsonObject((element as JsonObject) - "state")
+        }) }
+
+    internal fun restoreBackupAuxSources(value: JsonArray, partial: Boolean): Int = synchronized(sp) {
+        val incoming = decodeAuxSources(value.toString())
+        // If a member failed validation, retain its existing slot and update the surviving members.
+        val saved = if (partial) (allAuxSources() + incoming).associateBy { it.config.key }.values.toList() else incoming
+        val sequence = saved.maxOfOrNull { it.config.key.removePrefix("user-").toIntOrNull() ?: 0 } ?: 0
+        check(sp.edit().putString("aux_sources_v1", encodeAuxSources(saved))
+            .putBoolean("aux_sources_seeded_v1", true)
+            .putInt("aux_user_seq", maxOf(sequence, sp.getInt("aux_user_seq", 999)))
+            .commit()) { "无法保存辅助订阅设置" }
+        bump()
+        incoming.size
     }
 
     fun auxSources(): List<AuxSource> = allAuxSources().filter { it.config.detachedUrlHash.isEmpty() }

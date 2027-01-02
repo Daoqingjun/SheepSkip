@@ -11,6 +11,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class KeepAlivePolicyTest {
+    @Test fun successfulAutomationReconnectsDoNotTripConsecutiveFailureLimit() {
+        val budget = RecoveryBudget()
+        for (now in listOf(0L, 76000L, 90000L, 114000L, 160000L)) {
+            assertTrue(budget.acquire(now).allowed)
+            budget.clear()
+        }
+        for (now in listOf(170000L, 172000L, 178000L)) assertTrue(budget.acquire(now).allowed)
+        assertFalse(budget.acquire(190000L).allowed)
+        val success = File("src/main/java/com/sheepskip/app/priv/AutomationRuntime.kt").readText()
+            .substringAfter("candidate.begin()").substringBefore("status.value = Status(connected = true")
+        assertTrue(success.contains("A11yRestore.resetRecoveryBudget(context)"))
+    }
+
     @Test fun homeResumeUsesLastSuccessfulRouteAfterProcessLoss() {
         for (channel in listOf(Channel.ADB, Channel.ROOT, Channel.SHIZUKU)) {
             assertEquals(channel, homePrivilegeChannel(false, null, channel.name, true, true))
@@ -157,7 +170,13 @@ class KeepAlivePolicyTest {
         assertFalse(repair.contains("postDelayed"))
     }
 
-    @Test fun notificationAndTileOpenAppWithoutTogglingService() {
+    @Test fun notificationOpensAppAndTileTogglesOnlyOrdinaryAccessibility() {
+        assertEquals(TileAction.OPEN_SETTINGS, tileAction(false, false, false))
+        assertEquals(TileAction.ENABLE, tileAction(false, false, true))
+        for (writable in listOf(false, true)) {
+            assertEquals(TileAction.DISABLE, tileAction(false, true, writable))
+            for (on in listOf(true, false)) assertEquals(TileAction.OPEN_APP, tileAction(true, on, writable))
+        }
         val dir = File("src/main/java/com/sheepskip/app")
         val card = dir.resolve("KeepAliveService.kt").readText().substringAfter("private fun buildNotification(").substringBefore(".build()")
         assertTrue(card.contains(".setContentIntent(PendingIntent.getActivity("))
@@ -165,19 +184,22 @@ class KeepAlivePolicyTest {
         assertTrue(card.contains(".setOngoing(true)"))
         val tile = dir.resolve("SkipTileService.kt").readText()
         assertTrue(tile.contains("MainActivity::class.java"))
-        assertTrue(tile.contains("setActivityLaunchForClick(openAction())"))
-        assertTrue(tile.contains("PendingIntent.getActivity(this, 0, openIntent(), PendingIntent.FLAG_IMMUTABLE)"))
-        assertTrue(tile.contains("startActivityAndCollapse(openAction())"))
-        assertTrue(tile.contains("startActivityAndCollapse(openIntent())"))
-        assertTrue(tile.contains("打开羊跳跳"))
+        assertTrue(tile.contains("Settings.ACTION_ACCESSIBILITY_SETTINGS"))
+        assertTrue(tile.contains("unlockAndRun"))
+        assertTrue(tile.contains("startActivityAndCollapse(pending)"))
+        assertTrue(tile.contains("startActivityAndCollapse(intent)"))
+        assertTrue(tile.contains("t.label = \"羊跳跳\""))
         assertTrue(tile.contains("t.subtitle = null"))
         assertTrue(tile.contains("R.drawable.ic_sheep_tile)"))
         assertTrue(File("src/main/AndroidManifest.xml").readText().contains("@drawable/ic_sheep_tile\""))
         assertFalse(tile.contains("打开应用\""))
         assertFalse(tile.contains("silentMode ="))
-        assertTrue(File("src/main/AndroidManifest.xml").readText().contains("TOGGLEABLE_TILE\" android:value=\"false\""))
-        assertFalse(tile.contains("enableByUser"))
-        assertFalse(tile.contains("disableByUser"))
+        val manifest = File("src/main/AndroidManifest.xml").readText()
+        assertTrue(manifest.contains("android.service.quicksettings.action.QS_TILE_PREFERENCES"))
+        assertTrue(manifest.substringAfter(".SkipTileService").substringBefore("</service>")
+            .contains("TOGGLEABLE_TILE\" android:value=\"true\""))
+        assertTrue(tile.contains("A11yRestore.enableFromHome"))
+        assertTrue(tile.contains("A11yRestore.disableByUserAsync"))
     }
 
     @Test fun notificationUsesAnUnpaddedMonochromeSheepWithoutReplacingOtherArtwork() {
